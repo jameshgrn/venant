@@ -45,6 +45,8 @@ struct Result {
 };
 
 // Run only validated cases. Both implementations clip steps at output times.
+double integrate_gvf(const std::vector<Cell<double>>& cells, bool from_right, double stage,
+                     double q_left, double q_right, const double* q, double* stages);
 void set_cfl_lengths(Case& input);
 void validate(const Case& input, const Options& options);
 std::string describe_flux_failure(const Case& input, const std::vector<State<double>>& state, double time);

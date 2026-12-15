@@ -270,3 +270,16 @@ int venant_solve(const VenantCaseView* case_view,
         out_stats->device[dev_len] = '\0';
     });
 }
+
+int venant_warm_start(const VenantCell* cells, size_t count, int from_end,
+                      double stage, double q_left, double q_right, const double* q,
+                      double* stages, double* far_stage, char* err_buf, size_t err_cap) {
+    return guarded_call(err_buf, err_cap, [&] {
+        if (!count || !q || !stages || !far_stage || (from_end != 0 && from_end != 1)) {
+            throw std::invalid_argument("empty reach or invalid warm start argument");
+        }
+        std::vector<venant::Cell<double>> reach;
+        copy_array(reach, cells, count, "cells");
+        *far_stage = venant::integrate_gvf(reach, from_end == 1, stage, q_left, q_right, q, stages);
+    });
+}

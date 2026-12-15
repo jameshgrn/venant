@@ -363,3 +363,20 @@ def test_warm_start_negative_discharge_and_critical_floor() -> None:
     assert np.all(steep_depths >= 1.05 * h_crit - 1e-12)
     steep_fr = (np.abs(steep_qs) / (5.0 * steep_depths)) / np.sqrt(venant.GRAVITY * steep_depths)
     assert float(np.max(steep_fr)) < 1.0
+
+
+def test_native_warm_start_reverse_flow_and_empty_reach() -> None:
+    from venant._hydraulics import _integrate_reach
+
+    cells = np.zeros(4, dtype=venant.CELL_DTYPE)
+    cells["width"] = [10, 8, 13, 11]
+    cells["dx"] = [14, 17, 12, 18]
+    cells["side_slope"] = 0.5
+    cells["bed"] = [0, 0.1, 0.05, 0.2]
+    stages, far = _integrate_reach(cells, 0, 2.5, -31, np.zeros(4))
+    h = stages - cells["bed"]
+    head = stages + (31 / (h * (cells["width"] + 0.5 * h))) ** 2 / (2 * 9.80665)
+    np.testing.assert_allclose(head, head[0], rtol=0, atol=2e-11)
+    assert abs(stages[-1] - far) < 2e-11
+    with pytest.raises(ValueError, match="empty"):
+        _integrate_reach(cells[:0], 0, 2.5, -31, np.zeros(0))

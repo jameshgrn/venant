@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import ctypes
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from scipy.optimize import brentq, least_squares, minimize_scalar
+from scipy.optimize import brentq, least_squares
 
 from ._core import (
     BOUNDARY_SAMPLE_DTYPE,
     DISCHARGE_BOUNDARY,
-    GRAVITY,
+    CELL_DTYPE,
+    _get_library,
+    _check_status,
+    _data_ptr,
     LEFT_END,
     RIGHT_END,
     STAGE_BOUNDARY,
@@ -32,8 +36,6 @@ __all__ = [
 ]
 
 _STAGE_FIT_SAMPLES = 32
-_SUBCRITICAL_FROUDE_FLOOR = 1.05
-_MIN_WET_DEPTH_M = 1e-3
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,127 +329,9 @@ def _evaluate_boundary_at(
     return _evaluate_forcing_at(base, amplitude, start, duration, first_sample, sample_count, samples, t0)
 
 
-def _cell_hydraulics(
-    depth: float,
-    width: float,
-    side_slope: float,
-    manning: float,
-    discharge: float,
-) -> tuple[float, float, float]:
-    area = depth * (width + side_slope * depth)
-    velocity_head = 0.0 if discharge == 0.0 else (discharge * discharge) / (2.0 * GRAVITY * area * area)
-    if manning == 0.0 or discharge == 0.0:
-        friction_slope = 0.0
-    else:
-        perimeter = width + 2.0 * depth * np.hypot(1.0, side_slope)
-        radius = area / perimeter
-        conveyance = area * (radius ** (2.0 / 3.0)) / manning
-        friction_slope = (discharge / conveyance) ** 2
-    return area, velocity_head, friction_slope
-
-
-def _critical_depth(width: float, side_slope: float, abs_discharge: float) -> float:
-    if abs_discharge == 0.0:
-        return 0.0
-    q2 = abs_discharge * abs_discharge
-
-    def f(h: float) -> float:
-        area = h * (width + side_slope * h)
-        top_width = width + 2.0 * side_slope * h
-        return GRAVITY * area * area * area / top_width - q2
-
-    h_hi = max(1.0, (q2 / (GRAVITY * width * width)) ** (1.0 / 3.0))
-    while f(h_hi) < 0.0:
-        h_hi *= 2.0
-    return float(brentq(f, 0.0, h_hi, xtol=1e-12, rtol=1e-12))
-
-
 def _reach_cell_discharges(q_left: float, r_qlat: np.ndarray) -> np.ndarray:
     cum_before = np.concatenate(([0.0], np.cumsum(r_qlat[:-1])))
     return q_left + cum_before + 0.5 * r_qlat
-
-
-def _step_gvf(
-    z1: float,
-    bed1: float,
-    width1: float,
-    side1: float,
-    manning1: float,
-    bed2: float,
-    width2: float,
-    side2: float,
-    manning2: float,
-    ds: float,
-    q1: float,
-    q2: float,
-    going_upstream: bool,
-) -> float:
-    abs_q1 = abs(q1)
-    abs_q2 = abs(q2)
-    hc1 = _critical_depth(width1, side1, abs_q1)
-    hc2 = _critical_depth(width2, side2, abs_q2)
-    h1_eff = max(z1 - bed1, _SUBCRITICAL_FROUDE_FLOOR * hc1, _MIN_WET_DEPTH_M)
-    h2_min = max(_SUBCRITICAL_FROUDE_FLOOR * hc2, _MIN_WET_DEPTH_M)
-    z2_min = bed2 + h2_min
-
-    area1, vh1, sf1 = _cell_hydraulics(h1_eff, width1, side1, manning1, abs_q1)
-    head1 = (bed1 + h1_eff) + vh1
-
-    # Zero-momentum lateral inflow adds momentum drag (u / (g A)) dQ along the flow;
-    # momentum-carrying lateral outflow has zero net drag relative to Bernoulli head.
-    if q1 * q2 < 0.0:
-        dq_inflow = 0.0
-    elif going_upstream:
-        dq_inflow = max(0.0, abs_q1 - abs_q2)
-    else:
-        dq_inflow = max(0.0, abs_q2 - abs_q1)
-    u1_over_ga1 = 0.0 if abs_q1 == 0.0 else abs_q1 / (GRAVITY * area1 * area1)
-
-    def inflow_head_loss(area2: float) -> float:
-        if dq_inflow == 0.0:
-            return 0.0
-        u2_over_ga2 = 0.0 if abs_q2 == 0.0 else abs_q2 / (GRAVITY * area2 * area2)
-        return 0.5 * (u1_over_ga1 + u2_over_ga2) * dq_inflow
-
-    if going_upstream:
-        rhs = head1 + 0.5 * ds * sf1
-
-        def res_up(z2: float) -> float:
-            area2, vh2, sf2 = _cell_hydraulics(z2 - bed2, width2, side2, manning2, abs_q2)
-            return z2 + vh2 - 0.5 * ds * sf2 - inflow_head_loss(area2) - rhs
-
-        if res_up(z2_min) >= 0.0:
-            return z2_min
-        step = max(1.0, abs(rhs - z2_min) + 1.0)
-        z_hi = z2_min + step
-        while res_up(z_hi) < 0.0:
-            step *= 2.0
-            z_hi = z2_min + step
-        return float(brentq(res_up, z2_min, z_hi, xtol=1e-11, rtol=1e-12))
-
-    rhs = head1 - 0.5 * ds * sf1
-
-    def energy_plus_friction(z2: float) -> float:
-        area2, vh2, sf2 = _cell_hydraulics(z2 - bed2, width2, side2, manning2, abs_q2)
-        return z2 + vh2 + 0.5 * ds * sf2 + inflow_head_loss(area2)
-
-    step = max(1.0, abs(rhs - z2_min) + 1.0)
-    z_hi = z2_min + step
-    while energy_plus_friction(z_hi) < rhs:
-        step *= 2.0
-        z_hi = z2_min + step
-
-    eps = 1e-6 * max(1.0, h2_min)
-    slope_at_min = (energy_plus_friction(z2_min + eps) - energy_plus_friction(z2_min)) / eps
-    if slope_at_min < 0.0:
-        opt = minimize_scalar(energy_plus_friction, bounds=(z2_min, z_hi), method="bounded")
-        z_star = float(opt.x)
-    else:
-        z_star = z2_min
-
-    if energy_plus_friction(z_star) >= rhs:
-        return z_star
-    return float(brentq(lambda z2: energy_plus_friction(z2) - rhs, z_star, z_hi, xtol=1e-11, rtol=1e-12))
 
 
 def _integrate_reach(
@@ -457,88 +341,19 @@ def _integrate_reach(
     q_left: float,
     r_qlat: np.ndarray,
 ) -> tuple[np.ndarray, float]:
-    count = len(cells)
-    stages = np.empty(count, dtype=np.float64)
-    q_right = q_left + float(np.sum(r_qlat))
-    q_cells = _reach_cell_discharges(q_left, r_qlat)
-
-    if from_end == RIGHT_END:
-        end_idx = count - 1
-        order = range(count - 2, -1, -1)
-        prev_offset = 1
-        far_idx = 0
-        q_port_end = q_right
-        q_port_far = q_left
-    else:
-        end_idx = 0
-        order = range(1, count)
-        prev_offset = -1
-        far_idx = count - 1
-        q_port_end = q_left
-        q_port_far = q_right
-
-    def is_upstream(q_prev: float, q_curr: float) -> bool:
-        q_mid = 0.5 * (q_prev + q_curr)
-        return (from_end == RIGHT_END and q_mid >= 0.0) or (from_end == LEFT_END and q_mid < 0.0)
-
-    c_end = cells[end_idx]
-    q_end_cell = float(q_cells[end_idx])
-    stages[end_idx] = _step_gvf(
-        z_port,
-        float(c_end["bed"]),
-        float(c_end["width"]),
-        float(c_end["side_slope"]),
-        float(c_end["manning"]),
-        float(c_end["bed"]),
-        float(c_end["width"]),
-        float(c_end["side_slope"]),
-        float(c_end["manning"]),
-        0.5 * float(c_end["dx"]),
-        q_port_end,
-        q_end_cell,
-        is_upstream(q_port_end, q_end_cell),
+    cells = np.ascontiguousarray(cells, dtype=CELL_DTYPE)
+    if cells.ndim != 1 or r_qlat.shape != cells.shape:
+        raise ValueError("one lateral flow is required per cell")
+    q = np.ascontiguousarray(_reach_cell_discharges(q_left, r_qlat), dtype=np.float64)
+    stages = np.empty(len(cells), dtype=np.float64)
+    far = ctypes.c_double()
+    err = ctypes.create_string_buffer(512)
+    status = _get_library().venant_warm_start(
+        _data_ptr(cells), len(cells), from_end, z_port, q_left, q_left + float(np.sum(r_qlat)),
+        _data_ptr(q), _data_ptr(stages), ctypes.byref(far), err, len(err),
     )
-
-    for i in order:
-        c_prev = cells[i + prev_offset]
-        c_curr = cells[i]
-        ds = 0.5 * (float(c_prev["dx"]) + float(c_curr["dx"]))
-        q_prev = float(q_cells[i + prev_offset])
-        q_curr = float(q_cells[i])
-        stages[i] = _step_gvf(
-            stages[i + prev_offset],
-            float(c_prev["bed"]),
-            float(c_prev["width"]),
-            float(c_prev["side_slope"]),
-            float(c_prev["manning"]),
-            float(c_curr["bed"]),
-            float(c_curr["width"]),
-            float(c_curr["side_slope"]),
-            float(c_curr["manning"]),
-            ds,
-            q_prev,
-            q_curr,
-            is_upstream(q_prev, q_curr),
-        )
-
-    c_far = cells[far_idx]
-    q_far_cell = float(q_cells[far_idx])
-    z_far_port = _step_gvf(
-        stages[far_idx],
-        float(c_far["bed"]),
-        float(c_far["width"]),
-        float(c_far["side_slope"]),
-        float(c_far["manning"]),
-        float(c_far["bed"]),
-        float(c_far["width"]),
-        float(c_far["side_slope"]),
-        float(c_far["manning"]),
-        0.5 * float(c_far["dx"]),
-        q_far_cell,
-        q_port_far,
-        is_upstream(q_far_cell, q_port_far),
-    )
-    return stages, z_far_port
+    _check_status(status, err)
+    return stages, far.value
 
 
 def _build_spanning_plan(

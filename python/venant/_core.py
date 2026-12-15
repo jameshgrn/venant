@@ -273,6 +273,13 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     ]
     lib.venant_compute_cfl_lengths.restype = ctypes.c_int
 
+    lib.venant_warm_start.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
+        ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.venant_warm_start.restype = ctypes.c_int
+
     lib.venant_solve.argtypes = [
         ctypes.POINTER(_VenantCaseView),
         ctypes.POINTER(_VenantSolveOptions),

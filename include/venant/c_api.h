@@ -136,6 +136,11 @@ int venant_compute_cfl_lengths(size_t cell_count, VenantCell* cells,
                               size_t junction_count, const VenantJunction* junctions,
                               char* err_buf, size_t err_cap);
 
+// Integrate a single reach from a known end stage along signed centre discharges.
+int venant_warm_start(const VenantCell* cells, size_t count, int from_end,
+                      double stage, double q_left, double q_right, const double* q,
+                      double* stages, double* far_stage, char* err_buf, size_t err_cap);
+
 int venant_solve(const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,

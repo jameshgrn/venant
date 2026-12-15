@@ -517,3 +517,102 @@ Result solve_cuda_fp64(const Case&, const Options&, Scheme) {
 #endif
 
 } // namespace venant
+
+namespace venant {
+namespace {
+struct Section {
+    const Cell<double>& c;
+    double q;
+    double perimeter_slope;
+    double floor;
+
+    Section(const Cell<double>& cell, double flow)
+        : c(cell), q(std::abs(flow)), perimeter_slope(2 * std::hypot(1., c.side_slope)) {
+        if (!(c.width > 0 && c.side_slope >= 0 && c.dx > 0 && c.manning >= 0 && std::isfinite(q))) {
+            throw std::invalid_argument("invalid section or discharge in warm start");
+        }
+        // Rectangular critical depth is an upper bound for a trapezoid.
+        const double k = q * q / detail::gravity<double>();
+        double h = std::cbrt(k / (c.width * c.width));
+        if (c.side_slope && h > 0) {
+            for (int it = 0; it < 64; ++it) {
+                const double a = h * (c.width + h * c.side_slope);
+                const double b = c.width + 2 * h * c.side_slope;
+                const double dh = (a * a * a - k * b) / (3 * a * a * b - 2 * k * c.side_slope);
+                h -= dh;
+                if (std::abs(dh) < 1e-13 * (1 + h)) break;
+            }
+        }
+        floor = std::max(1e-3, 1.05 * h);
+    }
+
+    // Specific energy including signed half-step friction and lateral mixing.
+    std::pair<double, double> energy(double z, double distance, double inflow) const {
+        const double h = z - c.bed;
+        const double a = h * (c.width + h * c.side_slope);
+        const double p = c.width + perimeter_slope * h;
+        const double dlog_a = (c.width + 2 * h * c.side_slope) / a;
+        const double head = q * (q + inflow) / (2 * detail::gravity<double>() * a * a);
+        const double drag = c.manning * (q / a);
+        const double r = p / a;
+        const double loss = distance * drag * drag * r * std::cbrt(r);
+        return {z + head + loss,
+                1 - 2 * head * dlog_a + loss * (4 * perimeter_slope / p - 10 * dlog_a) / 3};
+    }
+};
+
+double gvf_step(const Section& prev, const Section& next, double z, double ds, bool upstream,
+                bool reversal) {
+    const double sign = upstream ? 1 : -1;
+    const double dq = reversal ? 0 : std::max(0., sign * (prev.q - next.q));
+    const double rhs = prev.energy(std::max(z, prev.c.bed + prev.floor), sign * ds / 2, sign * dq).first;
+    auto energy = [&](double eta) { return next.energy(eta, -sign * ds / 2, -sign * dq); };
+    double lo = next.c.bed + next.floor;
+    double hi = lo + std::abs(rhs - lo) + 1;
+    for (int it = 0; it < 64 && (energy(hi).first < rhs || energy(hi).second <= 0); ++it)
+        hi += hi - lo;
+    // Find the rising limb for a downstream step with strong drag.
+    if (!upstream && energy(lo).second < 0) {
+        double right = hi;
+        for (int i = 0; i < 48; ++i) {
+            const double mid = (lo + right) / 2;
+            if (energy(mid).second < 0) lo = mid;
+            else right = mid;
+        }
+        lo = right;
+    }
+    if (energy(lo).first >= rhs) return lo;
+    double eta = std::clamp(z, lo, hi);
+    for (int it = 0; it < 80; ++it) {
+        const auto [e, slope] = energy(eta);
+        const double residual = e - rhs;
+        if (std::abs(residual) < 2e-13 * (1 + std::abs(eta))) return eta;
+        if (residual > 0) hi = eta;
+        else lo = eta;
+        const double trial = eta - residual / slope;
+        eta = (trial > lo && trial < hi) ? trial : (lo + hi) / 2;
+    }
+    throw std::runtime_error("failed to converge in warm start");
+}
+} // namespace
+
+double integrate_gvf(const std::vector<Cell<double>>& cells, bool from_right, double stage,
+                     double q_left, double q_right, const double* q, double* stages) {
+    const auto n = cells.size();
+    const auto index = [&](size_t k) { return from_right ? n - 1 - k : k; };
+    const auto flow = [&](size_t k) { return k == n ? (from_right ? q_left : q_right) : q[index(k)]; };
+    double prev_q = from_right ? q_right : q_left;
+    size_t prev = index(0);
+    for (size_t k = 0; k <= n; ++k) {
+        const auto i = k == n ? prev : index(k);
+        const double curr_q = flow(k);
+        const double ds = ((k > 0 ? cells[prev].dx : 0) + (k < n ? cells[i].dx : 0)) * 0.5;
+        stage = gvf_step({cells[prev], prev_q}, {cells[i], curr_q}, stage, ds,
+                         from_right == (prev_q + curr_q >= 0), prev_q * curr_q < 0);
+        if (k < n) stages[i] = stage;
+        prev = i;
+        prev_q = curr_q;
+    }
+    return stage;
+}
+} // namespace venant
