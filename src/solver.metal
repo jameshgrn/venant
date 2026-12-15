@@ -436,3 +436,31 @@ kernel void initial_samples(device const Cell<float>* cells [[buffer(cell_slot)]
 }
 
 #include "muscl.metal"
+
+kernel void save_clock(device const Clock& state [[buffer(clock_slot)]],
+                       device Clock& record [[buffer(rk_phase_slot)]]) {
+    record = state;
+}
+
+#include "venant/device_pullback.hpp"
+
+#define VA_KERNEL(NAME, BODY) \
+kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
+              device reverse::Node<float>* nodes [[buffer(1)]], \
+              device reverse::Frame<float>* frames [[buffer(2)]], \
+              device const reverse::End* ends [[buffer(3)]], \
+              device reverse::Load<float>* loads [[buffer(4)]], \
+              device const reverse::Tick<float>* ticks [[buffer(5)]], \
+              device const State<float>* obs [[buffer(6)]], \
+              device float* time_bar [[buffer(7)]], uint i [[thread_position_in_grid]]) { \
+    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar}; \
+    BODY \
+}
+
+VA_KERNEL(prepare, reverse::prepare(w,i);)
+VA_KERNEL(evolve, reverse::evolve(w,i);)
+VA_KERNEL(inject, reverse::inject(w,i);)
+VA_KERNEL(update, reverse::transpose_update(w,i);)
+VA_KERNEL(faces, reverse::transpose_faces(w,i);)
+VA_KERNEL(recon, reverse::transpose_reconstruction(w,i);)
+VA_KERNEL(time, threadgroup reverse::Peak<float> peaks[reverse::group]; reverse::transpose_time(w,i,peaks);)

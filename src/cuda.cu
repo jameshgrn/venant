@@ -1,4 +1,4 @@
-#include "venant/model.hpp"
+#include "venant/adjoint.hpp"
 #include "venant/muscl.hpp"
 #include "venant/physics.hpp"
 
@@ -1162,6 +1162,8 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const std::size_t h_off_final_rb = reserve_host(input.cells.size(), sizeof(State<T>));
     const std::size_t h_off_err_rb = reserve_host(UseKahan ? input.cells.size() : 1, sizeof(T));
     const std::size_t h_off_vol_rb = reserve_host(volume_count, sizeof(Volume<T>));
+    auto* trace = options.trace;
+    const auto log_offset = trace ? reserve_host(Trajectory::window,sizeof(ControlBlock<T>)) : 0;
     const std::size_t total_pinned_bytes = h_cursor;
 
     auto& ws = CudaWorkspace::thread_local_instance();
@@ -1313,7 +1315,8 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         total_gpu_ms += static_cast<double>(init_ms);
     }
 
-    const unsigned batch_steps = options.batch_steps != 0
+    auto* recorded = static_cast<ControlBlock<T>*>(h_ptr(log_offset));
+    const unsigned batch_steps = trace ? Trajectory::window : options.batch_steps != 0
         ? options.batch_steps
         : static_cast<unsigned>(std::clamp<std::size_t>(
               2'000'000 / std::max<std::size_t>(1, input.cells.size()), 64, 512));
@@ -1328,6 +1331,10 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
 
             choose_step_kernel<T><<<1, block_width, 0, stream>>>(
                 d_options, d_ctrl, d_partials, d_intervals);
+            if (trace) {
+                VENANT_CUDA_CHECK(cudaMemcpyAsync(recorded + step, d_ctrl, sizeof(ControlBlock<T>),
+                                                 cudaMemcpyDeviceToHost, stream));
+            }
             if (second_order) {
                 if (endpoint_groups != 0) {
                     rk_series_endpoints_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
@@ -1370,6 +1377,17 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     while (h_ctrl_rb->interval < interval_count) {
         const std::uint64_t previous_steps = h_ctrl_rb->steps;
         const unsigned parity = static_cast<unsigned>(previous_steps & 1u);
+        if (trace) {
+            trace->compensated = UseKahan;
+            trace->checkpoints.emplace_back(read_device_states_as_double(d_state_a, input.cells.size(), stream));
+            if constexpr (UseKahan) {
+                std::vector<T> err(input.cells.size());
+                VENANT_CUDA_CHECK(cudaMemcpyAsync(err.data(), d_err_a, err.size() * sizeof(T),
+                                                 cudaMemcpyDeviceToHost, stream));
+                VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+                trace->errors.emplace_back(err.begin(),err.end());
+            }
+        }
         if (use_graph) {
             if (graph_handles[parity].exec == nullptr) {
                 cudaGraph_t graph = nullptr;
@@ -1417,6 +1435,12 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                 detail + ")");
         }
         check_errors(h_ctrl_rb->errors);
+        if (trace) {
+            for (std::size_t j = 0; j < h_ctrl_rb->steps - previous_steps; ++j) {
+                const auto& q = recorded[j];
+                trace->steps.push_back({q.forcing_time, q.dt, q.write_sample ? q.interval : 0});
+            }
+        }
         if (h_ctrl_rb->interval < interval_count && h_ctrl_rb->steps == previous_steps) {
             throw std::runtime_error("CUDA command batch did not advance the simulation");
         }
@@ -1666,6 +1690,101 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
         both.samples.insert(both.samples.end(), b.samples.begin() + t * nb, b.samples.begin() + (t + 1) * nb);
     }
     return both;
+}
+
+} // namespace venant
+
+#include "venant/device_record.hpp"
+
+namespace venant {
+namespace {
+
+template<class T, reverse::Pass pass>
+__global__ void __launch_bounds__(reverse::group) transpose_kernel(reverse::Grid<T> w) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if constexpr (pass == reverse::prepare_faces) reverse::prepare(w,i);
+    if constexpr (pass == reverse::advance) reverse::evolve(w,i);
+    if constexpr (pass == reverse::observation) reverse::inject(w,i);
+    if constexpr (pass == reverse::update_bar) reverse::transpose_update(w,i);
+    if constexpr (pass == reverse::face_bar) reverse::transpose_faces(w,i);
+    if constexpr (pass == reverse::recon_bar) reverse::transpose_reconstruction(w,i);
+    if constexpr (pass == reverse::clock_bar) {
+        __shared__ reverse::Peak<T> peaks[reverse::group];
+        reverse::transpose_time(w,i,peaks);
+    }
+}
+
+template<class T>
+void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge) {
+    reverse::Record<T> r(tr,g,stage,discharge);
+    std::size_t offset = 0;
+    auto reserve = [&](std::size_t count, std::size_t size) {
+        const std::size_t begin = offset;
+        offset += align256(std::max<std::size_t>(count,1) * size);
+        return begin;
+    };
+    const auto ns = reserve(r.nodes.size(),sizeof(reverse::Node<T>));
+    const auto fs = reserve(r.nodes.size()*(Trajectory::window+1),sizeof(reverse::Frame<T>));
+    const auto es = reserve(r.ends.size(),sizeof(reverse::End));
+    const auto ls = reserve(r.loads.size(),sizeof(reverse::Load<T>));
+    const auto ts = reserve(r.ticks.size(),sizeof(reverse::Tick<T>));
+    const auto os = reserve(r.obs.size(),sizeof(State<T>));
+    const auto cs = reserve(1,sizeof(T));
+    auto& ws = CudaWorkspace::thread_local_instance();
+    int device = 0;
+    VENANT_CUDA_CHECK(cudaGetDevice(&device));
+    ws.ensure(device,offset,1);
+    const auto stream = ws.stream();
+    auto* base = ws.d_bytes();
+    reverse::Grid<T> w{{}, reinterpret_cast<reverse::Node<T>*>(base+ns),
+                       reinterpret_cast<reverse::Frame<T>*>(base+fs),
+                       reinterpret_cast<reverse::End*>(base+es),
+                       reinterpret_cast<reverse::Load<T>*>(base+ls),
+                       reinterpret_cast<reverse::Tick<T>*>(base+ts),
+                       reinterpret_cast<State<T>*>(base+os),reinterpret_cast<T*>(base+cs)};
+    auto upload = [&](std::size_t start,const auto& values) {
+        if (!values.empty())
+            VENANT_CUDA_CHECK(cudaMemcpyAsync(base+start,values.data(),values.size()*sizeof(values[0]),
+                                              cudaMemcpyHostToDevice,stream));
+    };
+    upload(ns,r.nodes);
+    upload(es,r.ends);
+    upload(ls,r.loads);
+    upload(ts,r.ticks);
+    upload(os,r.obs);
+    VENANT_CUDA_CHECK(cudaMemsetAsync(w.clock,0,sizeof(T),stream));
+    r.execute([&] { upload(fs,r.initial); }, [&](reverse::Pass pass, Index count) {
+        w.p = r.p;
+        const auto groups = groups_for(count,reverse::group);
+#define VA_LAUNCH(name) case reverse::name: \
+    transpose_kernel<T,reverse::name><<<groups,reverse::group,0,stream>>>(w); break
+        switch (pass) {
+            VA_LAUNCH(prepare_faces);
+            VA_LAUNCH(advance);
+            VA_LAUNCH(observation);
+            VA_LAUNCH(update_bar);
+            VA_LAUNCH(face_bar);
+            VA_LAUNCH(recon_bar);
+            VA_LAUNCH(clock_bar);
+        }
+#undef VA_LAUNCH
+    }, [&] {
+        VENANT_CUDA_CHECK(cudaGetLastError());
+        VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    });
+    VENANT_CUDA_CHECK(cudaMemcpyAsync(r.nodes.data(),w.nodes,r.nodes.size()*sizeof(r.nodes[0]),
+                                     cudaMemcpyDeviceToHost,stream));
+    if (!r.loads.empty())
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(r.loads.data(),w.loads,r.loads.size()*sizeof(r.loads[0]),
+                                         cudaMemcpyDeviceToHost,stream));
+    VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    r.collect(g);
+}
+} // namespace
+
+void reverse_cuda(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge) {
+    if (tr.backend == Trajectory::Backend::cuda64) cuda_pullback<double>(tr,g,stage,discharge);
+    else cuda_pullback<float>(tr,g,stage,discharge);
 }
 
 } // namespace venant

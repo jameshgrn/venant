@@ -14,6 +14,11 @@ struct Step {
 
 struct Trajectory {
     static constexpr unsigned window = 24;
+    enum class Backend { cpu, metal, cuda, cuda64 };
+    Backend backend = Backend::cpu;
+    std::filesystem::path library;
+    bool compensated = false;
+    std::vector<std::vector<double>> errors;
     Case input;
     Options options;
     Scheme scheme;
@@ -26,6 +31,10 @@ struct Adjoint {
     std::vector<State<double>> initial;
     std::vector<double> boundaries, samples, bases, scales;
 };
+
+using DeviceReverse = void(const Trajectory&, Adjoint&, const double*, const double*);
+DeviceReverse reverse_metal;
+DeviceReverse reverse_cuda;
 
 Adjoint pullback(const Trajectory& trace, const double* stage, const double* discharge,
                  const double* area_end, const double* discharge_end);

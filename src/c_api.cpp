@@ -234,9 +234,11 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
 
         std::unique_ptr<venant::Trajectory> trajectory;
         if (retained) {
-            if (options->backend != VENANT_BACKEND_CPU_FP64 && options->backend != VENANT_BACKEND_CPU_FP32)
-                throw std::invalid_argument("trajectory recording unavailable on this device");
             trajectory = std::make_unique<venant::Trajectory>();
+            using Backend = venant::Trajectory::Backend;
+            if (options->backend == VENANT_BACKEND_METAL) trajectory->backend = Backend::metal;
+            if (options->backend == VENANT_BACKEND_CUDA) trajectory->backend = Backend::cuda;
+            if (options->backend == VENANT_BACKEND_CUDA_FP64) trajectory->backend = Backend::cuda64;
             trajectory->options = opts;
             trajectory->scheme = scheme;
             opts.trace = trajectory.get();
@@ -266,6 +268,7 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
                 ? std::filesystem::path(options->metallib_path)
                 : std::filesystem::path(VENANT_DEFAULT_METALLIB);
 
+        if (trajectory) trajectory->library = metallib;
         venant::Result result;
 #if VENANT_HAS_CUDA
         if (members >= 4 && (options->backend == VENANT_BACKEND_CUDA ||

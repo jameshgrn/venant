@@ -87,3 +87,30 @@ def test_dry_area_projection_and_invalid_inputs() -> None:
         venant.solve(case, duration=10, sample_interval=10, backend="cpu")
     with pytest.raises(ValueError, match="cotangent"):
         _net().vjp(duration=10, sample_interval=10, cotangent_stage=np.ones((3, 2)))
+
+
+@pytest.mark.parametrize("scheme", ["first", "second"])
+@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+def test_device_pullback(backend: venant.Backend, scheme: venant.Scheme) -> None:
+    net = _net()
+    weights = np.array([[1.0], [0.4], [-0.3], [1.1]])
+    opts = dict(
+        duration=90.0,
+        sample_interval=30.0,
+        scheme=scheme,
+        cotangent_stage=weights,
+        cotangent_discharge=0.02 * weights,
+        cotangent_final_area=np.linspace(-1, 1, 13),
+        cotangent_final_discharge=np.ones(13) * 0.01,
+    )
+    ref = net.vjp(backend="cpu", **opts)
+    try:
+        result = net.vjp(backend=backend, **opts)
+    except RuntimeError as exc:
+        if "unavailable" in str(exc) or "no Metal device" in str(exc) or "no CUDA device" in str(exc):
+            pytest.skip(str(exc))
+        raise
+    for key in ref.__dataclass_fields__:
+        if key != "forward":
+            expected, actual = getattr(ref, key), getattr(result, key)
+            assert np.linalg.norm(expected - actual) < 0.01 * (1 + np.linalg.norm(expected)), key

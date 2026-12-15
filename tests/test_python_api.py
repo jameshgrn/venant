@@ -446,3 +446,36 @@ def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tm
     else:
         assert auto_large.device.startswith("CPU FP64")
         assert core._METAL_DEVICE_UNAVAILABLE is True
+
+
+@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+@pytest.mark.parametrize("scheme", ["first", "second"])
+def test_device_vjp_series_and_lateral(backend: venant.Backend, scheme: venant.Scheme) -> None:
+    n = venant.Network()
+    x = np.arange(10)
+    n.add_reach(
+        "r",
+        dx=25,
+        bed=0.03 * x,
+        width=10.0,
+        manning=0.03,
+        initial_stage=3.0 + 0.01 * x,
+        initial_discharge=12.0,
+        storage_depth=2.0,
+        storage_slope=0.25,
+    )
+    n.add_series_boundary("r", "left", "discharge", times=[0, 70], values=[12, 18])
+    n.add_pulse_boundary("r", "right", "stage", base=3.1)
+    n.add_lateral_series("r", times=[0, 15, 70], values=[1, 3, 2])
+    n.add_gauge("g", "r", 84)
+    options = dict(duration=70, sample_interval=35, scheme=scheme, cotangent_stage=np.ones((3, 1)))
+    ref = n.vjp(backend="cpu", **options)
+    try:
+        computed = n.vjp(backend=backend, **options)
+    except RuntimeError as exc:
+        if "unavailable" in str(exc) or "no Metal device" in str(exc) or "no CUDA device" in str(exc):
+            cast(Any, pytest.skip)(str(exc))
+        raise
+    np.testing.assert_allclose(computed.forward.stage, ref.forward.stage, atol=2e-5)
+    np.testing.assert_allclose(computed.d_boundary_samples, ref.d_boundary_samples, atol=3e-4, rtol=0.01)
+    assert np.isfinite(computed.d_bed).all()

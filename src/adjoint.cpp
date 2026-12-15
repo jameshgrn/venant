@@ -286,6 +286,16 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
     for (std::size_t i = 0; i < n; ++i)
         g.initial[i] = {area_end ? area_end[i] : 0., discharge_end ? discharge_end[i] : 0.};
 
+    if (trace.backend != Trajectory::Backend::cpu) {
+#if VENANT_HAS_METAL
+        if (trace.backend == Trajectory::Backend::metal) reverse_metal(trace,g,stage,discharge);
+#endif
+#if VENANT_HAS_CUDA
+        if (trace.backend != Trajectory::Backend::metal) reverse_cuda(trace,g,stage,discharge);
+#endif
+        inject(c,c.initial,g,0,stage,discharge);
+        return g;
+    }
     ad::Tape tape;
     struct Reset { ~Reset() { ad::active = nullptr; } } reset;
     ad::active = &tape;

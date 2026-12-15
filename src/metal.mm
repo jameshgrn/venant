@@ -1,7 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "venant/model.hpp"
+#include "venant/adjoint.hpp"
 #include "venant/muscl.hpp"
 
 #include <algorithm>
@@ -431,7 +431,14 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         if (second_order) {
             result.device += " (MUSCL SSPRK2)";
         }
-        const unsigned batch_steps = options.batch_steps != 0
+        auto* trace = options.trace;
+        const auto save = trace ? pipeline(device, library, @"save_clock") : nil;
+        id<MTLBuffer> clocks = nil;
+        if (trace) {
+            trace->compensated = true;
+            clocks = buffer<Clock>(device, Trajectory::window, @"Step clocks");
+        }
+        const unsigned batch_steps = trace ? Trajectory::window : options.batch_steps != 0
             ? options.batch_steps
             : static_cast<unsigned>(std::clamp<std::size_t>(
                   2'000'000 / std::max<std::size_t>(1, input.cells.size()), 64, 512));
@@ -448,6 +455,11 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     }
                 }
                 const auto previous_steps = clock->steps;
+                if (trace) {
+                    trace->checkpoints.emplace_back(read_states_as_double(buffers[state_in_slot], input.cells.size()));
+                    const auto* err = contents<float>(buffers[area_err_in_slot]);
+                    trace->errors.emplace_back(err, err + input.cells.size());
+                }
                 if (previous_steps == 0) {
                     dispatch(encoder, reduction, update_groups, update_width);
                     if (initial_groups != 0) {
@@ -466,6 +478,10 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                                 offset:0 atIndex:area_err_out_slot];
                     // The previous update supplied the CFL partials for this step.
                     dispatch(encoder, choose, 1, choose_width);
+                    if (trace) {
+                        [encoder setBuffer:clocks offset:step * sizeof(Clock) atIndex:rk_phase_slot];
+                        dispatch(encoder, save, 1, 1);
+                    }
                     if (second_order) {
                         if (endpoint_groups != 0) {
                             const Index phase = 0;
@@ -515,6 +531,13 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                         detail + ")");
                 }
                 check_errors(*errors);
+                if (trace) {
+                    const auto* recorded = contents<Clock>(clocks);
+                    for (unsigned j = 0; j < clock->steps - previous_steps; ++j) {
+                        const auto& q = recorded[j];
+                        trace->steps.push_back({q.forcing_time, q.dt, q.write_sample ? q.interval : 0});
+                    }
+                }
                 if (clock->interval < interval_count && clock->steps == previous_steps) {
                     throw std::runtime_error("Metal command batch did not advance the simulation");
                 }
@@ -552,4 +575,53 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
     }
 }
 
+} // namespace venant
+
+#include "venant/device_record.hpp"
+
+namespace venant {
+void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge) {
+    @autoreleasepool {
+        reverse::Record<float> r(tr,g,stage,discharge);
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        NSError* error = nil;
+        auto path = [NSString stringWithUTF8String:tr.library.c_str()];
+        auto library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+        if (!library || !queue) throw std::runtime_error("Metal pullback setup failed: "+error_text(error));
+        id<MTLComputePipelineState> pipes[] = {
+            pipeline(device,library,@"va_prepare"), pipeline(device,library,@"va_evolve"),
+            pipeline(device,library,@"va_inject"), pipeline(device,library,@"va_update"),
+            pipeline(device,library,@"va_faces"), pipeline(device,library,@"va_recon"),
+            pipeline(device,library,@"va_time")};
+        auto nodes = upload(device,r.nodes,@"Pullback nodes");
+        auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+1),@"Replay");
+        auto loads = upload(device,r.loads,@"Forcing");
+        auto time = buffer<float>(device,1,@"Clock adjoint");
+        *contents<float>(time) = 0;
+        id<MTLBuffer> buffers[] = {nodes,frames,upload(device,r.ends,@"Ports"),loads,
+                                   upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),time};
+        id<MTLCommandBuffer> commands;
+        id<MTLComputeCommandEncoder> enc;
+        r.execute([&] {
+            std::copy(r.initial.begin(),r.initial.end(),contents<reverse::Frame<float>>(frames));
+            commands = [queue commandBuffer];
+            enc = [commands computeCommandEncoder];
+            if (!enc) throw std::runtime_error("failed to encode Metal reverse step");
+            for (unsigned i=0; i<7; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:1+i];
+        }, [&](reverse::Pass pass, Index count) {
+            [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
+            dispatch(enc,pipes[pass],groups_for(count,reverse::group),reverse::group);
+        }, [&] {
+            [enc endEncoding];
+            [commands commit];
+            [commands waitUntilCompleted];
+            if ([commands status] != MTLCommandBufferStatusCompleted)
+                throw std::runtime_error("Metal pullback failed: "+error_text([commands error]));
+        });
+        std::copy_n(contents<reverse::Node<float>>(nodes),r.nodes.size(),r.nodes.data());
+        std::copy_n(contents<reverse::Load<float>>(loads),r.loads.size(),r.loads.data());
+        r.collect(g);
+    }
+}
 } // namespace venant

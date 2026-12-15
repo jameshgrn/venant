@@ -8,10 +8,14 @@
 #endif
 
 #include "venant/types.hpp"
+#include "venant/tangent.hpp"
 
 namespace venant {
 
 namespace detail {
+using tangent::sqrt;
+using tangent::fabs;
+using tangent::Dual;
 
 #if defined(__METAL_VERSION__)
 using metal::fabs;
@@ -46,6 +50,22 @@ template<class T> VENANT_HD inline T positive_cbrt(T value) {
 #else
     return std::cbrt(value);
 #endif
+}
+
+template<class T> VENANT_HD inline bool isfinite_val(Dual<T> a) { return isfinite_val(a.v); }
+template<class T> VENANT_HD inline Dual<T> positive_cbrt(Dual<T> a) {
+    const T r = positive_cbrt(a.v);
+    return {r, r > 0 ? a.d/(3*r*r) : T(0)};
+}
+template<class T> VENANT_HD inline Dual<T> smaller(Dual<T> a, Dual<T> b) {
+    const auto x = a.v < b.v ? a : b;
+    const T tol = sizeof(T) == 4 ? T(5e-7) : T(1e-13);
+    return fabs(a.v-b.v) <= tol * larger(T(1), fabs(x.v)) ? Dual<T>(x.v,(a.d+b.d)*T(0.5)) : x;
+}
+template<class T> VENANT_HD inline Dual<T> larger(Dual<T> a, Dual<T> b) {
+    const auto x = a.v > b.v ? a : b;
+    const T tol = sizeof(T) == 4 ? T(5e-7) : T(1e-13);
+    return fabs(a.v-b.v) <= tol * larger(T(1), fabs(x.v)) ? Dual<T>(x.v,(a.d+b.d)*T(0.5)) : x;
 }
 
 template<class T> VENANT_HD inline T pressure(T width, T side_slope, T h) {
@@ -498,6 +518,11 @@ template<class T> VENANT_HD inline T solve_quadratic_drag(T rhs, T alpha) {
         return rhs;
     }
     return (T(2) * rhs) / (T(1) + sqrt(T(1) + T(4) * alpha * fabs(rhs)));
+}
+
+template<class T> VENANT_HD inline Dual<T> solve_quadratic_drag(Dual<T> rhs, Dual<T> alpha) {
+    const T q = solve_quadratic_drag(rhs.v,alpha.v);
+    return {q,(rhs.d-alpha.d*fabs(q)*q)/(T(1)+T(2)*alpha.v*fabs(q))};
 }
 
 template<class T> VENANT_HD inline T manning_discharge(Cell<T> cell, T q, T h, T dt) {

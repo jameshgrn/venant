@@ -23,7 +23,7 @@ if(APPLE AND VENANT_ENABLE_METAL)
                 -o "${CMAKE_CURRENT_BINARY_DIR}/solver.air"
         COMMAND xcrun -sdk macosx metallib "${CMAKE_CURRENT_BINARY_DIR}/solver.air"
                 -o "${VENANT_METALLIB}"
-        DEPENDS src/solver.metal src/muscl.metal include/venant/muscl.hpp include/venant/physics.hpp include/venant/types.hpp
+        DEPENDS src/solver.metal include/venant/device_pullback.hpp include/venant/tangent.hpp src/muscl.metal include/venant/muscl.hpp include/venant/physics.hpp include/venant/types.hpp
         BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/solver.air"
         VERBATIM
     )
