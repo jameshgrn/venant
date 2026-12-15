@@ -1,7 +1,8 @@
 {
-  "evaluator_sha256": "3c3da01fc228cc7239633fea87cbf4803a4d26e82d2a641f0aa1211a041b0d08",
-  "timestamp_unix": 1797374162.256,
-  "eval_wall_s": 19.316,
+  "platform": "metal",
+  "evaluator_sha256": "1abdd1243f966cc050c1866b88fb615536534d8f123e756491fdf908e152aaee",
+  "timestamp_unix": 1797374945.848,
+  "eval_wall_s": 18.589,
   "quick_mode": false,
   "hard_gates": {
     "readonly_zones": {
@@ -13,7 +14,7 @@
     "cell_32b_budget": {
       "pass": true,
       "cell_fp64_bytes": 64,
-      "metal_static_assert_32b": true
+      "static_assert_32b": true
     },
     "build_test_lint": {
       "pass": true,
@@ -23,31 +24,31 @@
       "pytest_core": true,
       "ruff": true,
       "ty": true,
-      "seconds": 12.58,
+      "seconds": 12.172,
       "failure_tail": ""
     },
     "c_property_and_mass": {
       "pass": true,
       "cpu_stage_drift_m": 2.220446049250313e-15,
-      "metal_stage_drift_m": 1.0490417481356928e-06,
+      "gpu_stage_drift_m": 1.0490417481356928e-06,
       "cpu_vol_residual": 1.7300030166104403e-16,
-      "metal_vol_residual": 1.6047749162123654e-16
+      "gpu_vol_residual": 1.6047749162123654e-16
     },
-    "cuda_source_sync": {
+    "cuda_and_hardware": {
       "pass": true
     },
     "all_passed": true
   },
   "speed": {
-    "w1_metal_2nd_262k_s": 0.237274,
+    "w1_gpu_2nd_262k_s": 0.215944,
     "w1_steps": 794,
-    "w2_metal_2nd_branched_4k_s": 0.152745,
+    "w2_gpu_2nd_branched_4k_s": 0.140552,
     "w2_steps": 1856,
-    "w3_cpu_2nd_branched_32k_s": 0.599178,
+    "w3_cpu_2nd_branched_32k_s": 0.546342,
     "w3_steps": 475,
-    "w4_ensemble_256_delta_wall_s": 0.241161,
-    "w4_gpu_s": 0.161768,
-    "w5_warm_start_4k_s": 0.143994
+    "w4_ensemble_256_delta_wall_s": 0.233361,
+    "w4_gpu_s": 0.151317,
+    "w5_warm_start_4k_s": 0.146551
   },
   "accuracy": {
     "a1_bernoulli_2nd_stage_err_m": 0.02074102,

@@ -1,0 +1,118 @@
+{
+  "platform": "cuda",
+  "evaluator_sha256": "1abdd1243f966cc050c1866b88fb615536534d8f123e756491fdf908e152aaee",
+  "timestamp_unix": 1797374919.192,
+  "eval_wall_s": 27.486,
+  "quick_mode": false,
+  "hard_gates": {
+    "readonly_zones": {
+      "pass": true,
+      "paper_untouched": true,
+      "evaluator_untouched": true,
+      "detail": ""
+    },
+    "cell_32b_budget": {
+      "pass": true,
+      "cell_fp64_bytes": 64,
+      "static_assert_32b": true
+    },
+    "build_test_lint": {
+      "pass": true,
+      "cmake_build": true,
+      "ctest_cpu": true,
+      "ctest_cuda": true,
+      "pytest_core": true,
+      "ruff": true,
+      "ty": true,
+      "seconds": 21.345,
+      "failure_tail": ""
+    },
+    "c_property_and_mass": {
+      "pass": true,
+      "cpu_stage_drift_m": 2.220446049250313e-15,
+      "gpu_stage_drift_m": 1.3351440428799322e-06,
+      "cpu_vol_residual": 3.9732866422599033e-17,
+      "gpu_vol_residual": 1.4068835970647906e-16
+    },
+    "cuda_and_hardware": {
+      "pass": true,
+      "visible_gpu_count": 2,
+      "gpus": [
+        "0, NVIDIA L40S, 46068 MiB",
+        "1, NVIDIA L40S, 46068 MiB"
+      ],
+      "zmm_avx512_insns": 0,
+      "ymm_avx2_insns": 0,
+      "fma_packed_insns": 0
+    },
+    "all_passed": true
+  },
+  "speed": {
+    "w1_gpu_2nd_262k_s": 0.050226,
+    "w1_steps": 794,
+    "w2_gpu_2nd_branched_4k_s": 0.070883,
+    "w2_steps": 1856,
+    "w3_cpu_2nd_branched_32k_s": 0.278318,
+    "w3_steps": 475,
+    "w4_ensemble_256_delta_wall_s": 0.114225,
+    "w4_gpu_s": 0.050587,
+    "w5_warm_start_4k_s": 0.199963,
+    "w6_cuda_2nd_2m_s": 0.221309,
+    "w6_steps": 262,
+    "w7_dual_l40s_ensemble_512_wall_s": 0.19627,
+    "w7_gpu_s": 0.064557
+  },
+  "accuracy": {
+    "a1_bernoulli_2nd_stage_err_m": 0.02073346,
+    "a1_bernoulli_2nd_q_rel_err": 0.00945471,
+    "a1_detail_cpu_2nd_m": 0.00852239,
+    "a1_detail_cpu_1st_m": 0.06107414,
+    "a2_simple_wave_stage_rmse_m": 0.00688395,
+    "a3_ritter_stage_rmse_m": 0.02262328,
+    "a4_junction_coarse_err": 0.00865143
+  },
+  "x_regime": {
+    "score": 0.0,
+    "max_score": 40.0,
+    "cases": {
+      "r1_dry_tributary_steady": {
+        "pass": false,
+        "error": "CPU solver found an unsupported or nonfinite boundary or junction flux (at t=0.000000 s: junction 0 (ports 1, 5, 2; cells 23, 63, 24) failed common-stage subcritical closure (port 5 (cell 63 right) has dry adjacent state (depth=0.000000 m, "
+      },
+      "r2_dry_tributary_flash_inflow": {
+        "pass": false,
+        "error": "CPU solver found an unsupported or nonfinite boundary or junction flux (at t=0.000000 s: boundary 1 (port 4, cell 40 left, kind=discharge) has dry adjacent state (depth=0.000000 m, bed=4.400000 m); open ports require depth > 1e-5 m and Fr <"
+      },
+      "r3_tributary_draining_dry": {
+        "pass": false,
+        "error": "CPU solver found an unsupported or nonfinite boundary or junction flux (at t=0.000000 s: boundary 1 (port 4, cell 40 left, kind=discharge) has supercritical adjacent state (depth=0.500000 m, |u|=4.166667 m/s, c=2.214345 m/s, Fr=1.881670 >= "
+      },
+      "r4_supercritical_tributary_junction": {
+        "pass": false,
+        "error": "CPU solver found an unsupported or nonfinite boundary or junction flux (at t=0.000000 s: boundary 1 (port 4, cell 48 left, kind=discharge) has supercritical adjacent state (depth=1.050000 m, |u|=5.714286 m/s, c=3.208891 m/s, Fr=1.780766 >= "
+      },
+      "r5_supercritical_open_ports": {
+        "pass": false,
+        "error": "CPU solver found an unsupported or nonfinite boundary or junction flux (at t=0.000000 s: boundary 0 (port 0, cell 0 left, kind=discharge) has supercritical adjacent state (depth=0.900000 m, |u|=6.250000 m/s, c=2.970856 m/s, Fr=2.103771 >= 1"
+      },
+      "r6_tidal_mudflat_port_drying": {
+        "pass": false,
+        "error": "CPU solver found an unsupported or nonfinite boundary or junction flux (at t=457.461261 s: boundary 1 (port 1, cell 31 right, kind=stage) has supercritical adjacent state (depth=0.373427 m, |u|=1.931190 m/s, c=1.913654 m/s, Fr=1.009164 >= 1"
+      },
+      "r7_ensemble_fault_isolation": {
+        "pass": false,
+        "error": "CUDA solver found an unsupported or nonfinite boundary or junction flux (at t=0.000000 s: boundary 14 (port 14, cell 168 left, kind=discharge) has supercritical adjacent state (depth=0.300000 m, |u|=20.000000 m/s, c=1.715224 m/s, Fr=11.6602"
+      },
+      "r8_regime_transition_continuity": {
+        "pass": false,
+        "error": "CPU solver found an unsupported or nonfinite boundary or junction flux (at t=0.000000 s: boundary 1 (port 4, cell 32 left, kind=discharge) has supercritical adjacent state (depth=0.400000 m, |u|=3.125000 m/s, c=1.980571 m/s, Fr=1.577828 >= "
+      }
+    }
+  },
+  "x_differentiable": {
+    "implemented": false,
+    "score": 0.0,
+    "max_score": 75.0,
+    "detail": "venant.case_vjp / Network.vjp not yet implemented"
+  }
+}

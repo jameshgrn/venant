@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Tamper-proof evaluation harness for the `venant` Speed + Accuracy + Differentiable/All-Regime hillclimb.
+"""Tamper-proof multi-platform evaluation harness for the `venant` hillclimb.
+
+Supports both:
+  - `--platform metal` (Apple Silicon M3 Max Metal GPU + ARM multicore CPU)
+  - `--platform cuda`  (UNC River Dual NVIDIA L40S GPUs + Dual-Socket AVX-512 EPYC CPU via SLURM)
 
 DO NOT MODIFY THIS FILE DURING HILLCLIMBING.
-`baseline_v0.json` stores the SHA-256 digest of this evaluator and verifies immutability on every comparison run.
+Baseline JSON receipts store the SHA-256 digest of this evaluator and verify immutability on every run.
 """
 
 from __future__ import annotations
@@ -11,12 +15,15 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import re
+import shutil
 import statistics
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy.optimize import brentq, minimize
@@ -27,6 +34,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 EVALUATOR_PATH = Path(__file__).resolve()
 GRAVITY = 9.80665
 BASELINE_BRANCH = "feat/venant-baseline"
+PlatformName = Literal["metal", "cuda"]
+
+
+def _detect_platform(requested: str) -> PlatformName:
+    if requested == "metal":
+        return "metal"
+    if requested == "cuda":
+        return "cuda"
+    return "metal" if sys.platform == "darwin" else "cuda"
 
 
 def _sha256_file(path: Path) -> str:
@@ -37,12 +53,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _run_cmd(args: list[str], *, timeout: float = 180.0) -> tuple[bool, str, float]:
+def _run_cmd(args: list[str], *, timeout: float = 240.0, cwd: Path | None = None) -> tuple[bool, str, float]:
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
             args,
-            cwd=REPO_ROOT,
+            cwd=cwd or REPO_ROOT,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -50,9 +66,16 @@ def _run_cmd(args: list[str], *, timeout: float = 180.0) -> tuple[bool, str, flo
         )
         dt = time.perf_counter() - t0
         out = (proc.stdout + "\n" + proc.stderr).strip()
-        return proc.returncode == 0, out[-2000:], dt
-    except subprocess.TimeoutExpired:
-        return False, f"Timed out after {timeout}s: {' '.join(args)}", time.perf_counter() - t0
+        return proc.returncode == 0, out[-2500:], dt
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Command failed/timed out ({exc}): {' '.join(args)}", time.perf_counter() - t0
+
+
+def _python_runner_prefix() -> list[str]:
+    """Use current Python interpreter directly inside frozen SLURM venvs, or `uv run --no-sync` locally."""
+    if os.environ.get("VENANT_DIRECT_PYTHON") == "1":
+        return [sys.executable]
+    return ["uv", "run", "--no-sync", "python"]
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +136,6 @@ def _build_binary_tree_network(levels: int, cells_per_reach: int, *, dx: float =
     reach_len = cells_per_reach * dx
     slope = 2.0e-4
 
-    # Elevation at downstream end of reach k (1-indexed binary heap, root=1 is outlet)
     dn_elev: dict[int, float] = {1: 0.0}
     for k in range(1, n_reaches + 1):
         depth_level = int(math.floor(math.log2(k)))
@@ -178,14 +200,7 @@ def _build_binary_tree_network(levels: int, cells_per_reach: int, *, dx: float =
 
 
 def _build_looped_delta_network(cells_per_reach: int = 64, *, dx: float = 60.0) -> venant.Network:
-    """10-reach looped tidal delta network with split/rejoin islands and lateral inflow."""
-    # Topology:
-    # in1 (0->1), in2 (2->1) => junc J1(in1.R, in2.R, mid1.L)
-    # mid1 splits at J2(mid1.R, loopA.L, loopB.L)
-    # loopA splits at J3(loopA.R, subA1.L, cross.L)
-    # cross joins loopB at J4(loopB.R, cross.R, subB1.L)
-    # subA1 & subB1 rejoin at J5(subA1.R, subB1.R, out1.L)
-    # Wait: also add trib3 joining out1 -> out2 via J6(out1.R, trib3.R, out2.L) => 10 reaches, 64*10 = 640 cells!
+    """11-reach looped tidal delta network with split/rejoin islands and lateral inflow."""
     L = cells_per_reach * dx
     s = (np.arange(cells_per_reach, dtype=np.float64) + 0.5) * dx
     slope = 8.0e-5
@@ -259,26 +274,38 @@ def _build_looped_delta_network(cells_per_reach: int = 64, *, dx: float = 60.0) 
 # ---------------------------------------------------------------------------
 
 
-def run_hard_gates(baseline: dict[str, Any] | None, *, quick: bool = False) -> dict[str, Any]:
+def run_hard_gates(
+    platform: PlatformName,
+    build_dir: Path,
+    baseline: dict[str, Any] | None,
+    *,
+    quick: bool = False,
+) -> dict[str, Any]:
     gates: dict[str, Any] = {}
+    has_git = (REPO_ROOT / ".git").exists()
 
     # Gate 1: Immutable files & paper untouched
-    ok_paper, out_paper, _ = _run_cmd(["git", "diff", "--quiet", BASELINE_BRANCH, "--", "paper"])
-    has_tag, _, _ = _run_cmd(["git", "rev-parse", "--verify", "--quiet", "hillclimb-v0"])
+    ok_paper = True
+    out_paper = ""
     ok_lock = True
-    if has_tag:
-        ok_lock, _, _ = _run_cmd(
-            [
-                "git",
-                "diff",
-                "--quiet",
-                "hillclimb-v0",
-                "--",
-                "paper",
-                "benchmarks/hillclimb/evaluate.py",
-                "benchmarks/hillclimb/baseline_v0.json",
-            ]
-        )
+    if has_git:
+        ok_paper, out_paper, _ = _run_cmd(["git", "diff", "--quiet", BASELINE_BRANCH, "--", "paper"])
+        has_tag, _, _ = _run_cmd(["git", "rev-parse", "--verify", "--quiet", "hillclimb-v0"])
+        if has_tag:
+            ok_lock, _, _ = _run_cmd(
+                [
+                    "git",
+                    "diff",
+                    "--quiet",
+                    "hillclimb-v0",
+                    "--",
+                    "paper",
+                    "benchmarks/hillclimb/evaluate.py",
+                    "benchmarks/hillclimb/baseline_v0.json",
+                    "benchmarks/hillclimb/baseline_river_2xl40s_v0.json",
+                    "benchmarks/hillclimb/run_river_2xl40s.sh",
+                ]
+            )
     eval_sha = _sha256_file(EVALUATOR_PATH)
     ok_eval = ok_lock
     if baseline is not None and "evaluator_sha256" in baseline:
@@ -293,32 +320,40 @@ def run_hard_gates(baseline: dict[str, Any] | None, *, quick: bool = False) -> d
     # Gate 2: Cell<T> 32B GPU / 64B host ABI budget
     cell_64 = venant.CELL_DTYPE.itemsize == 64
     state_16 = venant.STATE_DTYPE.itemsize == 16
-    metal_mm = (REPO_ROOT / "src" / "metal.mm").read_text(encoding="utf-8")
-    static_32 = "sizeof(Cell<float>) == 32" in metal_mm
+    metal_mm_p = REPO_ROOT / "src" / "metal.mm"
+    cuda_cu_p = REPO_ROOT / "src" / "cuda.cu"
+    metal_txt = metal_mm_p.read_text(encoding="utf-8") if metal_mm_p.exists() else ""
+    cuda_txt = cuda_cu_p.read_text(encoding="utf-8") if cuda_cu_p.exists() else ""
+    static_32 = ("sizeof(Cell<float>) == 32" in metal_txt) or ("sizeof(Cell<float>) == 32" in cuda_txt)
     gates["cell_32b_budget"] = {
         "pass": bool(cell_64 and state_16 and static_32),
         "cell_fp64_bytes": int(venant.CELL_DTYPE.itemsize),
-        "metal_static_assert_32b": static_32,
+        "static_assert_32b": static_32,
     }
 
-    # Gate 3: Build + CTest (CPU & Metal) + targeted Pytest + Ruff + Ty
-    ok_build, out_build, dt_build = _run_cmd(["cmake", "--build", "build", "--parallel"], timeout=180.0)
+    # Gate 3: Build + CTest (CPU & Metal/CUDA) + targeted Pytest + (local Ruff & Ty)
+    gpu_label = "metal" if platform == "metal" else "cuda"
+    bdir_str = str(build_dir)
+    ok_build, out_build, dt_build = _run_cmd(["cmake", "--build", bdir_str, "--parallel"], timeout=240.0)
     ok_cpu, out_cpu, dt_cpu = (
-        _run_cmd(["ctest", "--test-dir", "build", "-L", "cpu", "--output-on-failure"], timeout=90.0)
+        _run_cmd(["ctest", "--test-dir", bdir_str, "-L", "cpu", "--output-on-failure"], timeout=120.0)
         if ok_build
         else (False, "build failed", 0.0)
     )
-    ok_mtl, out_mtl, dt_mtl = (
-        _run_cmd(["ctest", "--test-dir", "build", "-L", "metal", "--output-on-failure"], timeout=90.0)
+    ok_gpu_ctest, out_gpu_ctest, dt_gpu_ctest = (
+        _run_cmd(["ctest", "--test-dir", bdir_str, "-L", gpu_label, "--output-on-failure"], timeout=120.0)
         if ok_build
         else (False, "build failed", 0.0)
     )
+    py_prefix = _python_runner_prefix()
+    pytest_filter = "not cuda" if platform == "metal" else "not metal"
     pytest_cmd = [
-        "uv",
-        "run",
-        "--no-sync",
+        *py_prefix,
+        "-m",
         "pytest",
         "-q",
+        "-k",
+        pytest_filter,
         "tests/test_python_api.py",
         "tests/test_compound_storage.py",
         "tests/test_lateral.py",
@@ -326,36 +361,43 @@ def run_hard_gates(baseline: dict[str, Any] | None, *, quick: bool = False) -> d
         "tests/test_inversion.py",
     ]
     ok_py, out_py, dt_py = _run_cmd(pytest_cmd, timeout=120.0) if not quick else (True, "skipped in quick mode", 0.0)
-    ok_ruff, out_ruff, _ = _run_cmd(
-        ["uv", "run", "--no-sync", "ruff", "check", "python", "tests", "benchmarks/hillclimb"], timeout=60.0
-    )
-    ok_ty, out_ty, _ = _run_cmd(["uv", "run", "--no-sync", "ty", "check", "python", "tests"], timeout=60.0)
+
+    if has_git and os.environ.get("VENANT_SKIP_LINT") != "1":
+        ok_ruff, out_ruff, _ = _run_cmd(
+            ["uv", "run", "--no-sync", "ruff", "check", "python", "tests", "benchmarks/hillclimb"], timeout=60.0
+        )
+        ok_ty, out_ty, _ = _run_cmd(["uv", "run", "--no-sync", "ty", "check", "python", "tests"], timeout=60.0)
+    else:
+        ok_ruff, out_ruff = True, "skipped on remote batch node"
+        ok_ty, out_ty = True, "skipped on remote batch node"
+
     gates["build_test_lint"] = {
-        "pass": bool(ok_build and ok_cpu and ok_mtl and ok_py and ok_ruff and ok_ty),
+        "pass": bool(ok_build and ok_cpu and ok_gpu_ctest and ok_py and ok_ruff and ok_ty),
         "cmake_build": ok_build,
         "ctest_cpu": ok_cpu,
-        "ctest_metal": ok_mtl,
+        f"ctest_{gpu_label}": ok_gpu_ctest,
         "pytest_core": ok_py,
         "ruff": ok_ruff,
         "ty": ok_ty,
-        "seconds": round(dt_build + dt_cpu + dt_mtl + dt_py, 3),
+        "seconds": round(dt_build + dt_cpu + dt_gpu_ctest + dt_py, 3),
         "failure_tail": ""
-        if (ok_build and ok_cpu and ok_mtl and ok_py and ok_ruff and ok_ty)
+        if (ok_build and ok_cpu and ok_gpu_ctest and ok_py and ok_ruff and ok_ty)
         else "\n".join(
             s
             for ok, s in (
                 (ok_build, out_build),
                 (ok_cpu, out_cpu),
-                (ok_mtl, out_mtl),
+                (ok_gpu_ctest, out_gpu_ctest),
                 (ok_py, out_py),
                 (ok_ruff, out_ruff),
                 (ok_ty, out_ty),
             )
             if not ok
-        )[-1500:],
+        )[-1800:],
     }
 
-    # Gate 4: C-property lake-at-rest & mass conservation on branched compound bathymetry (CPU + Metal)
+    # Gate 4: C-property lake-at-rest & mass conservation on branched compound bathymetry (CPU + GPU)
+    gpu_backend: venant.Backend = "metal" if platform == "metal" else "cuda"
     try:
         net = venant.Network()
         for r_idx, name in enumerate(("b1", "b2", "b3")):
@@ -384,38 +426,57 @@ def run_hard_gates(baseline: dict[str, Any] | None, *, quick: bool = False) -> d
         net.add_wall("b3", "right")
 
         res_cpu = net.solve(duration=900.0, sample_interval=300.0, backend="cpu", scheme="second")
-        res_mtl = net.solve(duration=900.0, sample_interval=300.0, backend="metal", scheme="second")
+        res_gpu = net.solve(duration=900.0, sample_interval=300.0, backend=gpu_backend, scheme="second")
 
         wet_mask = res_cpu.depth[0] > 1e-4
         cpu_drift = float(np.max(np.abs(res_cpu.stage[-1, wet_mask] - 2.15)))
-        mtl_drift = float(np.max(np.abs(res_mtl.stage[-1, wet_mask] - 2.15)))
+        gpu_drift = float(np.max(np.abs(res_gpu.stage[-1, wet_mask] - 2.15)))
         cpu_q = float(np.max(np.abs(res_cpu.final_discharge)))
-        mtl_q = float(np.max(np.abs(res_mtl.final_discharge)))
+        gpu_q = float(np.max(np.abs(res_gpu.final_discharge)))
         ok_lake = (
             cpu_drift < 1e-11
             and cpu_q < 1e-9
             and res_cpu.volume_residual < 1e-11
-            and mtl_drift < 5e-5
-            and mtl_q < 5e-3
-            and res_mtl.volume_residual < 1e-5
+            and gpu_drift < 5e-5
+            and gpu_q < 5e-3
+            and res_gpu.volume_residual < 1e-5
         )
+        if platform == "cuda":
+            res_fp64 = net.solve(duration=900.0, sample_interval=300.0, backend="cuda-fp64", scheme="second")
+            fp64_drift = float(np.max(np.abs(res_fp64.stage[-1, wet_mask] - 2.15)))
+            ok_lake = ok_lake and (fp64_drift < 1e-11) and (res_fp64.volume_residual < 1e-11)
         gates["c_property_and_mass"] = {
             "pass": bool(ok_lake),
             "cpu_stage_drift_m": cpu_drift,
-            "metal_stage_drift_m": mtl_drift,
+            "gpu_stage_drift_m": gpu_drift,
             "cpu_vol_residual": float(res_cpu.volume_residual),
-            "metal_vol_residual": float(res_mtl.volume_residual),
+            "gpu_vol_residual": float(res_gpu.volume_residual),
         }
     except Exception as exc:
         gates["c_property_and_mass"] = {"pass": False, "error": repr(exc)}
 
-    # Gate 5: CUDA source file kept present and free of stale namespace regressions
-    cuda_path = REPO_ROOT / "src" / "cuda.cu"
-    cuda_txt = cuda_path.read_text(encoding="utf-8") if cuda_path.exists() else ""
-    ok_cuda = cuda_path.exists() and ("namespace venant" in cuda_txt) and ("hydro::" not in cuda_txt)
-    gates["cuda_source_sync"] = {"pass": bool(ok_cuda)}
+    # Gate 5: CUDA source sync & hardware inventory (on CUDA platform, inspect dual L40S + AVX-512 telemetry)
+    ok_cuda_src = cuda_cu_p.exists() and ("namespace venant" in cuda_txt) and ("hydro::" not in cuda_txt)
+    hw_meta: dict[str, Any] = {"pass": bool(ok_cuda_src)}
+    if platform == "cuda":
+        ok_smi, smi_out, _ = _run_cmd(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader"])
+        gpu_lines = [ln.strip() for ln in smi_out.splitlines() if ln.strip()] if ok_smi else []
+        hw_meta["visible_gpu_count"] = len(gpu_lines)
+        hw_meta["gpus"] = gpu_lines
+        # Also record x86 SIMD instruction telemetry on libvenant_c.so
+        so_path = build_dir / "libvenant_c.so"
+        objdump_bin = shutil.which("objdump")
+        if objdump_bin and so_path.exists():
+            ok_od, od_out, _ = _run_cmd([objdump_bin, "-d", str(so_path)], timeout=60.0)
+            if ok_od:
+                # Note _run_cmd truncates output, so use direct subprocess for full instruction count
+                proc_od = subprocess.run([objdump_bin, "-d", str(so_path)], capture_output=True, text=True, check=False)
+                hw_meta["zmm_avx512_insns"] = len(re.findall(r"%zmm\d+", proc_od.stdout))
+                hw_meta["ymm_avx2_insns"] = len(re.findall(r"%ymm\d+", proc_od.stdout))
+                hw_meta["fma_packed_insns"] = len(re.findall(r"\bvfmadd\d+p[sd]\b", proc_od.stdout))
+    gates["cuda_and_hardware"] = hw_meta
 
-    gates["all_passed"] = all(v["pass"] for k, v in gates.items() if isinstance(v, dict) and "pass" in v)
+    gates["all_passed"] = all(v["pass"] for v in gates.values() if isinstance(v, dict) and "pass" in v)
     return gates
 
 
@@ -436,27 +497,28 @@ def _median_wall(fn, *, warmups: int = 1, repeats: int = 3) -> tuple[float, Any]
     return float(statistics.median(times)), last
 
 
-def run_speed_benchmarks(*, quick: bool = False) -> dict[str, Any]:
+def run_speed_benchmarks(platform: PlatformName, *, quick: bool = False) -> dict[str, Any]:
     rep_fast = 2 if quick else 5
     rep_std = 1 if quick else 3
+    gpu_backend: venant.Backend = "metal" if platform == "metal" else "cuda"
 
-    # W1: 262,144-cell Metal 2nd-order corridor
+    # W1: 262,144-cell GPU 2nd-order corridor
     net_262k = _build_corridor_network(262_144, dx=25.0)
     case_262k = net_262k.to_case()
     t_w1, res_w1 = _median_wall(
         lambda: venant.solve(
-            case_262k, duration=900.0, sample_interval=450.0, max_step=60.0, backend="metal", scheme="second"
+            case_262k, duration=900.0, sample_interval=450.0, max_step=60.0, backend=gpu_backend, scheme="second"
         ),
         warmups=1,
         repeats=rep_std,
     )
 
-    # W2: 4,032-cell (63-reach) Metal 2nd-order branched tree
+    # W2: 4,032-cell (63-reach) GPU 2nd-order branched tree (small/medium kernel launch latency)
     net_4k = _build_binary_tree_network(levels=6, cells_per_reach=64, dx=35.0)
     case_4k = net_4k.to_case()
     t_w2, res_w2 = _median_wall(
         lambda: venant.solve(
-            case_4k, duration=3600.0, sample_interval=600.0, max_step=60.0, backend="metal", scheme="second"
+            case_4k, duration=3600.0, sample_interval=600.0, max_step=60.0, backend=gpu_backend, scheme="second"
         ),
         warmups=1,
         repeats=rep_fast,
@@ -479,16 +541,15 @@ def run_speed_benchmarks(*, quick: bool = False) -> dict[str, Any]:
         repeats=rep_std,
     )
 
-    # W4: 256-member heterogeneous looped-delta ensemble (packing + Metal GPU + unpacking + CFL spread)
+    # W4: 256-member heterogeneous looped-delta ensemble
     net_delta = _build_looped_delta_network(cells_per_reach=48, dx=65.0)
     m_count = 256
     rng = np.random.default_rng(20261215)
     manning_scales = rng.uniform(0.75, 1.35, size=m_count)
     inflow_scales = rng.uniform(0.70, 1.55, size=m_count)
-    # Four high-energy outlier realizations test whether 1 fast member drags all 256 runs down
     inflow_scales[:4] = 2.60
     manning_scales[:4] = 0.58
-    params = {
+    params_256 = {
         "run_id": [f"m_{i:03d}" for i in range(m_count)],
         "manning_scale": manning_scales.tolist(),
         "inflow_scale": inflow_scales.tolist(),
@@ -496,11 +557,11 @@ def run_speed_benchmarks(*, quick: bool = False) -> dict[str, Any]:
     t_w4, res_w4 = _median_wall(
         lambda: venant.sweep_ensemble(
             net_delta,
-            params,
+            params_256,
             duration=2400.0,
             sample_interval=600.0,
             max_step=60.0,
-            backend="metal",
+            backend=gpu_backend,
             scheme="second",
         ),
         warmups=1,
@@ -515,10 +576,10 @@ def run_speed_benchmarks(*, quick: bool = False) -> dict[str, Any]:
 
     t_w5, _ = _median_wall(_run_warm_start, warmups=1, repeats=rep_std)
 
-    return {
-        "w1_metal_2nd_262k_s": round(t_w1, 6),
+    out: dict[str, Any] = {
+        "w1_gpu_2nd_262k_s": round(t_w1, 6),
         "w1_steps": int(res_w1.steps),
-        "w2_metal_2nd_branched_4k_s": round(t_w2, 6),
+        "w2_gpu_2nd_branched_4k_s": round(t_w2, 6),
         "w2_steps": int(res_w2.steps),
         "w3_cpu_2nd_branched_32k_s": round(t_w3, 6),
         "w3_steps": int(res_w3.steps),
@@ -526,6 +587,49 @@ def run_speed_benchmarks(*, quick: bool = False) -> dict[str, Any]:
         "w4_gpu_s": round(float(res_w4.gpu_seconds), 6),
         "w5_warm_start_4k_s": round(t_w5, 6),
     }
+
+    if platform == "cuda":
+        # W6: 2,097,152-cell 2nd-order corridor on L40S (96 MB L2 + GDDR6 Triad regime)
+        net_2m = _build_corridor_network(2_097_152, dx=25.0)
+        case_2m = net_2m.to_case()
+        t_w6, res_w6 = _median_wall(
+            lambda: venant.solve(
+                case_2m, duration=300.0, sample_interval=300.0, max_step=60.0, backend="cuda", scheme="second"
+            ),
+            warmups=1,
+            repeats=rep_std,
+        )
+        # W7: 512-member heterogeneous looped-delta ensemble (rewards Dual-L40S 2-GPU sharding!)
+        m512 = 512
+        rng2 = np.random.default_rng(20261216)
+        ms512 = rng2.uniform(0.75, 1.35, size=m512)
+        is512 = rng2.uniform(0.70, 1.55, size=m512)
+        is512[:8] = 2.60
+        ms512[:8] = 0.58
+        params_512 = {
+            "run_id": [f"m_{i:03d}" for i in range(m512)],
+            "manning_scale": ms512.tolist(),
+            "inflow_scale": is512.tolist(),
+        }
+        t_w7, res_w7 = _median_wall(
+            lambda: venant.sweep_ensemble(
+                net_delta,
+                params_512,
+                duration=2400.0,
+                sample_interval=600.0,
+                max_step=60.0,
+                backend="cuda",
+                scheme="second",
+            ),
+            warmups=1,
+            repeats=rep_std,
+        )
+        out["w6_cuda_2nd_2m_s"] = round(t_w6, 6)
+        out["w6_steps"] = int(res_w6.steps)
+        out["w7_dual_l40s_ensemble_512_wall_s"] = round(t_w7, 6)
+        out["w7_gpu_s"] = round(float(res_w7.gpu_seconds), 6)
+
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +646,6 @@ def _exact_bernoulli_nonprismatic_error(scheme: venant.Scheme, backend: venant.B
     q0 = 36.0
     h_out = 2.60
 
-    # Smooth Venturi + bed hump in [150, 350], plus steep C^inf bridge constriction (width 10 -> 6.2 m over ~1.5 dx)
     bed = 0.28 * np.exp(-(((x - 260.0) / 55.0) ** 2))
     bridge_gate = 0.5 * (np.tanh((x - 660.0) / 18.0) - np.tanh((x - 780.0) / 18.0))
     width = 10.0 - 2.4 * np.exp(-(((x - 260.0) / 60.0) ** 2)) - 3.8 * bridge_gate
@@ -554,7 +657,6 @@ def _exact_bernoulli_nonprismatic_error(scheme: venant.Scheme, backend: venant.B
     for i in range(n_cells):
         bi = float(width[i])
         zi = float(bed[i])
-        # Critical depth h_c = (q0^2 / (g * bi^2))^(1/3); subcritical root lies in (h_c, e0 - zi]
         hc = (q0 * q0 / (GRAVITY * bi * bi)) ** (1.0 / 3.0)
         h_exact[i] = brentq(
             lambda h: zi + h + (q0 * q0) / (2.0 * GRAVITY * (bi * h) ** 2) - e0,
@@ -579,7 +681,6 @@ def _exact_bernoulli_nonprismatic_error(scheme: venant.Scheme, backend: venant.B
     net.add_reach_gauges("venturi")
 
     res = net.solve(duration=1800.0, sample_interval=900.0, backend=backend, scheme=scheme)
-    # Exclude 2 boundary-adjacent cells to measure interior non-prismatic flux balance cleanly
     sl = slice(2, n_cells - 2)
     stage_exact = bed[sl] + h_exact[sl]
     stage_rmse = float(np.sqrt(np.mean((res.stage[-1, sl] - stage_exact) ** 2)))
@@ -625,7 +726,6 @@ def _exact_simple_wave_error(backend: venant.Backend) -> float:
 
     res = net.solve(duration=t_eval, sample_interval=t_eval, max_step=5.0, backend=backend, scheme="second")
 
-    # Solve characteristic xi + (3*sqrt(g*h_init(xi)) - 2*c0)*t_eval = x_i by Newton/Brent
     h_true = np.empty(n_cells, dtype=np.float64)
     for i, xi_target in enumerate(x):
         root_xi = brentq(
@@ -677,7 +777,7 @@ def _exact_ritter_error(backend: venant.Backend) -> float:
     return float(np.sqrt(np.mean((res.stage[-1] - h_exact) ** 2)))
 
 
-def _junction_loop_coarse_vs_fine_error() -> float:
+def _junction_loop_coarse_vs_fine_error(gpu_backend: venant.Backend) -> float:
     """Coarse (12 cells/reach) vs converged fine (192 cells/reach) asymmetric split-rejoin reversal error."""
 
     def build_island(n_per_reach: int) -> venant.Network:
@@ -714,26 +814,27 @@ def _junction_loop_coarse_vs_fine_error() -> float:
         return net
 
     ref = build_island(192).solve(duration=2700.0, sample_interval=150.0, backend="cpu", scheme="second")
-    coarse = build_island(12).solve(duration=2700.0, sample_interval=150.0, backend="metal", scheme="second")
+    coarse = build_island(12).solve(duration=2700.0, sample_interval=150.0, backend=gpu_backend, scheme="second")
     stage_rmse = float(np.sqrt(np.mean((coarse.stage - ref.stage) ** 2)))
     q_norm_rmse = float(np.sqrt(np.mean((coarse.discharge - ref.discharge) ** 2)) / np.max(np.abs(ref.discharge)))
     return stage_rmse + 0.5 * q_norm_rmse
 
 
-def run_accuracy_benchmarks() -> dict[str, Any]:
+def run_accuracy_benchmarks(platform: PlatformName) -> dict[str, Any]:
+    gpu_backend: venant.Backend = "metal" if platform == "metal" else "cuda"
     bern_stage_cpu, bern_q_cpu = _exact_bernoulli_nonprismatic_error("second", "cpu")
-    bern_stage_mtl, bern_q_mtl = _exact_bernoulli_nonprismatic_error("second", "metal")
+    bern_stage_gpu, bern_q_gpu = _exact_bernoulli_nonprismatic_error("second", gpu_backend)
     bern_1st_cpu, _ = _exact_bernoulli_nonprismatic_error("first", "cpu")
-    wave_mtl = _exact_simple_wave_error("metal")
-    ritter_mtl = _exact_ritter_error("metal")
-    junc_err = _junction_loop_coarse_vs_fine_error()
+    wave_gpu = _exact_simple_wave_error(gpu_backend)
+    ritter_gpu = _exact_ritter_error(gpu_backend)
+    junc_err = _junction_loop_coarse_vs_fine_error(gpu_backend)
     return {
-        "a1_bernoulli_2nd_stage_err_m": round(0.5 * (bern_stage_cpu + bern_stage_mtl) + 0.2 * bern_1st_cpu, 8),
-        "a1_bernoulli_2nd_q_rel_err": round(0.5 * (bern_q_cpu + bern_q_mtl), 8),
+        "a1_bernoulli_2nd_stage_err_m": round(0.5 * (bern_stage_cpu + bern_stage_gpu) + 0.2 * bern_1st_cpu, 8),
+        "a1_bernoulli_2nd_q_rel_err": round(0.5 * (bern_q_cpu + bern_q_gpu), 8),
         "a1_detail_cpu_2nd_m": round(bern_stage_cpu, 8),
         "a1_detail_cpu_1st_m": round(bern_1st_cpu, 8),
-        "a2_simple_wave_stage_rmse_m": round(wave_mtl, 8),
-        "a3_ritter_stage_rmse_m": round(ritter_mtl, 8),
+        "a2_simple_wave_stage_rmse_m": round(wave_gpu, 8),
+        "a3_ritter_stage_rmse_m": round(ritter_gpu, 8),
         "a4_junction_coarse_err": round(junc_err, 8),
     }
 
@@ -743,11 +844,12 @@ def run_accuracy_benchmarks() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _run_all_regime_suite() -> dict[str, Any]:
+def _run_all_regime_suite(platform: PlatformName) -> dict[str, Any]:
+    gpu_backend: venant.Backend = "metal" if platform == "metal" else "cuda"
     cases: dict[str, dict[str, Any]] = {}
     pts = 0.0
 
-    # R1: Perched dry tributary connected to wet flowing mainstem 3-way confluence (CPU + Metal)
+    # R1: Perched dry tributary connected to wet flowing mainstem 3-way confluence
     try:
         net = venant.Network()
         net.add_reach(
@@ -766,12 +868,12 @@ def _run_all_regime_suite() -> dict[str, Any]:
         net.add_gauge("g_dn", "main_dn", 480.0)
         net.add_gauge("g_trib", "dry_trib", 320.0)
         rc = net.solve(duration=900.0, sample_interval=300.0, backend="cpu", scheme="second")
-        rm = net.solve(duration=900.0, sample_interval=300.0, backend="metal", scheme="second")
+        rg = net.solve(duration=900.0, sample_interval=300.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
-            and np.isfinite(rm.stage).all()
+            and np.isfinite(rg.stage).all()
             and rc.volume_residual < 1e-8
-            and rm.volume_residual < 1e-4
+            and rg.volume_residual < 1e-4
             and abs(float(rc.discharge[-1, 0]) - 150.0) < 2.5
             and abs(float(rc.discharge[-1, 1])) < 1e-4
         )
@@ -798,13 +900,13 @@ def _run_all_regime_suite() -> dict[str, Any]:
         net.add_pulse_boundary("m_dn", "right", "stage", base=3.8)
         net.add_gauge("g_dn", "m_dn", 400.0)
         rc = net.solve(duration=900.0, sample_interval=150.0, backend="cpu", scheme="second")
-        rm = net.solve(duration=900.0, sample_interval=150.0, backend="metal", scheme="second")
+        rg = net.solve(duration=900.0, sample_interval=150.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
-            and np.isfinite(rm.stage).all()
+            and np.isfinite(rg.stage).all()
             and float(np.max(rc.discharge[:, 0])) > 130.0
             and rc.volume_residual < 1e-6
-            and rm.volume_residual < 5e-4
+            and rg.volume_residual < 5e-4
         )
         cases["r2_dry_tributary_flash_inflow"] = {"pass": bool(ok)}
         if ok:
@@ -837,10 +939,10 @@ def _run_all_regime_suite() -> dict[str, Any]:
         net.add_series_boundary("m_dn", "right", "stage", times=[0.0, 500.0, 1200.0], values=[4.2, 2.7, 2.7])
         net.add_gauge("g_t", "trib", 450.0)
         rc = net.solve(duration=1200.0, sample_interval=200.0, backend="cpu", scheme="second")
-        rm = net.solve(duration=1200.0, sample_interval=200.0, backend="metal", scheme="second")
+        rg = net.solve(duration=1200.0, sample_interval=200.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
-            and np.isfinite(rm.stage).all()
+            and np.isfinite(rg.stage).all()
             and float(rc.depth[-1, 0]) < 0.05
             and rc.volume_residual < 1e-6
         )
@@ -873,7 +975,7 @@ def _run_all_regime_suite() -> dict[str, Any]:
             initial_stage=4.2,
             initial_discharge=200.0,
         )
-        bed_st = np.linspace(11.0, 3.8, 24)  # S0 = 0.01 -> supercritical for n = 0.014, Q = 60, B = 10
+        bed_st = np.linspace(11.0, 3.8, 24)
         net.add_reach(
             "steep_trib",
             dx=30.0,
@@ -890,10 +992,10 @@ def _run_all_regime_suite() -> dict[str, Any]:
         net.add_gauge("g_steep", "steep_trib", 300.0)
         net.add_gauge("g_dn", "m_dn", 360.0)
         rc = net.solve(duration=900.0, sample_interval=300.0, backend="cpu", scheme="second")
-        rm = net.solve(duration=900.0, sample_interval=300.0, backend="metal", scheme="second")
+        rg = net.solve(duration=900.0, sample_interval=300.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
-            and np.isfinite(rm.stage).all()
+            and np.isfinite(rg.stage).all()
             and float(rc.froude[-1, 0]) > 1.15
             and abs(float(rc.discharge[-1, 1]) - 200.0) < 5.0
             and rc.volume_residual < 1e-6
@@ -907,7 +1009,7 @@ def _run_all_regime_suite() -> dict[str, Any]:
     # R5: Supercritical single-reach open inflow + free/low-stage supercritical outflow
     try:
         net = venant.Network()
-        bed_sc = np.linspace(12.0, 0.0, 40)  # L = 800 m, S0 = 0.015
+        bed_sc = np.linspace(12.0, 0.0, 40)
         net.add_reach(
             "chute", dx=20.0, bed=bed_sc, width=8.0, manning=0.014, initial_stage=bed_sc + 0.9, initial_discharge=45.0
         )
@@ -915,10 +1017,10 @@ def _run_all_regime_suite() -> dict[str, Any]:
         net.add_pulse_boundary("chute", "right", "stage", base=0.55)
         net.add_gauge("mid", "chute", 400.0)
         rc = net.solve(duration=600.0, sample_interval=200.0, backend="cpu", scheme="second")
-        rm = net.solve(duration=600.0, sample_interval=200.0, backend="metal", scheme="second")
+        rg = net.solve(duration=600.0, sample_interval=200.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
-            and np.isfinite(rm.stage).all()
+            and np.isfinite(rg.stage).all()
             and float(rc.froude[-1, 0]) > 1.2
             and abs(float(rc.discharge[-1, 0]) - 45.0) < 1.0
         )
@@ -943,14 +1045,14 @@ def _run_all_regime_suite() -> dict[str, Any]:
         )
         net.add_wall("flat", "left")
         t_s = [0.0, 600.0, 1200.0, 1800.0]
-        eta_s = [2.0, 0.10, 0.10, 2.1]  # Drops 0.40 m BELOW port bed (0.50 m), then re-floods to 2.1 m!
+        eta_s = [2.0, 0.10, 0.10, 2.1]
         net.add_series_boundary("flat", "right", "stage", times=t_s, values=eta_s)
         net.add_gauge("port_g", "flat", 775.0)
         rc = net.solve(duration=1800.0, sample_interval=300.0, backend="cpu", scheme="second")
-        rm = net.solve(duration=1800.0, sample_interval=300.0, backend="metal", scheme="second")
+        rg = net.solve(duration=1800.0, sample_interval=300.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
-            and np.isfinite(rm.stage).all()
+            and np.isfinite(rg.stage).all()
             and float(np.min(rc.depth[:, 0])) < 0.35
             and float(rc.stage[-1, 0]) > 1.8
             and rc.volume_residual < 1e-6
@@ -968,7 +1070,6 @@ def _run_all_regime_suite() -> dict[str, Any]:
             n_i = venant.Network()
             b_i = np.linspace(2.0, 0.0, 24)
             if idx == 7:
-                # Member 7 drains violently via huge negative lateral sink + low stage port
                 n_i.add_reach(
                     "r", dx=40.0, bed=b_i, width=20.0, manning=0.015, initial_stage=b_i + 0.3, initial_discharge=120.0
                 )
@@ -983,8 +1084,8 @@ def _run_all_regime_suite() -> dict[str, Any]:
                 n_i.add_pulse_boundary("r", "right", "stage", base=2.5)
             n_i.add_gauge("mid", "r", 480.0)
             nets.append(n_i)
-        ens = venant.solve_ensemble(nets, duration=600.0, sample_interval=200.0, backend="metal", scheme="second")
-        solo_0 = nets[0].solve(duration=600.0, sample_interval=200.0, backend="metal", scheme="second")
+        ens = venant.solve_ensemble(nets, duration=600.0, sample_interval=200.0, backend=gpu_backend, scheme="second")
+        solo_0 = nets[0].solve(duration=600.0, sample_interval=200.0, backend=gpu_backend, scheme="second")
         diff_0 = float(np.max(np.abs(ens.results[0].stage - solo_0.stage)))
         ok = np.isfinite(ens.results[0].stage).all() and np.isfinite(ens.results[15].stage).all() and diff_0 < 1e-4
         cases["r7_ensemble_fault_isolation"] = {"pass": bool(ok), "healthy_parity_diff_m": diff_0}
@@ -1144,7 +1245,8 @@ def _check_directional_case_vjp(
     return worst, field_errs
 
 
-def _run_differentiable_suite() -> dict[str, Any]:
+def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
+    gpu_backend: venant.Backend = "metal" if platform == "metal" else "cuda"
     details: dict[str, Any] = {}
     if not hasattr(venant, "case_vjp") or not hasattr(venant.Network, "vjp"):
         return {
@@ -1211,7 +1313,7 @@ def _run_differentiable_suite() -> dict[str, Any]:
         net3 = venant.Network()
         x3 = np.arange(40, dtype=np.float64) * 20.0
         bed3 = 0.0025 * x3
-        stg3 = np.maximum(1.15, bed3)  # Right half starts completely dry, wets under pulse
+        stg3 = np.maximum(1.15, bed3)
         net3.add_reach(
             "wd",
             dx=20.0,
@@ -1236,34 +1338,34 @@ def _run_differentiable_suite() -> dict[str, Any]:
     except Exception as exc:
         details["d3_wet_dry_thin_film_fd"] = {"error": str(exc)[:300], "points": 0.0}
 
-    # D4: Metal GPU 4,032-cell 2nd-order VJP parity & adjoint/forward speed ratio (20 pts)
+    # D4: GPU 4,032-cell 2nd-order VJP parity & adjoint/forward speed ratio (20 pts)
     try:
         net4 = _build_binary_tree_network(levels=6, cells_per_reach=64, dx=35.0)
         case4 = net4.to_case()
         t_fwd, fwd4 = _median_wall(
-            lambda: venant.solve(case4, duration=900.0, sample_interval=300.0, backend="metal", scheme="second"),
+            lambda: venant.solve(case4, duration=900.0, sample_interval=300.0, backend=gpu_backend, scheme="second"),
             warmups=1,
             repeats=3,
         )
         cot_s = np.ones_like(fwd4.stage, dtype=np.float64)
         vjp_fn = getattr(venant, "case_vjp")
 
-        def run_mtl_vjp():
+        def run_gpu_vjp():
             return vjp_fn(
                 case4,
                 duration=900.0,
                 sample_interval=300.0,
                 cotangent_stage=cot_s,
-                backend="metal",
+                backend=gpu_backend,
                 scheme="second",
             )
 
         t0 = time.perf_counter()
-        vjp_mtl_warm = run_mtl_vjp()
+        vjp_gpu_warm = run_gpu_vjp()
         first_call_s = time.perf_counter() - t0
         if first_call_s > 6.0:
             raise TimeoutError(f"4032-cell VJP took {first_call_s:.2f}s (>6s limit; finite differences forbidden)")
-        t_vjp, vjp_mtl = _median_wall(run_mtl_vjp, warmups=0, repeats=3)
+        t_vjp, vjp_gpu = _median_wall(run_gpu_vjp, warmups=0, repeats=3)
         vjp_cpu = vjp_fn(
             case4,
             duration=900.0,
@@ -1272,11 +1374,11 @@ def _run_differentiable_suite() -> dict[str, Any]:
             backend="cpu",
             scheme="second",
         )
-        g_m = np.concatenate([np.asarray(vjp_mtl.d_bed), 100.0 * np.asarray(vjp_mtl.d_manning)])
+        g_m = np.concatenate([np.asarray(vjp_gpu.d_bed), 100.0 * np.asarray(vjp_gpu.d_manning)])
         g_c = np.concatenate([np.asarray(vjp_cpu.d_bed), 100.0 * np.asarray(vjp_cpu.d_manning)])
         rel_diff = float(np.linalg.norm(g_m - g_c) / max(float(np.linalg.norm(g_c)), 1e-12))
         ratio = t_vjp / max(t_fwd, 1e-6)
-        _ = vjp_mtl_warm
+        _ = vjp_gpu_warm
 
         parity_pts = _grad_accuracy_points(rel_diff, full_tol=2e-3, zero_tol=1e-1, max_pts=10.0)
         if ratio >= 15.0 or not math.isfinite(ratio):
@@ -1287,17 +1389,18 @@ def _run_differentiable_suite() -> dict[str, Any]:
             speed_pts = 10.0 * (math.log(15.0) - math.log(ratio)) / (math.log(15.0) - math.log(2.2))
         p4 = parity_pts + speed_pts
         pts += p4
-        details["d4_metal_4k_vjp_parity_and_speed"] = {
-            "metal_vs_cpu_rel_l2": rel_diff,
+        details["d4_gpu_4k_vjp_parity_and_speed"] = {
+            "backend": gpu_backend,
+            "gpu_vs_cpu_rel_l2": rel_diff,
             "forward_s": round(t_fwd, 5),
             "vjp_s": round(t_vjp, 5),
             "vjp_over_forward_ratio": round(ratio, 3),
             "points": round(p4, 3),
         }
     except Exception as exc:
-        details["d4_metal_4k_vjp_parity_and_speed"] = {"error": str(exc)[:300], "points": 0.0}
+        details["d4_gpu_4k_vjp_parity_and_speed"] = {"error": str(exc)[:300], "points": 0.0}
 
-    # D5: 512-cell (1,024-parameter: bed + manning) variational L-BFGS-B bathymetry & roughness inversion (15 pts)
+    # D5: 256-cell (512-parameter: bed + manning) variational L-BFGS-B bathymetry & roughness inversion (15 pts)
     try:
         n_inv = 256
         dx_inv = 40.0
@@ -1331,7 +1434,7 @@ def _run_differentiable_suite() -> dict[str, Any]:
 
         case_true = make_inv_net(bed_true, n_true).to_case()
         obs = venant.solve(case_true, duration=1200.0, sample_interval=200.0, backend="cpu", scheme="first")
-        y_stage = obs.stage[1:]  # Swath-style WSE observations at every cell across 6 epochs
+        y_stage = obs.stage[1:]
         y_q_out = obs.discharge[1:, -1]
 
         base_case = make_inv_net(bed_prior, n_prior).to_case()
@@ -1351,8 +1454,6 @@ def _run_differentiable_suite() -> dict[str, Any]:
 
             cot_s = np.zeros_like(obs.stage)
             cot_q = np.zeros_like(obs.discharge)
-            # Two-pass or single VJP if forward is returned; call solve first or use vjp.forward!
-            # Wait: vjp needs cotangent depending on forward! Use value_and_grad if available, else forward+vjp:
             val_grad_fn = getattr(venant, "case_value_and_grad", None)
             if val_grad_fn is not None:
 
@@ -1386,7 +1487,6 @@ def _run_differentiable_suite() -> dict[str, Any]:
                     scheme="first",
                 )
 
-            # Chain rule for initial["area"] = depth*(80 + depth) with depth = eta_init - bed:
             active = (eta_init - b_cur) > 0.2
             da0_dbed = np.where(active, -(80.0 + 2.0 * depth_cur), 0.0)
             gb = (
@@ -1426,7 +1526,7 @@ def _run_differentiable_suite() -> dict[str, Any]:
     except Exception as exc:
         details["d5_variational_bathymetry_inversion"] = {"error": str(exc)[:300], "points": 0.0}
 
-    # D6: High-level `venant.value_and_grad` + `venant.autodiff` bridge availability (5 pts)
+    # D6: High-level `venant.value_and_grad` + `Network.vjp` API surface (5 pts)
     try:
         has_vg = callable(getattr(venant, "value_and_grad", None))
         net_b = venant.Network()
@@ -1464,14 +1564,25 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
     acc_cur = report["accuracy"]
     acc_base = baseline["accuracy"]
 
-    # Weighted geometric mean speedup (solver workloads = 88%, warm_start = 12%, capped at 25x per item)
-    speed_weights = {
-        "w1_metal_2nd_262k_s": 0.28,
-        "w2_metal_2nd_branched_4k_s": 0.20,
-        "w3_cpu_2nd_branched_32k_s": 0.20,
-        "w4_ensemble_256_delta_wall_s": 0.20,
-        "w5_warm_start_4k_s": 0.12,
-    }
+    if "w7_dual_l40s_ensemble_512_wall_s" in speed_cur and "w7_dual_l40s_ensemble_512_wall_s" in speed_base:
+        speed_weights = {
+            "w1_gpu_2nd_262k_s": 0.16,
+            "w2_gpu_2nd_branched_4k_s": 0.14,
+            "w3_cpu_2nd_branched_32k_s": 0.18,
+            "w4_ensemble_256_delta_wall_s": 0.12,
+            "w5_warm_start_4k_s": 0.08,
+            "w6_cuda_2nd_2m_s": 0.14,
+            "w7_dual_l40s_ensemble_512_wall_s": 0.18,
+        }
+    else:
+        speed_weights = {
+            "w1_gpu_2nd_262k_s": 0.28,
+            "w2_gpu_2nd_branched_4k_s": 0.20,
+            "w3_cpu_2nd_branched_32k_s": 0.20,
+            "w4_ensemble_256_delta_wall_s": 0.20,
+            "w5_warm_start_4k_s": 0.12,
+        }
+
     speed_ratios: dict[str, float] = {}
     log_speed = 0.0
     for k, w in speed_weights.items():
@@ -1480,7 +1591,6 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
         log_speed += w * math.log(ratio)
     s_speed = math.exp(log_speed)
 
-    # Weighted geometric mean accuracy improvement (err_base / err_cur, capped at 25x per item)
     acc_weights = {
         "a1_bernoulli_2nd_stage_err_m": 0.30,
         "a1_bernoulli_2nd_q_rel_err": 0.15,
@@ -1527,7 +1637,9 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run the venant multi-axis hillclimb evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run the venant multi-platform hillclimb evaluation suite.")
+    parser.add_argument("--platform", choices=("auto", "metal", "cuda"), default="auto")
+    parser.add_argument("--build-dir", type=Path, default=Path("build"))
     parser.add_argument("--save-baseline", type=Path, default=None, help="Write baseline JSON receipt to this path.")
     parser.add_argument("--compare", type=Path, default=None, help="Compare against a frozen baseline JSON receipt.")
     parser.add_argument("--output", type=Path, default=None, help="Write full evaluation JSON report to this path.")
@@ -1539,17 +1651,25 @@ def main() -> int:
     args = parser.parse_args()
 
     t0 = time.perf_counter()
+    platform = _detect_platform(args.platform)
+    build_dir = args.build_dir if args.build_dir.is_absolute() else (REPO_ROOT / args.build_dir)
+
     baseline_data: dict[str, Any] | None = None
     if args.compare is not None:
         baseline_data = json.loads(args.compare.read_text(encoding="utf-8"))
 
-    gates = run_hard_gates(baseline_data, quick=args.quick)
-    speed = run_speed_benchmarks(quick=args.quick) if gates["build_test_lint"]["pass"] else {}
-    accuracy = run_accuracy_benchmarks() if gates["build_test_lint"]["pass"] else {}
-    x_regime = _run_all_regime_suite() if gates["build_test_lint"]["pass"] else {"score": 0.0, "max_score": 40.0}
-    x_diff = _run_differentiable_suite() if gates["build_test_lint"]["pass"] else {"score": 0.0, "max_score": 75.0}
+    gates = run_hard_gates(platform, build_dir, baseline_data, quick=args.quick)
+    speed = run_speed_benchmarks(platform, quick=args.quick) if gates["build_test_lint"]["pass"] else {}
+    accuracy = run_accuracy_benchmarks(platform) if gates["build_test_lint"]["pass"] else {}
+    x_regime = (
+        _run_all_regime_suite(platform) if gates["build_test_lint"]["pass"] else {"score": 0.0, "max_score": 40.0}
+    )
+    x_diff = (
+        _run_differentiable_suite(platform) if gates["build_test_lint"]["pass"] else {"score": 0.0, "max_score": 75.0}
+    )
 
     report: dict[str, Any] = {
+        "platform": platform,
         "evaluator_sha256": _sha256_file(EVALUATOR_PATH),
         "timestamp_unix": round(time.time(), 3),
         "eval_wall_s": round(time.perf_counter() - t0, 3),
