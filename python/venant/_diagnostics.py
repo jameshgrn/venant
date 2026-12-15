@@ -80,7 +80,7 @@ def _inspect_open_port(
     if depth_m <= DRY_DEPTH:
         diagnostics.append(
             Diagnostic(
-                severity="error",
+                severity="warning",
                 code="dry_open_port",
                 reach=reach_name,
                 cell_index=cell_idx,
@@ -90,17 +90,14 @@ def _inspect_open_port(
                     f"cell {cell_idx}) has dry initial state (depth={depth_m:.6g} m <= "
                     f"{DRY_DEPTH:.0e} m, bed={bed_m:.3f} m)"
                 ),
-                hint=(
-                    "Increase initial stage or area at this open port above bed + 1e-5 m, "
-                    "or replace the open boundary with a reflecting wall."
-                ),
+                hint="Check whether wetting from a dry bed is intended.",
             )
         )
         return
     if froude >= 1.0:
         diagnostics.append(
             Diagnostic(
-                severity="error",
+                severity="warning",
                 code="supercritical_open_port",
                 reach=reach_name,
                 cell_index=cell_idx,
@@ -110,10 +107,7 @@ def _inspect_open_port(
                     f"cell {cell_idx}) has supercritical initial flow "
                     f"(Fr={froude:.3f} >= 1.0, depth={depth_m:.3f} m)"
                 ),
-                hint=(
-                    "Subcritical open-port closures require Fr < 1.0; reduce initial "
-                    "discharge, widen or deepen the channel, or raise tailwater stage."
-                ),
+                hint="Verify the flow direction. Supercritical outflow uses the interior state.",
             )
         )
     elif froude >= 0.85:
@@ -129,10 +123,7 @@ def _inspect_open_port(
                     f"cell {cell_idx}) has near-critical initial flow "
                     f"(0.85 <= Fr={froude:.3f} < 1.0, depth={depth_m:.3f} m)"
                 ),
-                hint=(
-                    "Flows near Fr = 1.0 can become supercritical during transients and "
-                    "abort the solver; verify boundary stage and discharge forcing."
-                ),
+                hint="Verify the forcing near a transition between flow regimes.",
             )
         )
 
@@ -218,7 +209,7 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
             if min_stage <= cell_bed + DRY_DEPTH:
                 diagnostics.append(
                     Diagnostic(
-                        severity="error",
+                        severity="warning",
                         code="stage_below_invert",
                         reach=reach_name,
                         cell_index=cell_idx,
@@ -228,10 +219,7 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                             f"cell {cell_idx}) prescribes minimum stage {min_stage:.3f} m <= "
                             f"bed + 1e-5 m ({cell_bed + DRY_DEPTH:.3f} m)"
                         ),
-                        hint=(
-                            "Raise the prescribed stage hydrograph above bed + 1e-5 m "
-                            "or lower the endpoint bed elevation."
-                        ),
+                        hint="Check whether free drainage at the sill is intended.",
                     )
                 )
 

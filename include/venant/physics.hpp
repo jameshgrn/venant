@@ -48,17 +48,6 @@ template<class T> VENANT_HD inline T positive_cbrt(T value) {
 #endif
 }
 
-template<class T> VENANT_HD inline PortFlux<T> invalid_port() {
-#if defined(__METAL_VERSION__)
-    const T nan = as_type<float>(0x7fc00000u);
-#elif defined(__CUDA_ARCH__)
-    const T nan = sizeof(T) == sizeof(float) ? static_cast<T>(::nanf("")) : static_cast<T>(::nan(""));
-#else
-    const T nan = std::numeric_limits<T>::quiet_NaN();
-#endif
-    return {nan, nan};
-}
-
 template<class T> VENANT_HD inline T pressure(T width, T side_slope, T h) {
     // Hydrostatic pressure integral per unit density.
     return gravity<T>() * h * h * (T(0.5) * width + (side_slope * h) / T(3));
@@ -194,7 +183,7 @@ template<class T> VENANT_HD inline T impedance(Cell<T> cell, State<T>, Water<T> 
 
 template<class T> VENANT_HD inline PortFlux<T> open_port(Cell<T> cell, Water<T> w, T h, T q) {
     if (!(h > dry_depth<T>())) {
-        return invalid_port<T>();
+        return {T(0), T(0)};
     }
     return {q, q * (q / conveyance_area(cell, h)) + pressure(cell.width, cell.side_slope, h) -
                                                     pressure(cell.width, cell.side_slope, w.h)};
@@ -315,18 +304,105 @@ VENANT_HD inline PortFlux<T> boundary_flux(Cell<T> cell, State<T> state, Port po
     }
 
     const T k = detail::impedance(cell, state, w, sign);
-    if (!(k > T(0))) {
-        return detail::invalid_port<T>();
-    }
     const T prescribed = detail::forcing(boundary, time, samples);
-    if (boundary.kind == stage_boundary) {
-        const T h = prescribed - cell.bed;
-        const T q = state.discharge - sign * k * (h - w.h);
-        return detail::open_port(cell, w, h, q);
+    const bool wet = w.h > detail::dry_depth<T>();
+    if (k == T(0) && wet && sign * w.u > T(0)) {
+        // Both characteristics leave the domain.
+        return {state.discharge, state.discharge * w.u};
     }
-    const T h = w.h + sign * (state.discharge - prescribed) / k;
+    if (boundary.kind == stage_boundary) {
+        const T h = detail::larger(T(0), prescribed - cell.bed);
+        if (k > T(0) && h > detail::dry_depth<T>()) {
+            const T q = state.discharge - sign * k * (h - w.h);
+            if (detail::fabs(q) <= conveyance_area(cell, h) * detail::sqrt(detail::gravity<T>() * h))
+                return detail::open_port(cell, w, h, q);
+        }
+        // Orient the Riemann problem outwards. A dry sill allows free
+        // drainage and a rising exterior pool can wet an empty reach.
+        const auto f = detail::reconstructed_flux(cell, detail::Water<T>{w.h, sign * w.u},
+                                                  cell, detail::Water<T>{h, T(0)});
+        return {sign * f.mass, f.left_momentum};
+    }
+    if (k > T(0)) {
+        const T h = w.h + sign * (state.discharge - prescribed) / k;
+        if (h > detail::dry_depth<T>() && h < T(2) * w.h &&
+            detail::fabs(prescribed) <= conveyance_area(cell, h) * detail::sqrt(detail::gravity<T>() * h))
+            return detail::open_port(cell, w, h, prescribed);
+    }
+    if (sign * prescribed >= T(0)) {
+        if (!wet) return {T(0), T(0)};
+        const T capacity = conveyance_area(cell, w.h) * detail::sqrt(detail::gravity<T>() * w.h);
+        const T q = sign * detail::smaller(sign * prescribed, capacity);
+        return {q, q * w.u};
+    }
+    const T hc = detail::positive_cbrt(prescribed * prescribed /
+                                      (detail::gravity<T>() * cell.width * cell.width));
+    const T h = detail::larger(w.h, detail::larger(hc, T(10) * detail::dry_depth<T>()));
     return detail::open_port(cell, w, h, prescribed);
 }
+
+namespace detail {
+
+template<class T> VENANT_HD inline bool admissible(Cell<T> c, Water<T> w, T k, T shift, T out) {
+    const T h = w.h + shift;
+    if (w.h <= dry_depth<T>()) return h <= dry_depth<T>();
+    if (k <= T(0) || h <= dry_depth<T>()) return false;
+    const T a = conveyance_area(c, h);
+    return out * out < gravity<T>() * a * a * a / (c.width + T(2) * c.side_slope * h);
+}
+
+// HLL flux in coordinates directed into a common pool. A
+// supercritical donor is independent of downstream stage.
+template<class T> VENANT_HD inline PortFlux<T> pool_flux(Cell<T> cell, Water<T> w,
+                                                         T sign, T stage, bool lock) {
+    if (lock) {
+        const T q = conveyance_area(cell, w.h) * w.u;
+        return {q, q * w.u};
+    }
+    const T h = larger(T(0), stage - cell.bed);
+    // Extrapolate the reach velocity to avoid adding
+    // an artificial momentum sink when the surfaces already match.
+    const auto f = reconstructed_flux(cell, Water<T>{w.h, sign * w.u}, cell, Water<T>{h, sign * w.u});
+    return {sign * f.mass, f.left_momentum};
+}
+
+template<class T> VENANT_HD inline JunctionFlux<T> pool_junction(
+        Cell<T> a, Water<T> wa, T sa, bool la, Cell<T> b, Water<T> wb, T sb, bool lb,
+        Cell<T> c, Water<T> wc, T sc, bool lc) {
+    // A fully incident junction must back up, so release the locks in this case.
+    if (la && lb && lc) la = lb = lc = false;
+    T lo = smaller(a.bed, smaller(b.bed, c.bed));
+    T hi = larger(a.bed + wa.h, larger(b.bed + wb.h, c.bed + wc.h)) + T(1);
+    PortFlux<T> fa{}, fb{}, fc{};
+    T residual = T(0);
+    bool bracketed = false;
+    for (int i = 0; i < 36; ++i) {
+        const T z = bracketed ? (lo + hi) * T(0.5) : hi;
+        fa = pool_flux(a, wa, sa, z, la);
+        fb = pool_flux(b, wb, sb, z, lb);
+        fc = pool_flux(c, wc, sc, z, lc);
+        residual = sa * fa.mass + sb * fb.mass + sc * fc.mass;
+        if (residual == T(0) || z == lo || (bracketed && z == hi)) break;
+        if (residual < T(0)) {
+            hi = z;
+            bracketed = true;
+        } else if (bracketed) {
+            lo = z;
+        } else {
+            hi += hi - lo;
+        }
+    }
+    // Roundoff belongs on the strongest unlocked branch, never on a dry perch.
+    const T qa = la ? T(-1) : fabs(fa.mass);
+    const T qb = lb ? T(-1) : fabs(fb.mass);
+    const T qc = lc ? T(-1) : fabs(fc.mass);
+    if (qa >= qb && qa >= qc) fa.mass -= sa * residual;
+    else if (qb >= qc) fb.mass -= sb * residual;
+    else fc.mass -= sc * residual;
+    return {fa, fb, fc};
+}
+
+} // namespace detail
 
 template<class T>
 VENANT_HD inline JunctionFlux<T> junction_flux(Cell<T> first, State<T> first_state, Port first_port,
@@ -341,10 +417,7 @@ VENANT_HD inline JunctionFlux<T> junction_flux(Cell<T> first, State<T> first_sta
     const T k1 = detail::impedance(first, first_state, w1, s1);
     const T k2 = detail::impedance(second, second_state, w2, s2);
     const T k3 = detail::impedance(third, third_state, w3, s3);
-    if (!(k1 > T(0) && k2 > T(0) && k3 > T(0))) {
-        const auto invalid = detail::invalid_port<T>();
-        return {invalid, invalid, invalid};
-    }
+    const bool linear = k1 + k2 + k3 > T(0);
 
     // Solve the sum of outward discharges for a common junction stage. Work
     // relative to the first cell's surface to retain small differences in FP32.
@@ -354,12 +427,19 @@ VENANT_HD inline JunctionFlux<T> junction_flux(Cell<T> first, State<T> first_sta
     const T base2 = s2 * second_state.discharge;
     const T base3 = s3 * third_state.discharge;
     const T shift1 = (base1 + base2 + base3 - k2 * difference2 - k3 * difference3) /
-                     (k1 + k2 + k3);
+                     (linear ? k1 + k2 + k3 : T(1));
     const T shift2 = shift1 + difference2;
     const T shift3 = shift1 + difference3;
     const T out1 = base1 - k1 * shift1;
-    const T out2 = base2 - k2 * shift2;
+    const T out2 = w3.h <= detail::dry_depth<T>() ? -out1 : base2 - k2 * shift2;
     const T out3 = -(out1 + out2);
+    if (!linear || !detail::admissible(first, w1, k1, shift1, out1) ||
+        !detail::admissible(second, w2, k2, shift2, out2) ||
+        !detail::admissible(third, w3, k3, shift3, out3)) {
+        return detail::pool_junction(first, w1, s1, k1 == T(0) && s1 * w1.u > T(0),
+                                     second, w2, s2, k2 == T(0) && s2 * w2.u > T(0),
+                                     third, w3, s3, k3 == T(0) && s3 * w3.u > T(0));
+    }
     return {detail::open_port(first, w1, w1.h + shift1, s1 * out1),
             detail::open_port(second, w2, w2.h + shift2, s2 * out2),
             detail::open_port(third, w3, w3.h + shift3, s3 * out3)};

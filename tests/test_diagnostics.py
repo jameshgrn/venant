@@ -86,7 +86,7 @@ def test_dry_open_port_and_wall_exemption() -> None:
     assert len(diags) == 1
     diag = diags[0]
     assert isinstance(diag, Diagnostic)
-    assert diag.severity == "error"
+    assert diag.severity == "warning"
     assert diag.code == "dry_open_port"
     assert diag.reach == "r"
     assert diag.cell_index == 0
@@ -96,7 +96,7 @@ def test_dry_open_port_and_wall_exemption() -> None:
 
     payload = diag.to_dict()
     assert payload == {
-        "severity": "error",
+        "severity": "warning",
         "code": "dry_open_port",
         "reach": "r",
         "message": diag.message,
@@ -120,7 +120,7 @@ def test_supercritical_and_near_critical_open_ports() -> None:
 
     sup_diags = inspect_network(sup)
     assert [d.code for d in sup_diags] == ["supercritical_open_port"]
-    assert sup_diags[0].severity == "error"
+    assert sup_diags[0].severity == "warning"
     assert sup_diags[0].cell_index == 0
 
     near = venant.Network()
@@ -142,7 +142,7 @@ def test_stage_below_invert_pulse_and_series() -> None:
 
     diags = inspect_network(pulse)
     assert [d.code for d in diags] == ["stage_below_invert"]
-    assert diags[0].severity == "error"
+    assert diags[0].severity == "warning"
     assert diags[0].cell_index == 0
 
     series = venant.Network()
@@ -230,7 +230,7 @@ def test_junction_dry_open_port() -> None:
 
 @pytest.mark.parametrize("backend", ["cpu", "cpu-fp32"])
 @pytest.mark.parametrize("scheme", ["first", "second"])
-def test_runtime_cpu_flux_failure_pinpointing(
+def test_runtime_cpu_open_ports(
     backend: Literal["cpu", "cpu-fp32"],
     scheme: Literal["first", "second"],
 ) -> None:
@@ -239,52 +239,25 @@ def test_runtime_cpu_flux_failure_pinpointing(
     dry.add_pulse_boundary("r", "left", "stage", base=2.0)
     dry.add_wall("r", "right")
 
-    with pytest.raises(RuntimeError) as dry_exc:
-        dry.solve(
-            duration=60.0,
-            sample_interval=30.0,
-            backend=backend,
-            scheme=scheme,
-        )
-    dry_msg = str(dry_exc.value)
-    assert "CPU solver found an unsupported or nonfinite boundary or junction flux" in dry_msg
-    assert "boundary 0" in dry_msg
-    assert "cell 0 left" in dry_msg
-    assert "depth=0.000000 m" in dry_msg
-
     sup = venant.Network()
     sup.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=1.0, initial_discharge=5.0, cells=4)
     sup.add_pulse_boundary("r", "left", "stage", base=1.0)
     sup.add_wall("r", "right")
 
-    with pytest.raises(RuntimeError) as sup_exc:
-        sup.solve(
-            duration=60.0,
-            sample_interval=30.0,
-            backend=backend,
-            scheme=scheme,
-        )
-    sup_msg = str(sup_exc.value)
-    assert "CPU solver found an unsupported or nonfinite boundary or junction flux" in sup_msg
-    assert "boundary 0" in sup_msg
-    assert "cell 0 left" in sup_msg
-    assert "Fr=" in sup_msg
-    assert "supercritical adjacent state" in sup_msg
+    for net in (dry, sup):
+        res = net.solve(duration=60.0, sample_interval=30.0, backend=backend, scheme=scheme)
+        assert np.min(res.final_area) >= 0 and np.isfinite(res.final_discharge).all()
+        assert res.volume_residual < (1e-11 if backend == "cpu" else 1e-5)
 
 
-def test_runtime_cpu_prescribed_stage_drop_and_junction_pinpointing() -> None:
+def test_runtime_cpu_prescribed_stage_drop_and_junction() -> None:
     drop = venant.Network()
     drop.add_reach("r", dx=40.0, bed=1.2, width=4.0, initial_stage=2.2, cells=4)
     drop.add_series_boundary("r", "left", "stage", times=[0.0, 10.0, 60.0], values=[2.2, 1.0, 1.0])
     drop.add_wall("r", "right")
 
-    with pytest.raises(RuntimeError) as drop_exc:
-        drop.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
-    drop_msg = str(drop_exc.value)
-    assert "boundary 0" in drop_msg
-    assert "cell 0 left" in drop_msg
-    assert "prescribed depth=" in drop_msg
-    assert "bed=1.200000 m" in drop_msg
+    drained = drop.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    assert drained.final_area[0] < 4 and drained.volume_residual < 1e-11
 
     jnet = venant.Network()
     jnet.add_reach("a", dx=40.0, bed=0.0, width=10.0, initial_stage=2.0, cells=4)
@@ -295,10 +268,5 @@ def test_runtime_cpu_prescribed_stage_drop_and_junction_pinpointing() -> None:
     jnet.add_wall("b", "left")
     jnet.add_wall("c", "right")
 
-    with pytest.raises(RuntimeError) as j_exc:
-        jnet.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
-    j_msg = str(j_exc.value)
-    assert "junction 0" in j_msg
-    assert "ports 1, 3, 4" in j_msg
-    assert "cells 3, 7, 8" in j_msg
-    assert "depth=0.000000 m" in j_msg
+    wet = jnet.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    assert wet.final_area[7] > 0 and wet.volume_residual < 1e-11

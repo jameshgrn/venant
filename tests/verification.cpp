@@ -346,7 +346,7 @@ void check_split(const Case& input, const Result& result, bool gpu) {
     require(budget < (gpu ? 2e-5 : 1e-12), "split/rejoin water balance");
 }
 
-void check_validation_and_port_errors(const std::filesystem::path& metallib, VerifyTarget target) {
+void check_validation_and_ports(const std::filesystem::path& metallib, VerifyTarget target) {
     Options opts;
     opts.duration = 60.0;
     opts.sample_interval = 30.0;
@@ -388,55 +388,42 @@ void check_validation_and_port_errors(const std::filesystem::path& metallib, Ver
             junction_case.cells[2].cfl_dx == 25.0, "cross-junction cfl_dx minimum");
     validate(junction_case, opts);
 
-    const auto expect_port_error = [&](const Case& input, std::string_view label) {
+    const auto check_ports = [&](const Case& input, std::string_view label) {
         validate(input, opts);
-        bool threw_cpu = false;
-        try {
-            solve_cpu(input, opts);
-        } catch (const std::runtime_error& error) {
-            threw_cpu = std::string_view(error.what()).find("boundary or junction flux") !=
-                        std::string_view::npos;
-        }
-        require(threw_cpu, label);
+        require(mass_error(input, solve_cpu(input, opts)) < 1e-11, label);
         if (has_gpu(target)) {
-            bool threw_gpu = false;
-            try {
-                solve_target(input, opts, metallib, target);
-            } catch (const std::runtime_error& error) {
-                threw_gpu = std::string_view(error.what()).find("boundary or junction flux") !=
-                            std::string_view::npos;
-            }
-            require(threw_gpu, label);
+            require(mass_error(input, solve_target(input, opts, metallib, target)) <
+                    (is_fp32_target(target) ? 2e-5 : 1e-11), label);
         }
     };
 
     Case dry_stage = closed_reach(4, 50.0);
     dry_stage.initial = {{0.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}};
     dry_stage.boundaries[0] = {0, stage_boundary, 2.0, 0.0, 0.0, 0.0};
-    expect_port_error(dry_stage, "dry stage boundary port error");
+    check_ports(dry_stage, "dry stage boundary mass balance");
 
     Case dry_discharge = closed_reach(4, 50.0);
     dry_discharge.initial = {{0.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}};
     dry_discharge.boundaries[0] = {0, discharge_boundary, 1.0, 0.0, 0.0, 0.0};
-    expect_port_error(dry_discharge, "dry discharge boundary port error");
+    check_ports(dry_discharge, "dry discharge boundary mass balance");
 
     Case all_dry_stage = closed_reach(4, 50.0);
     all_dry_stage.boundaries[0] = {0, stage_boundary, 1.0, 0.0, 0.0, 0.0};
-    expect_port_error(all_dry_stage, "all-dry boundary cannot swallow bad open-port flux");
+    check_ports(all_dry_stage, "all-dry boundary mass balance");
 
     Case super_stage = closed_reach(4, 50.0);
     super_stage.initial.assign(4, {1.0, 5.0});
     super_stage.boundaries[0] = {0, stage_boundary, 1.0, 0.0, 0.0, 0.0};
-    expect_port_error(super_stage, "supercritical stage boundary port error");
+    check_ports(super_stage, "supercritical stage boundary mass balance");
 
     Case super_discharge = closed_reach(4, 50.0);
     super_discharge.initial.assign(4, {1.0, 5.0});
     super_discharge.boundaries[0] = {0, discharge_boundary, 5.0, 0.0, 0.0, 0.0};
-    expect_port_error(super_discharge, "supercritical discharge boundary port error");
+    check_ports(super_discharge, "supercritical discharge boundary mass balance");
 
     Case dry_junction = junction_case;
     dry_junction.initial[0] = {0.0, 0.0};
-    expect_port_error(dry_junction, "dry junction port error");
+    check_ports(dry_junction, "dry junction mass balance");
 
     const auto expect_invalid_case = [&](const Case& bad, std::string_view label) {
         bool threw = false;
@@ -814,7 +801,7 @@ void check_compound_storage(const std::filesystem::path& metallib, VerifyTarget 
 } // namespace
 
 void verify(const std::filesystem::path& metallib, VerifyTarget target) {
-    check_validation_and_port_errors(metallib, target);
+    check_validation_and_ports(metallib, target);
     check_discordant_junction(metallib, target);
     check_steady_manning(metallib, target, Scheme::first_order);
     check_compound_storage(metallib, target, Scheme::first_order);

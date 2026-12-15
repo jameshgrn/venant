@@ -229,13 +229,14 @@ def test_network_validation_errors() -> None:
         net.add_gauge("bad_g", "r1", 99.0)
 
 
-def test_runtime_port_errors() -> None:
+def test_open_port_mass_balance() -> None:
     dry = venant.Network()
     dry.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=[0.0, 2.0, 2.0, 2.0])
     dry.add_pulse_boundary("r", "left", "stage", base=2.0)
     dry.add_wall("r", "right")
-    with pytest.raises(RuntimeError, match="boundary or junction flux"):
-        dry.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    res = dry.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    assert np.isfinite(res.final_discharge).all() and np.min(res.final_area) >= 0
+    assert res.volume_residual < 1e-5
 
     supercritical = venant.Network()
     supercritical.add_reach(
@@ -249,8 +250,9 @@ def test_runtime_port_errors() -> None:
     )
     supercritical.add_pulse_boundary("r", "left", "stage", base=1.0)
     supercritical.add_wall("r", "right")
-    with pytest.raises(RuntimeError, match="boundary or junction flux"):
-        supercritical.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    res = supercritical.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    assert np.isfinite(res.final_discharge).all() and np.min(res.final_area) >= 0
+    assert res.volume_residual < 1e-5
 
 
 @pytest.mark.metal
@@ -283,8 +285,9 @@ def test_metal_cpu_fp64_parity() -> None:
     bad.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=1.0, initial_discharge=5.0, cells=4)
     bad.add_pulse_boundary("r", "left", "stage", base=1.0)
     bad.add_wall("r", "right")
-    with pytest.raises(RuntimeError, match=r"boundary 0.*supercritical.*Fr="):
-        bad.solve(duration=60.0, sample_interval=30.0, backend="metal", scheme="second")
+    res = bad.solve(duration=60.0, sample_interval=30.0, backend="metal", scheme="second")
+    assert np.isfinite(res.final_discharge).all() and np.min(res.final_area) >= 0
+    assert res.volume_residual < 1e-5
 
 
 @pytest.mark.cuda
@@ -319,8 +322,9 @@ def test_cuda_cpu_fp64_parity() -> None:
     bad.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=1.0, initial_discharge=5.0, cells=4)
     bad.add_pulse_boundary("r", "left", "stage", base=1.0)
     bad.add_wall("r", "right")
-    with pytest.raises(RuntimeError, match=r"boundary 0.*supercritical.*Fr="):
-        bad.solve(duration=60.0, sample_interval=30.0, backend="cuda", scheme="second")
+    res = bad.solve(duration=60.0, sample_interval=30.0, backend="cuda", scheme="second")
+    assert np.isfinite(res.final_discharge).all() and np.min(res.final_area) >= 0
+    assert res.volume_residual < 1e-5
 
 
 def test_agentic_end_to_end_workflow(tmp_path) -> None:

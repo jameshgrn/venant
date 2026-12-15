@@ -81,7 +81,8 @@ void copy_array(std::vector<Dst>& dst, const Src* src, std::size_t count, const 
         throw std::invalid_argument(std::string(label) + " must not be null when count > 0");
     }
     dst.resize(count);
-    std::memcpy(dst.data(), src, count * sizeof(Dst));
+    static_assert(std::is_trivially_copyable_v<Dst> && std::is_trivially_copyable_v<Src>);
+    std::memcpy(static_cast<void*>(dst.data()), src, count * sizeof(Dst));
 }
 
 template <class Fn>

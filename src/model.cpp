@@ -255,7 +255,7 @@ std::string describe_adjacent_failure(Cell<T> cell, State<T> st, Port port) {
     if (!(w.h > detail::dry_depth<T>())) {
         return "has dry adjacent state (depth=" + fmt6(static_cast<double>(w.h)) +
                " m, bed=" + fmt6(static_cast<double>(cell.bed)) +
-               " m); open ports require depth > 1e-5 m and Fr < 1";
+               " m)";
     }
     const T a_conv = conveyance_area(cell, w.h);
     const T top_width = cell.width + T(2) * cell.side_slope * w.h;
@@ -463,7 +463,7 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
                " (ports " + std::to_string(junction.ports[0]) + ", " +
                std::to_string(junction.ports[1]) + ", " + std::to_string(junction.ports[2]) +
                "; cells " + std::to_string(p1.cell) + ", " + std::to_string(p2.cell) + ", " +
-               std::to_string(p3.cell) + ") failed common-stage subcritical closure (" +
+               std::to_string(p3.cell) + ") produced nonfinite flux (" +
                details + ")" + suffix;
     }
 
