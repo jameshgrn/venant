@@ -118,6 +118,36 @@ template<class T>
 VENANT_HD inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
                                                     Cell<T> right, Water<T> wr) {
     const T bed_step = right.bed - left.bed;
+    // Split the path jump in discharge and Bernoulli head for moving
+    // subcritical water. Across geometry changes d(Qu)+gA d(eta) =
+    // u dQ + gA dH. The stationary part of the area jump carries no wave.
+    // Stay with hydrostatic reconstruction near dry or sonic transitions.
+    if (left.storage_slope == T(0) && right.storage_slope == T(0) &&
+        (bed_step != T(0) || left.width != right.width || left.side_slope != right.side_slope) &&
+        smaller(wl.h, wr.h) > larger(fabs(bed_step), T(10) * dry_depth<T>())) {
+        const T al = conveyance_area(left, wl.h);
+        const T ar = conveyance_area(right, wr.h);
+        const T bl = left.width + T(2) * left.side_slope * wl.h;
+        const T br = right.width + T(2) * right.side_slope * wr.h;
+        const T cl2 = gravity<T>() * al / bl;
+        const T cr2 = gravity<T>() * ar / br;
+        if (wl.u * wl.u < T(0.81) * cl2 && wr.u * wr.u < T(0.81) * cr2) {
+            const T ql = wl.u * al;
+            const T qr = wr.u * ar;
+            const T u = T(0.5) * (wl.u + wr.u);
+            const T ga = T(0.5) * gravity<T>() * (al + ar);
+            const T dq = qr - ql;
+            const T dh = bed_step + (wr.h - wl.h) + u * (wr.u - wl.u) / gravity<T>();
+            const T df = u * dq + ga * dh;
+            const T da = (ga * dh - u * dq) / (T(0.5) * (cl2 + cr2) - u * u);
+            const T sl = smaller(wl.u - sqrt(cl2), wr.u - sqrt(cr2));
+            const T sr = larger(wl.u + sqrt(cl2), wr.u + sqrt(cr2));
+            const T inv = T(1) / (sr - sl);
+            const T mass = ql + sl * inv * (sr * da - dq);
+            return {mass, ql * wl.u + sl * inv * (sr * dq - df),
+                          qr * wr.u - sr * inv * (df - sl * dq)};
+        }
+    }
     const T hl = larger(T(0), wl.h - larger(T(0), bed_step));
     const T hr = larger(T(0), wr.h - larger(T(0), -bed_step));
     const bool wet_l = hl > dry_depth<T>();
