@@ -162,7 +162,7 @@ VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> s
     const T dxr = has_right ? T(0.5) * (right.dx + cell.dx) : T(0);
     const T bed_left = cell.bed - left.bed;
     const T bed_right = right.bed - cell.bed;
-    const Slopes<T> slopes{
+    Slopes<T> slopes{
         limited_slope(bed_left, bed_right, dxl, dxr),
         limited_slope(cell.width - left.width, right.width - cell.width, dxl, dxr),
         limited_slope(cell.side_slope - left.side_slope,
@@ -170,6 +170,26 @@ VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> s
         limited_slope(bed_left + (water.h - wl.h), bed_right + (wr.h - water.h), dxl, dxr),
         limited_slope(water.u - wl.u, wr.u - water.u, dxl, dxr),
     };
+    // In an inviscid channel the stationary variables are total head and
+    // discharge. Limit their slopes, then use the local subcritical inverse
+    // Jacobian to recover depth and velocity at fixed section geometry.
+    const T a = conveyance_area(cell, water.h);
+    const T b = cell.width + T(2) * cell.side_slope * water.h;
+    const T ga = detail::gravity<T>() * a;
+    if (cell.manning == T(0) && cell.storage_slope == T(0) &&
+        water.u * water.u * b < T(0.81) * ga &&
+        (bed_left != T(0) || bed_right != T(0) || cell.width != left.width ||
+         cell.width != right.width || cell.side_slope != left.side_slope || cell.side_slope != right.side_slope)) {
+        const T dhl = bed_left + (water.h - wl.h) +
+                      (water.u - wl.u) * (water.u + wl.u) / (T(2) * detail::gravity<T>());
+        const T dhr = bed_right + (wr.h - water.h) +
+                      (wr.u - water.u) * (wr.u + water.u) / (T(2) * detail::gravity<T>());
+        const T dhead = limited_slope(dhl, dhr, dxl, dxr);
+        const T dq = limited_slope(state.discharge - left_state.discharge,
+                                   right_state.discharge - state.discharge, dxl, dxr);
+        const T dh = (ga * dhead - water.u * dq) / (ga - water.u * water.u * b);
+        slopes = {T(0), T(0), T(0), dh, (dq - water.u * b * dh) / a};
+    }
     const auto fl = extrapolate(cell, water, slopes, -T(0.5) * cell.dx);
     const auto fr = extrapolate(cell, water, slopes, T(0.5) * cell.dx);
     // Bound the area available for Rusanov transport and the reconstructed wave

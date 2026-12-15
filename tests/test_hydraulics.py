@@ -382,7 +382,8 @@ def test_native_warm_start_reverse_flow_and_empty_reach() -> None:
         _integrate_reach(cells[:0], 0, 2.5, -31, np.zeros(0))
 
 
-def test_moving_equilibrium_variable_section() -> None:
+@pytest.mark.parametrize("scheme", ["first", "second"])
+def test_moving_equilibrium_variable_section(scheme: venant.Scheme) -> None:
     width = np.array([11.0, 11, 9, 8, 10, 12, 12])
     depth = np.array([2.1, 2.1, 2.05, 2.0, 2.06, 2.2, 2.2])
     q = 28.0
@@ -392,7 +393,7 @@ def test_moving_equilibrium_variable_section() -> None:
     net.add_reach("r", dx=32, bed=eta - depth, width=width, manning=0, initial_area=area, initial_discharge=q)
     net.add_pulse_boundary("r", "left", "discharge", base=q)
     net.add_pulse_boundary("r", "right", "stage", base=float(eta[-1]))
-    result = net.solve(duration=200, sample_interval=50, backend="cpu", scheme="first")
+    result = net.solve(duration=200, sample_interval=50, backend="cpu", scheme=scheme)
     np.testing.assert_allclose(result.final_area, area, atol=1e-10, rtol=0)
     np.testing.assert_allclose(result.final_discharge, q, atol=1e-10, rtol=0)
 
