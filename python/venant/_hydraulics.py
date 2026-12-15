@@ -452,6 +452,25 @@ def _evaluate_spanning_plan(
     return [s for s in reach_stages if s is not None], residuals
 
 
+def _tree_discharges(
+    reach_nodes: list[tuple[int, int]],
+    steps: list[tuple[int, int, int, int]],
+    prescribed: dict[int, float],
+    lateral: np.ndarray,
+) -> np.ndarray:
+    """Eliminate flows from leaves to the stage root by signed continuity."""
+    balance = dict(prescribed)
+    q = np.empty(len(reach_nodes), dtype=np.float64)
+    for r, end, parent, child in reversed(steps):
+        # Balance stores net supply into the network. The parent receives
+        # that supply plus the distributed input, in either orientation.
+        supply = balance.get(child, 0.0)
+        total = supply + lateral[r]
+        q[r] = supply if end == RIGHT_END else -total
+        balance[parent] = balance.get(parent, 0.0) + total
+    return q
+
+
 def _solve_discharge_and_stages(
     reach_cells: list[np.ndarray],
     reach_nodes: list[tuple[int, int]],
@@ -614,6 +633,7 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
     rhs: list[float] = []
     n_reaches = len(network._reaches)
 
+    prescribed: dict[int, float] = {}
     for boundary in network._boundaries:
         port, kind_id = boundary[0], boundary[1]
         r_idx, end_id = port_to_reach[port]
@@ -624,45 +644,60 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
         if kind_id == STAGE_BOUNDARY:
             stage_seeds[node_id] = val
         elif kind_id in (DISCHARGE_BOUNDARY, WALL_BOUNDARY):
-            row = np.zeros(n_reaches, dtype=np.float64)
-            row[r_idx] = 1.0
-            rows.append(row)
-            rhs.append(val - float(q_lat_total[r_idx]) if end_id == RIGHT_END else val)
+            prescribed[node_id] = val if end_id == LEFT_END else -val
         else:
             raise ValueError(f"unsupported boundary kind id {kind_id}")
 
     if not stage_seeds:
         raise ValueError("warm_start requires at least one stage boundary")
 
-    for p1, p2, p3 in network._junctions:
-        row = np.zeros(n_reaches, dtype=np.float64)
-        j_rhs = 0.0
-        for port in (p1, p2, p3):
-            r_idx, end_id = port_to_reach[port]
-            if end_id == RIGHT_END:
-                row[r_idx] += 1.0
-                j_rhs -= float(q_lat_total[r_idx])
-            else:
-                row[r_idx] -= 1.0
-        rows.append(row)
-        rhs.append(j_rhs)
-
-    for up_name, dn_name in getattr(network, "_serial_links", ()):
-        up_idx, _ = port_to_reach[network._reaches[up_name].right_port]
-        dn_idx, _ = port_to_reach[network._reaches[dn_name].left_port]
-        row = np.zeros(n_reaches, dtype=np.float64)
-        row[up_idx] += 1.0
-        row[dn_idx] -= 1.0
-        rows.append(row)
-        rhs.append(-float(q_lat_total[up_idx]))
-
-    a_eq = np.vstack(rows) if rows else np.empty((0, n_reaches), dtype=np.float64)
-    b_eq = np.asarray(rhs, dtype=np.float64)
     reach_nodes = [(port_to_node[info.left_port], port_to_node[info.right_port]) for info in network._reaches.values()]
 
-    discharges, reach_stages = _solve_discharge_and_stages(
-        network._cells, reach_nodes, stage_seeds, a_eq, b_eq, reach_qlats
-    )
+    # A forest with exactly one stage boundary per component has one
+    # non-root node for every edge. Other cases still need the rank check.
+    if next_node - len(stage_seeds) == n_reaches:
+        steps, chords = _build_spanning_plan(reach_nodes, stage_seeds, np.zeros(n_reaches), reach_qlats)
+        discharges = _tree_discharges(reach_nodes, steps, prescribed, q_lat_total)
+        reach_stages, _ = _evaluate_spanning_plan(
+            steps, chords, network._cells, reach_nodes, stage_seeds, discharges, reach_qlats
+        )
+    else:
+        # Multiple stage roots and loops require a null-space solve.
+        for r_idx, (left, right) in enumerate(reach_nodes):
+            for node in (left, right):
+                if node in prescribed:
+                    row = np.zeros(n_reaches, dtype=np.float64)
+                    row[r_idx] = 1.0
+                    rows.append(row)
+                    rhs.append(prescribed[node] if node == left else -prescribed[node] - float(q_lat_total[r_idx]))
+
+        for p1, p2, p3 in network._junctions:
+            row = np.zeros(n_reaches, dtype=np.float64)
+            j_rhs = 0.0
+            for port in (p1, p2, p3):
+                r_idx, end_id = port_to_reach[port]
+                if end_id == RIGHT_END:
+                    row[r_idx] += 1.0
+                    j_rhs -= float(q_lat_total[r_idx])
+                else:
+                    row[r_idx] -= 1.0
+            rows.append(row)
+            rhs.append(j_rhs)
+
+        for up_name, dn_name in getattr(network, "_serial_links", ()):
+            up_idx, _ = port_to_reach[network._reaches[up_name].right_port]
+            dn_idx, _ = port_to_reach[network._reaches[dn_name].left_port]
+            row = np.zeros(n_reaches, dtype=np.float64)
+            row[up_idx] += 1.0
+            row[dn_idx] -= 1.0
+            rows.append(row)
+            rhs.append(-float(q_lat_total[up_idx]))
+
+        a_eq = np.vstack(rows) if rows else np.empty((0, n_reaches), dtype=np.float64)
+        b_eq = np.asarray(rhs, dtype=np.float64)
+        discharges, reach_stages = _solve_discharge_and_stages(
+            network._cells, reach_nodes, stage_seeds, a_eq, b_eq, reach_qlats
+        )
 
     for r_idx, (cells, stages, r_qlat) in enumerate(zip(network._cells, reach_stages, reach_qlats)):
         depth = stages - cells["bed"]

@@ -395,3 +395,20 @@ def test_moving_equilibrium_variable_section() -> None:
     result = net.solve(duration=200, sample_interval=50, backend="cpu", scheme="first")
     np.testing.assert_allclose(result.final_area, area, atol=1e-10, rtol=0)
     np.testing.assert_allclose(result.final_discharge, q, atol=1e-10, rtol=0)
+
+
+def test_reverse_warm_start_tree_avoids_dense_svd(monkeypatch: pytest.MonkeyPatch) -> None:
+    def reject_dense_solve(*args, **kwargs):
+        raise AssertionError("tree flow balance is triangular")
+
+    net = venant.Network()
+    for name in ("trunk", "a", "b"):
+        net.add_reach(name, cells=4, dx=50, width=10, bed=0, initial_stage=3)
+    net.add_junction("trunk", "right", "a", "left", "b", "left")
+    net.add_pulse_boundary("trunk", "left", "stage", base=3.0)
+    net.add_pulse_boundary("a", "right", "discharge", base=-12)
+    net.add_pulse_boundary("b", "right", "discharge", base=-7)
+    net.add_lateral_pulse("a", base=2)
+    monkeypatch.setattr(np.linalg, "svd", reject_dense_solve)
+    net.warm_start()
+    np.testing.assert_allclose(net.to_case().initial["discharge"][:4], -21)
