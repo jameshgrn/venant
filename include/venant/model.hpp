@@ -56,6 +56,10 @@ enum class VerifyTarget { cpu_only, metal, cuda, cuda_fp64 };
 
 bool metal_available();
 bool cuda_available();
+#if VENANT_HAS_CUDA
+int cuda_device_count();
+Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::size_t members, bool fp64);
+#endif
 double metal_stream_triad_gbps(std::size_t n_floats = 67'108'864);
 double cuda_stream_triad_gbps(std::size_t n_floats = 67'108'864);
 

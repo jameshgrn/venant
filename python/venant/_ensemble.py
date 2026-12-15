@@ -516,8 +516,21 @@ def solve_ensemble(
     cases = [net.to_case() for net in networks_list]
     packed_case, c_off, g_off = _pack_cases(cases)
 
+    sizes = {
+        (
+            len(c.cells),
+            len(c.ports),
+            len(c.junctions),
+            len(c.boundaries),
+            len(c.gauges),
+            len(c.boundary_samples),
+            len(c.sources),
+        )
+        for c in cases
+    }
     raw = solve(
         packed_case,
+        _members=len(cases) if len(sizes) == 1 else 1,
         duration=dur_s,
         sample_interval=interval_s,
         max_step=max_step,
@@ -720,6 +733,7 @@ def sweep_ensemble(
     )
     raw = solve(
         packed,
+        _members=n_runs,
         duration=coerce_duration_seconds(duration, name="duration"),
         sample_interval=coerce_duration_seconds(sample_interval, name="sample_interval"),
         max_step=max_step,

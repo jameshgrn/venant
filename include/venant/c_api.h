@@ -148,6 +148,16 @@ int venant_solve(const VenantCaseView* case_view,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap);
 
+// Each packed member has the same table lengths. Independent CUDA shards
+// can choose different time steps while retaining time-major gauge order.
+int venant_cuda_device_count(void);
+int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
+                const VenantSolveOptions* options,
+                VenantSample* out_samples, size_t out_sample_capacity,
+                VenantState* out_final, size_t out_final_capacity,
+                VenantStats* out_stats,
+                char* err_buf, size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

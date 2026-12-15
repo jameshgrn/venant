@@ -274,9 +274,17 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     lib.venant_compute_cfl_lengths.restype = ctypes.c_int
 
     lib.venant_warm_start.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_double, ctypes.c_double,
-        ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
-        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
     ]
     lib.venant_warm_start.restype = ctypes.c_int
 
@@ -292,6 +300,10 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
         ctypes.c_size_t,
     ]
     lib.venant_solve.restype = ctypes.c_int
+    lib.venant_sweep_ensemble.argtypes = [ctypes.c_size_t, *lib.venant_solve.argtypes]
+    lib.venant_sweep_ensemble.restype = ctypes.c_int
+    lib.venant_cuda_device_count.argtypes = []
+    lib.venant_cuda_device_count.restype = ctypes.c_int
     return lib
 
 
@@ -646,6 +658,7 @@ def solve(
     cpu_threads: int = 0,
     batch_steps: int = 0,
     metallib: str | Path | None = None,
+    _members: int = 0,
 ) -> Result:
     """Solve a prepared `Case` in memory via `libvenant_c`."""
     global _METAL_DEVICE_UNAVAILABLE
@@ -685,7 +698,9 @@ def solve(
     stats = _VenantStats()
     err_buf = ctypes.create_string_buffer(_ERR_BUF_CAP)
 
-    status = lib.venant_solve(
+    dispatch = lib.venant_sweep_ensemble if _members else lib.venant_solve
+    status = dispatch(
+        *([_members] if _members else []),
         ctypes.byref(case_view),
         ctypes.byref(options),
         _data_ptr(samples_buf),
@@ -741,7 +756,7 @@ def solve(
             storage_depth_m=float(case.cells["storage_depth"][cell_idx]),
             storage_slope=float(case.cells["storage_slope"][cell_idx]),
         )
-        for cell_idx in case.gauges
+        for cell_idx in (() if _members else case.gauges)
     )
 
     return Result(

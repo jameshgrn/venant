@@ -164,7 +164,26 @@ int venant_solve(const VenantCaseView* case_view,
                 VenantState* out_final, size_t out_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap) {
+    return venant_sweep_ensemble(1, case_view, options, out_samples, out_sample_capacity, out_final,
+                                 out_final_capacity, out_stats, err_buf, err_cap);
+}
+
+int venant_cuda_device_count() {
+#if VENANT_HAS_CUDA
+    return venant::cuda_device_count();
+#else
+    return 0;
+#endif
+}
+
+int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
+                const VenantSolveOptions* options,
+                VenantSample* out_samples, size_t out_sample_capacity,
+                VenantState* out_final, size_t out_final_capacity,
+                VenantStats* out_stats,
+                char* err_buf, size_t err_cap) {
     return guarded_call(err_buf, err_cap, [&]() {
+        if (members == 0) throw std::invalid_argument("empty sweep");
         if (case_view == nullptr) {
             throw std::invalid_argument("case_view must not be null");
         }
@@ -238,6 +257,13 @@ int venant_solve(const VenantCaseView* case_view,
                 : std::filesystem::path(VENANT_DEFAULT_METALLIB);
 
         venant::Result result;
+#if VENANT_HAS_CUDA
+        if (members >= 4 && (options->backend == VENANT_BACKEND_CUDA ||
+                             options->backend == VENANT_BACKEND_CUDA_FP64) && venant::cuda_device_count() >= 2) {
+            result = venant::solve_cuda_pair(input, opts, scheme, members,
+                                             options->backend == VENANT_BACKEND_CUDA_FP64);
+        } else
+#endif
         if (options->backend == VENANT_BACKEND_METAL) {
             result = venant::solve_metal(input, opts, metallib, scheme);
         } else if (options->backend == VENANT_BACKEND_CUDA) {
@@ -250,7 +276,7 @@ int venant_solve(const VenantCaseView* case_view,
             result = venant::solve_cpu_fp32(input, opts, scheme);
         }
 
-        if (result.samples.size() != expected_samples || result.final.size() != input.cells.size()) {
+        if (result.samples.size() != expected_samples || result.final.size() != out_final_capacity) {
             throw std::runtime_error("solver returned unexpected output array sizes");
         }
         if (expected_samples > 0) {

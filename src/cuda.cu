@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1583,6 +1584,88 @@ Result solve_cuda_fp64(const Case& input, const Options& options, Scheme scheme)
         return solve_cuda_impl<double, false, true>(input, options, scheme, use_graph);
     }
     return solve_cuda_impl<double, false, false>(input, options, scheme, use_graph);
+}
+
+} // namespace venant
+
+namespace venant {
+
+int cuda_device_count() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) == cudaSuccess) return count;
+    cudaGetLastError();
+    return 0;
+}
+
+Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::size_t members, bool fp64) {
+    const auto first_count = members / 2;
+    auto split = [=](auto& table, auto& tail) {
+        if (table.size() % members) throw std::invalid_argument("unequal sweep table lengths");
+        const auto offset = table.size() / members * first_count;
+        tail.assign(table.begin() + offset, table.end());
+        table.resize(offset);
+        return as_index(offset);
+    };
+    Case second;
+    const auto cells = split(input.cells, second.cells);
+    const auto ports = split(input.ports, second.ports);
+    const auto samples = split(input.boundary_samples, second.boundary_samples);
+    split(input.links, second.links);
+    split(input.initial, second.initial);
+    split(input.junctions, second.junctions);
+    split(input.boundaries, second.boundaries);
+    split(input.sources, second.sources);
+    split(input.gauges, second.gauges);
+    for (auto& link : second.links) {
+        link.left -= (link.left & port_bit) ? ports : cells;
+        link.right -= (link.right & port_bit) ? ports : cells;
+    }
+    for (auto& port : second.ports) port.cell -= cells;
+    for (auto& gauge : second.gauges) gauge -= cells;
+    for (auto& j : second.junctions)
+        for (auto& id : j.ports) id -= ports;
+    for (auto& b : second.boundaries) {
+        b.port -= ports;
+        if (b.sample_count) b.first_sample -= samples;
+    }
+    for (auto& src : second.sources) {
+        src.cell -= cells;
+        if (src.sample_count) src.first_sample -= samples;
+    }
+    // Revalidate the cut before uploading. A graph edge across the split
+    // would otherwise turn into an out-of-range device pointer.
+    auto run = [&](const Case& shard, int device) {
+        VENANT_CUDA_CHECK(cudaSetDevice(device));
+        validate(shard, options);
+        return fp64 ? solve_cuda_fp64(shard, options, scheme) : solve_cuda(shard, options, scheme);
+    };
+    auto remote = std::async(std::launch::async, [&] { return run(second, 1); });
+    int previous = 0;
+    VENANT_CUDA_CHECK(cudaGetDevice(&previous));
+    Result a;
+    try {
+        a = run(input, 0);
+    } catch (...) {
+        cudaSetDevice(previous);
+        throw;
+    }
+    VENANT_CUDA_CHECK(cudaSetDevice(previous));
+    auto b = remote.get();
+    Result both;
+    both.device = a.device + " (devices 0+1)";
+    both.gpu_seconds = std::max(a.gpu_seconds, b.gpu_seconds);
+    both.steps = std::max(a.steps, b.steps);
+    both.boundary_volume = a.boundary_volume + b.boundary_volume;
+    both.gross_boundary_volume = a.gross_boundary_volume + b.gross_boundary_volume;
+    both.final = std::move(a.final);
+    both.final.insert(both.final.end(), b.final.begin(), b.final.end());
+    both.samples.reserve(a.samples.size() + b.samples.size());
+    const auto na = input.gauges.size(), nb = second.gauges.size();
+    for (std::size_t t = 0; t * na < a.samples.size(); ++t) {
+        both.samples.insert(both.samples.end(), a.samples.begin() + t * na, a.samples.begin() + (t + 1) * na);
+        both.samples.insert(both.samples.end(), b.samples.begin() + t * nb, b.samples.begin() + (t + 1) * nb);
+    }
+    return both;
 }
 
 } // namespace venant

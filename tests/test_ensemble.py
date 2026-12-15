@@ -400,3 +400,28 @@ def test_sweep_series_offsets_when_lateral_precedes_boundary() -> None:
     reference = solve_ensemble([channel(5), channel(10)], duration=60, sample_interval=30, backend="cpu")
     np.testing.assert_allclose(sweep.stage, reference.stage, atol=1e-12)
     np.testing.assert_allclose(sweep.discharge, reference.discharge, atol=1e-12)
+
+
+@pytest.mark.cuda
+def test_cuda_shard_order_and_mass() -> None:
+    net = _make_junction_network()
+    scales = [1.0, 1.15, 0.82, 0.93, 1.23]
+    try:
+        runs = sweep_ensemble(
+            net, {"inflow_scale": scales}, duration=120, max_step=0.7, sample_interval=60, backend="cuda-fp64"
+        )
+    except RuntimeError as exc:
+        if "no CUDA device" in str(exc) or "CUDA backend is unavailable" in str(exc):
+            cast(Any, pytest.skip)("no CUDA device available")
+        raise
+    from venant._core import _get_library
+
+    if _get_library().venant_cuda_device_count() >= 2:
+        assert "devices 0+1" in runs.device
+    assert runs.total_volume_residual < 1e-10
+    for k, factor in enumerate(scales):
+        solo = sweep_ensemble(
+            net, {"inflow_scale": [factor]}, duration=120, max_step=0.7, sample_interval=60, backend="cuda-fp64"
+        )
+        np.testing.assert_allclose(runs.stage[k], solo.stage[0], rtol=1e-10)
+        np.testing.assert_allclose(runs.results[k].final_discharge, solo.results[0].final_discharge, rtol=1e-10)
