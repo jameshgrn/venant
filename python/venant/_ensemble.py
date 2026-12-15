@@ -29,7 +29,6 @@ from ._core import (
     Scheme,
     depth_from_total_area,
     solve,
-    total_area_from_depth,
 )
 from ._tabular import _as_float64_array, _as_str_list, _extract_columns, _row_count
 from ._time import coerce_duration_seconds, format_epoch_iso
@@ -391,7 +390,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
 
 def _unpack_member_result(
     net: Network,
-    case: Case,
+    cells: np.ndarray,
     raw: Result,
     raw_stage: np.ndarray,
     raw_discharge: np.ndarray,
@@ -404,48 +403,48 @@ def _unpack_member_result(
         GaugeStation(
             name=g.name,
             bed_m=(
-                float(case.cells["bed"][g.left_cell])
+                float(cells["bed"][g.left_cell])
                 if g.right_cell is None
                 else _lerp_scalar(
-                    float(case.cells["bed"][g.left_cell]),
-                    float(case.cells["bed"][g.right_cell]),
+                    float(cells["bed"][g.left_cell]),
+                    float(cells["bed"][g.right_cell]),
                     g.weight,
                 )
             ),
             width_m=(
-                float(case.cells["width"][g.left_cell])
+                float(cells["width"][g.left_cell])
                 if g.right_cell is None
                 else _lerp_scalar(
-                    float(case.cells["width"][g.left_cell]),
-                    float(case.cells["width"][g.right_cell]),
+                    float(cells["width"][g.left_cell]),
+                    float(cells["width"][g.right_cell]),
                     g.weight,
                 )
             ),
             side_slope=(
-                float(case.cells["side_slope"][g.left_cell])
+                float(cells["side_slope"][g.left_cell])
                 if g.right_cell is None
                 else _lerp_scalar(
-                    float(case.cells["side_slope"][g.left_cell]),
-                    float(case.cells["side_slope"][g.right_cell]),
+                    float(cells["side_slope"][g.left_cell]),
+                    float(cells["side_slope"][g.right_cell]),
                     g.weight,
                 )
             ),
             location=GaugeLocation(reach=g.reach, distance_m=g.distance_m),
             storage_depth_m=(
-                float(case.cells["storage_depth"][g.left_cell])
+                float(cells["storage_depth"][g.left_cell])
                 if g.right_cell is None
                 else _lerp_scalar(
-                    float(case.cells["storage_depth"][g.left_cell]),
-                    float(case.cells["storage_depth"][g.right_cell]),
+                    float(cells["storage_depth"][g.left_cell]),
+                    float(cells["storage_depth"][g.right_cell]),
                     g.weight,
                 )
             ),
             storage_slope=(
-                float(case.cells["storage_slope"][g.left_cell])
+                float(cells["storage_slope"][g.left_cell])
                 if g.right_cell is None
                 else _lerp_scalar(
-                    float(case.cells["storage_slope"][g.left_cell]),
-                    float(case.cells["storage_slope"][g.right_cell]),
+                    float(cells["storage_slope"][g.left_cell]),
+                    float(cells["storage_slope"][g.right_cell]),
                     g.weight,
                 )
             ),
@@ -533,7 +532,7 @@ def solve_ensemble(
     member_results = tuple(
         _unpack_member_result(
             net=net,
-            case=case,
+            cells=case.cells,
             raw=raw,
             raw_stage=raw.stage[:, g_off[k] : g_off[k + 1]],
             raw_discharge=raw.discharge[:, g_off[k] : g_off[k + 1]],
@@ -564,29 +563,6 @@ def _validated_param_array(arr: np.ndarray, col: str, kind: str) -> np.ndarray:
     return vals
 
 
-def _clone_network(base: Network) -> Network:
-    from . import Network
-
-    net = Network(epoch=base.epoch)
-    net._reaches = dict(base._reaches)
-    net._cells = [arr.copy() for arr in base._cells]
-    net._initial = [arr.copy() for arr in base._initial]
-    net._links = [arr.copy() for arr in base._links]
-    net._ports = list(base._ports)
-    net._serial_links = list(getattr(base, "_serial_links", ()))
-    net._junctions = list(base._junctions)
-    net._boundaries = list(base._boundaries)
-    net._boundary_samples = [arr.copy() for arr in base._boundary_samples]
-    net._boundary_sample_count = base._boundary_sample_count
-    net._assigned_ports = set(base._assigned_ports)
-    net._gauges = list(base._gauges)
-    net._gauge_names = set(base._gauge_names)
-    net._lateral_sources = list(getattr(base, "_lateral_sources", ()))
-    net._lateral_names = set(getattr(base, "_lateral_names", ()))
-    net._cell_count = base._cell_count
-    return net
-
-
 def sweep_ensemble(
     base_network: Network,
     parameters: Any,
@@ -613,15 +589,9 @@ def sweep_ensemble(
         port_to_endpoint[info.left_port] = (reach_name, "left")
         port_to_endpoint[info.right_port] = (reach_name, "right")
 
-    boundary_index: dict[tuple[str, str], tuple[int, int, int | None]] = {}
-    series_cursor = 0
-    for b_idx, entry in enumerate(base_network._boundaries):
-        port, kind_id, *_rest, sample_count = entry
-        s_idx: int | None = None
-        if sample_count > 0:
-            s_idx = series_cursor
-            series_cursor += 1
-        boundary_index[port_to_endpoint[port]] = (b_idx, kind_id, s_idx)
+    boundary_index = {
+        port_to_endpoint[entry[0]]: (b_idx, entry[1]) for b_idx, entry in enumerate(base_network._boundaries)
+    }
 
     run_ids: list[str] | None = None
     global_cols: dict[str, np.ndarray] = {}
@@ -670,102 +640,88 @@ def sweep_ensemble(
             "'inflow_scale', 'boundary_scale:<reach>:<end>', 'lateral_scale', or 'source_scale:<name>'"
         )
 
-    manning_scale = global_cols.get("manning_scale")
-    global_manning = global_cols.get("manning")
-    global_bed_offset = global_cols.get("bed_offset")
-    global_width_scale = global_cols.get("width_scale")
-    inflow_scale = global_cols.get("inflow_scale")
-    lateral_scale = global_cols.get("lateral_scale")
+    ids = _validate_run_ids(run_ids, n_runs)
+    base = base_network.to_case()
+    n = len(base.cells)
+    g = len(base.gauges)
+    if n_runs * max(n, len(base.ports)) >= PORT_BIT or n_runs * len(base.boundary_samples) >= 2**32:
+        raise ValueError("packed ensemble indices overflow")
 
-    reach_names = tuple(base_network._reaches)
-    networks: list[Network] = []
-    for k in range(n_runs):
-        net = _clone_network(base_network)
-        for r_idx, r_name in enumerate(reach_names):
-            cells_r = net._cells[r_idx]
-            init_r = net._initial[r_idx]
+    # Broadcast each parameter across the relevant reach. Case tables stay
+    # member-major, so the solver and its results need no permutation.
+    def repeat(table: np.ndarray) -> np.ndarray:
+        return np.tile(table, (n_runs, 1))
 
-            if ("manning", r_name) in reach_cols:
-                cells_r["manning"] = float(reach_cols[("manning", r_name)][k])
-            elif global_manning is not None:
-                cells_r["manning"] = float(global_manning[k])
-            if manning_scale is not None:
-                cells_r["manning"] *= float(manning_scale[k])
+    cells, initial = repeat(base.cells), repeat(base.initial)
+    links, ports = repeat(base.links), repeat(base.ports)
+    boundaries, junctions = repeat(base.boundaries), repeat(base.junctions)
+    sources, samples = repeat(base.sources), repeat(base.boundary_samples)
+    runs = np.arange(n_runs, dtype=np.uint32)[:, None]
+    co = runs * n
+    po = runs * len(base.ports)
+    for col in ("left", "right"):
+        links[col] += np.where((base.links[col] & _PORT_BIT_U32) != 0, po, co)
+    ports["cell"] += co
+    junctions["ports"] += po[:, :, None]
+    boundaries["port"] += po
+    sources["cell"] += co
+    for rows in (boundaries, sources):
+        rows["first_sample"] += (rows["sample_count"] > 0) * (runs * len(base.boundary_samples))
 
-            bed_off = (
-                reach_cols[("bed_offset", r_name)][k]
-                if ("bed_offset", r_name) in reach_cols
-                else (global_bed_offset[k] if global_bed_offset is not None else None)
-            )
-            if bed_off is not None and bed_off != 0.0:
-                cells_r["bed"] += float(bed_off)
+    for name, info in base_network._reaches.items():
+        sl = slice(info.first, info.first + info.count)
+        for key in ("manning", "bed_offset", "width_scale"):
+            values = reach_cols.get((key, name), global_cols.get(key))
+            if values is None:
+                continue
+            if key == "manning":
+                cells["manning"][:, sl] = values[:, None]
+            elif key == "bed_offset":
+                cells["bed"][:, sl] += values[:, None]
+            else:
+                c = base.cells[sl]
+                h = depth_from_total_area(
+                    base.initial["area"][sl], c["width"], c["side_slope"], c["storage_depth"], c["storage_slope"]
+                )
+                cells["width"][:, sl] *= values[:, None]
+                initial["area"][:, sl] += (cells["width"][:, sl] - c["width"]) * h
+    if "manning_scale" in global_cols:
+        cells["manning"] *= global_cols["manning_scale"][:, None]
+    for endpoint, (idx, kind) in boundary_index.items():
+        fallback = global_cols.get("inflow_scale") if kind == DISCHARGE_BOUNDARY else None
+        scale = endpoint_scales.get(endpoint, fallback)
+        if scale is not None:
+            b = base.boundaries[idx]
+            if b["sample_count"]:
+                first = int(b["first_sample"])
+                samples["value"][:, first : first + int(b["sample_count"])] *= scale[:, None]
+            else:
+                boundaries["base"][:, idx] *= scale
+                boundaries["amplitude"][:, idx] *= scale
+    if "lateral_scale" in global_cols:
+        sources["scale"] *= global_cols["lateral_scale"][:, None]
+    cursor = 0
+    for spec in base_network._lateral_sources:
+        end = cursor + len(spec.cells)
+        if spec.name in source_scales:
+            sources["scale"][:, cursor:end] *= source_scales[spec.name][:, None]
+        cursor = end
 
-            w_scale = (
-                reach_cols[("width_scale", r_name)][k]
-                if ("width_scale", r_name) in reach_cols
-                else (global_width_scale[k] if global_width_scale is not None else None)
-            )
-            if w_scale is not None and w_scale != 1.0:
-                old_w = cells_r["width"]
-                side = cells_r["side_slope"]
-                s_depth = cells_r["storage_depth"]
-                s_slope = cells_r["storage_slope"]
-                old_a = init_r["area"]
-                depth = depth_from_total_area(old_a, old_w, side, s_depth, s_slope)
-                new_w = old_w * float(w_scale)
-                cells_r["width"] = new_w
-                init_r["area"] = total_area_from_depth(depth, new_w, side, s_depth, s_slope)
-
-        for (r_name, end), (b_idx, kind_id, s_idx) in boundary_index.items():
-            b_scale = (
-                endpoint_scales[(r_name, end)][k]
-                if (r_name, end) in endpoint_scales
-                else (inflow_scale[k] if inflow_scale is not None and kind_id == DISCHARGE_BOUNDARY else None)
-            )
-            if b_scale is not None and b_scale != 1.0:
-                scale_f = float(b_scale)
-                if s_idx is not None:
-                    net._boundary_samples[s_idx]["value"] *= scale_f
-                else:
-                    port, b_kind, base_v, amp_v, start_v, dur_v, first_s, cnt = net._boundaries[b_idx]
-                    net._boundaries[b_idx] = (
-                        port,
-                        b_kind,
-                        base_v * scale_f,
-                        amp_v * scale_f,
-                        start_v,
-                        dur_v,
-                        first_s,
-                        cnt,
-                    )
-
-        if lateral_scale is not None or source_scales:
-            scaled_slots: set[int] = set()
-            for l_idx, spec in enumerate(getattr(net, "_lateral_sources", ())):
-                lat_factor = 1.0
-                if lateral_scale is not None:
-                    lat_factor *= float(lateral_scale[k])
-                if spec.name in source_scales:
-                    lat_factor *= float(source_scales[spec.name][k])
-                if lat_factor != 1.0:
-                    if spec.sample_slot is not None:
-                        if spec.sample_slot not in scaled_slots:
-                            net._boundary_samples[spec.sample_slot]["value"] *= lat_factor
-                            scaled_slots.add(spec.sample_slot)
-                    else:
-                        net._lateral_sources[l_idx] = replace(
-                            spec,
-                            base=spec.base * lat_factor,
-                            amplitude=spec.amplitude * lat_factor,
-                        )
-
-        networks.append(net)
-
-    return solve_ensemble(
-        networks,
-        run_ids=run_ids,
-        duration=duration,
-        sample_interval=sample_interval,
+    packed = Case(
+        cells=cells.ravel(),
+        initial=initial.ravel(),
+        links=links.ravel(),
+        ports=ports.ravel(),
+        junctions=junctions.ravel(),
+        boundaries=boundaries.ravel(),
+        gauges=(base.gauges + co).ravel(),
+        boundary_samples=samples.ravel(),
+        sources=sources.ravel(),
+    )
+    raw = solve(
+        packed,
+        duration=coerce_duration_seconds(duration, name="duration"),
+        sample_interval=coerce_duration_seconds(sample_interval, name="sample_interval"),
         max_step=max_step,
         cfl=cfl,
         backend=backend,
@@ -773,4 +729,24 @@ def sweep_ensemble(
         cpu_threads=cpu_threads,
         batch_steps=batch_steps,
         metallib=metallib,
+    )
+    results = tuple(
+        _unpack_member_result(
+            base_network,
+            cells[k],
+            raw,
+            raw.stage[:, k * g : (k + 1) * g],
+            raw.discharge[:, k * g : (k + 1) * g],
+            raw.final_area[k * n : (k + 1) * n],
+            raw.final_discharge[k * n : (k + 1) * n],
+        )
+        for k in range(n_runs)
+    )
+    return EnsembleResult(
+        run_ids=ids,
+        results=results,
+        device=raw.device,
+        steps=raw.steps,
+        gpu_seconds=raw.gpu_seconds,
+        total_volume_residual=raw.volume_residual,
     )

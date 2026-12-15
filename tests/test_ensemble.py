@@ -384,3 +384,19 @@ def test_metal_ensemble_parity() -> None:
     assert metal_ens.total_volume_residual < 1e-4
     assert float(np.max(np.abs(metal_ens.stage - cpu_ens.stage))) < 0.02
     assert float(np.max(np.abs(metal_ens.discharge - cpu_ens.discharge))) < 0.25
+
+
+def test_sweep_series_offsets_when_lateral_precedes_boundary() -> None:
+    def channel(q: float) -> venant.Network:
+        net = venant.Network()
+        net.add_reach("r", cells=8, dx=30, width=10, bed=0, initial_stage=2)
+        net.add_lateral_series("r", times=[0, 60], values=[1, 2], name="runoff")
+        net.add_series_boundary("r", "left", "discharge", times=[0, 60], values=[q, q])
+        net.add_pulse_boundary("r", "right", "stage", base=2)
+        net.add_gauge("g", "r", 40)
+        return net
+
+    sweep = sweep_ensemble(channel(5), {"inflow_scale": [1.0, 2.0]}, duration=60, sample_interval=30, backend="cpu")
+    reference = solve_ensemble([channel(5), channel(10)], duration=60, sample_interval=30, backend="cpu")
+    np.testing.assert_allclose(sweep.stage, reference.stage, atol=1e-12)
+    np.testing.assert_allclose(sweep.discharge, reference.discharge, atol=1e-12)
