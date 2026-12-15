@@ -1,4 +1,4 @@
-#include "hydro/model.hpp"
+#include "venant/model.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,13 +7,33 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace hydro {
+namespace venant {
 namespace {
 
 void require(bool passed, std::string_view check) {
     if (!passed) {
         throw std::runtime_error("verification failed: " + std::string(check));
     }
+}
+
+bool has_gpu(VerifyTarget target) {
+    return target != VerifyTarget::cpu_only;
+}
+
+bool is_fp32_target(VerifyTarget target) {
+    return target == VerifyTarget::metal || target == VerifyTarget::cuda;
+}
+
+Result solve_target(const Case& input, const Options& options,
+                    const std::filesystem::path& metallib, VerifyTarget target,
+                    Scheme scheme = Scheme::first_order) {
+    if (target == VerifyTarget::cuda) {
+        return solve_cuda(input, options, scheme);
+    }
+    if (target == VerifyTarget::cuda_fp64) {
+        return solve_cuda_fp64(input, options, scheme);
+    }
+    return solve_metal(input, options, metallib, scheme);
 }
 
 double stage(const Cell<double>& cell, const State<double>& state) {
@@ -326,7 +346,7 @@ void check_split(const Case& input, const Result& result, bool gpu) {
     require(budget < (gpu ? 2e-5 : 1e-12), "split/rejoin water balance");
 }
 
-void check_validation_and_port_errors(const std::filesystem::path& metallib, bool use_metal) {
+void check_validation_and_port_errors(const std::filesystem::path& metallib, VerifyTarget target) {
     Options opts;
     opts.duration = 60.0;
     opts.sample_interval = 30.0;
@@ -378,15 +398,15 @@ void check_validation_and_port_errors(const std::filesystem::path& metallib, boo
                         std::string_view::npos;
         }
         require(threw_cpu, label);
-        if (use_metal) {
-            bool threw_metal = false;
+        if (has_gpu(target)) {
+            bool threw_gpu = false;
             try {
-                solve_metal(input, opts, metallib);
+                solve_target(input, opts, metallib, target);
             } catch (const std::runtime_error& error) {
-                threw_metal = std::string_view(error.what()).find("boundary or junction flux") !=
-                              std::string_view::npos;
+                threw_gpu = std::string_view(error.what()).find("boundary or junction flux") !=
+                            std::string_view::npos;
             }
-            require(threw_metal, label);
+            require(threw_gpu, label);
         }
     };
 
@@ -450,7 +470,7 @@ void check_validation_and_port_errors(const std::filesystem::path& metallib, boo
     expect_invalid_case(bad_storage_slope, "validate rejects negative storage_slope");
 }
 
-void check_lateral_sources(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
+void check_lateral_sources(const std::filesystem::path& metallib, VerifyTarget target, Scheme scheme) {
     Options opts;
     opts.duration = 600.0;
     opts.sample_interval = 60.0;
@@ -484,15 +504,16 @@ void check_lateral_sources(const std::filesystem::path& metallib, bool use_metal
     require(fp32_budget < 1e-5, "FP32 lateral inflow/diversion water balance");
     require(cpu.gross_boundary_volume > std::abs(cpu.boundary_volume),
             "lateral gross volume exceeds net volume with inflow and diversion");
-    if (use_metal) {
-        const Result gpu = solve_metal(lat_case, opts, metallib, scheme);
+    if (has_gpu(target)) {
+        const Result gpu = solve_target(lat_case, opts, metallib, target, scheme);
         const double gpu_budget = mass_error(lat_case, gpu);
-        std::cout << "Metal " << (scheme == Scheme::second_order ? "second-order" : "first-order")
+        std::cout << "GPU " << (scheme == Scheme::second_order ? "second-order" : "first-order")
                   << " lateral inflow/diversion water balance " << gpu_budget << '\n';
-        require(gpu_budget < 1e-5, "Metal lateral inflow/diversion water balance");
+        require(gpu_budget < (is_fp32_target(target) ? 1e-5 : 1e-12),
+                "GPU lateral inflow/diversion water balance");
         require(std::abs(gpu.boundary_volume - cpu.boundary_volume)
-                    / std::max(1.0, std::abs(cpu.boundary_volume)) < 1e-4,
-                "Metal FP64 lateral volume agreement");
+                    / std::max(1.0, std::abs(cpu.boundary_volume)) < (is_fp32_target(target) ? 1e-4 : 1e-11),
+                "GPU FP64 lateral volume agreement");
         compare_final_states(lat_case, gpu, cpu);
     }
 
@@ -530,8 +551,8 @@ void check_lateral_sources(const std::filesystem::path& metallib, bool use_metal
     };
     check_tank_dry(solve_cpu(tank, drain_opts, scheme), false);
     check_tank_dry(solve_cpu_fp32(tank, drain_opts, scheme), true);
-    if (use_metal) {
-        check_tank_dry(solve_metal(tank, drain_opts, metallib, scheme), true);
+    if (has_gpu(target)) {
+        check_tank_dry(solve_target(tank, drain_opts, metallib, target, scheme), is_fp32_target(target));
     }
 
     Case partial_tank = closed_reach(20, 25.0);
@@ -550,13 +571,14 @@ void check_lateral_sources(const std::filesystem::path& metallib, bool use_metal
             "FP64 localized strong sink water balance");
     require(mass_error(partial_tank, solve_cpu_fp32(partial_tank, drain_opts, scheme)) < 1e-5,
             "FP32 localized strong sink water balance");
-    if (use_metal) {
-        require(mass_error(partial_tank, solve_metal(partial_tank, drain_opts, metallib, scheme)) < 1e-5,
-                "Metal localized strong sink water balance");
+    if (has_gpu(target)) {
+        require(mass_error(partial_tank, solve_target(partial_tank, drain_opts, metallib, target, scheme))
+                    < (is_fp32_target(target) ? 1e-5 : 1e-12),
+                "GPU localized strong sink water balance");
     }
 }
 
-void check_discordant_junction(const std::filesystem::path& metallib, bool use_metal) {
+void check_discordant_junction(const std::filesystem::path& metallib, VerifyTarget target) {
     Case closed;
     struct ReachSpec {
         Index count;
@@ -619,8 +641,8 @@ void check_discordant_junction(const std::filesystem::path& metallib, bool use_m
     };
 
     check_still(solve_cpu(closed, opts), false);
-    if (use_metal) {
-        check_still(solve_metal(closed, opts, metallib), true);
+    if (has_gpu(target)) {
+        check_still(solve_target(closed, opts, metallib, target), is_fp32_target(target));
     }
 
     Case forced = closed;
@@ -640,12 +662,12 @@ void check_discordant_junction(const std::filesystem::path& metallib, bool use_m
     };
 
     check_forced(solve_cpu(forced, opts), false);
-    if (use_metal) {
-        check_forced(solve_metal(forced, opts, metallib), true);
+    if (has_gpu(target)) {
+        check_forced(solve_target(forced, opts, metallib, target), is_fp32_target(target));
     }
 }
 
-void check_steady_manning(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
+void check_steady_manning(const std::filesystem::path& metallib, VerifyTarget target, Scheme scheme) {
     constexpr Index count = 50;
     constexpr double dx = 25.0;
     constexpr double width = 12.0;
@@ -701,12 +723,12 @@ void check_steady_manning(const std::filesystem::path& metallib, bool use_metal,
     };
 
     check(solve_cpu(input, opts, scheme), false);
-    if (use_metal) {
-        check(solve_metal(input, opts, metallib, scheme), true);
+    if (has_gpu(target)) {
+        check(solve_target(input, opts, metallib, target, scheme), is_fp32_target(target));
     }
 }
 
-void check_compound_storage(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
+void check_compound_storage(const std::filesystem::path& metallib, VerifyTarget target, Scheme scheme) {
     Options lake_opts;
     lake_opts.duration = 600.0;
     lake_opts.sample_interval = 120.0;
@@ -724,8 +746,9 @@ void check_compound_storage(const std::filesystem::path& metallib, bool use_meta
     }
     validate(compound_lake, lake_opts);
     check_lake(compound_lake, solve_cpu(compound_lake, lake_opts, scheme), false);
-    if (use_metal) {
-        check_lake(compound_lake, solve_metal(compound_lake, lake_opts, metallib, scheme), true);
+    if (has_gpu(target)) {
+        check_lake(compound_lake, solve_target(compound_lake, lake_opts, metallib, target, scheme),
+                   is_fp32_target(target));
     }
 
     constexpr Index count = 40;
@@ -780,21 +803,22 @@ void check_compound_storage(const std::filesystem::path& metallib, bool use_meta
     for (const auto& s : cpu_stor.samples) peak_stor = std::max(peak_stor, s.discharge);
     require(peak_stor < 0.85 * peak_base, "compound dead storage attenuates downstream flood peak");
 
-    if (use_metal) {
-        const Result gpu_stor = solve_metal(stor_case, flood_opts, metallib, scheme);
-        require(mass_error(stor_case, gpu_stor) < 2e-5, "Metal compound storage flood water balance");
+    if (has_gpu(target)) {
+        const Result gpu_stor = solve_target(stor_case, flood_opts, metallib, target, scheme);
+        require(mass_error(stor_case, gpu_stor) < (is_fp32_target(target) ? 2e-5 : 1e-12),
+                "GPU compound storage flood water balance");
         compare_final_states(stor_case, gpu_stor, cpu_stor);
     }
 }
 
 } // namespace
 
-void verify(const std::filesystem::path& metallib, bool use_metal) {
-    check_validation_and_port_errors(metallib, use_metal);
-    check_discordant_junction(metallib, use_metal);
-    check_steady_manning(metallib, use_metal, Scheme::first_order);
-    check_compound_storage(metallib, use_metal, Scheme::first_order);
-    check_lateral_sources(metallib, use_metal, Scheme::first_order);
+void verify(const std::filesystem::path& metallib, VerifyTarget target) {
+    check_validation_and_port_errors(metallib, target);
+    check_discordant_junction(metallib, target);
+    check_steady_manning(metallib, target, Scheme::first_order);
+    check_compound_storage(metallib, target, Scheme::first_order);
+    check_lateral_sources(metallib, target, Scheme::first_order);
     Options options;
     options.cpu_threads = 1;
     const Case inflow = sampled_inflow();
@@ -804,8 +828,9 @@ void verify(const std::filesystem::path& metallib, bool use_metal) {
     forcing_options.max_step = 1.0;
     validate(inflow, forcing_options);
     check_sampled_inflow(inflow, solve_cpu(inflow, forcing_options), false);
-    if (use_metal) {
-        check_sampled_inflow(inflow, solve_metal(inflow, forcing_options, metallib), true);
+    if (has_gpu(target)) {
+        check_sampled_inflow(inflow, solve_target(inflow, forcing_options, metallib, target),
+                             is_fp32_target(target));
     }
 
     options.duration = 1'200.0;
@@ -813,8 +838,8 @@ void verify(const std::filesystem::path& metallib, bool use_metal) {
     const Case lake = lake_at_rest();
     validate(lake, options);
     check_lake(lake, solve_cpu(lake, options), false);
-    if (use_metal) {
-        check_lake(lake, solve_metal(lake, options, metallib), true);
+    if (has_gpu(target)) {
+        check_lake(lake, solve_target(lake, options, metallib, target), is_fp32_target(target));
     }
 
     Case dam = closed_reach(4800, 1.0 / 12.0);
@@ -825,8 +850,9 @@ void verify(const std::filesystem::path& metallib, bool use_metal) {
     options.sample_interval = 5.0;
     validate(dam, options);
     check_ritter(dam, solve_cpu(dam, options), options.duration, false);
-    if (use_metal) {
-        check_ritter(dam, solve_metal(dam, options, metallib), options.duration, true);
+    if (has_gpu(target)) {
+        check_ritter(dam, solve_target(dam, options, metallib, target), options.duration,
+                     is_fp32_target(target));
     }
 
     options.duration = 12.0 * 3600.0;
@@ -853,16 +879,16 @@ void verify(const std::filesystem::path& metallib, bool use_metal) {
     require(grid_error.discharge < 0.25 && grid_error.peak_discharge < 0.15, "network discharge under grid refinement");
     require(grid_error.arrival <= 5, "network flood arrival under grid refinement");
 
-    if (use_metal) {
-        const Result gpu = solve_metal(network, options, metallib);
-        const Result gpu_control = solve_metal(control, options, metallib);
-        check_backwater(network, gpu, gpu_control, true);
+    if (has_gpu(target)) {
+        const Result gpu = solve_target(network, options, metallib, target);
+        const Result gpu_control = solve_target(control, options, metallib, target);
+        check_backwater(network, gpu, gpu_control, is_fp32_target(target));
         const HydrographErrors gpu_error = compare_hydrographs(gpu, cpu, network.gauges.size(),
                                                               arrival_frames);
-        report_comparison("Metal network against same-grid FP64", gpu_error);
-        require(gpu_error.stage < 0.02 && gpu_error.peak_stage < 0.01, "Metal FP64 network stage agreement");
-        require(gpu_error.discharge < 0.01 && gpu_error.peak_discharge < 0.005, "Metal FP64 network discharge agreement");
-        require(gpu_error.arrival <= 1, "Metal FP64 network flood arrival agreement");
+        report_comparison("GPU network against same-grid FP64", gpu_error);
+        require(gpu_error.stage < 0.02 && gpu_error.peak_stage < 0.01, "GPU FP64 network stage agreement");
+        require(gpu_error.discharge < 0.01 && gpu_error.peak_discharge < 0.005, "GPU FP64 network discharge agreement");
+        require(gpu_error.arrival <= 1, "GPU FP64 network flood arrival agreement");
         compare_final_states(network, gpu, cpu);
     }
 
@@ -870,28 +896,29 @@ void verify(const std::filesystem::path& metallib, bool use_metal) {
     validate(loop, options);
     const Result cpu_loop = solve_cpu(loop, options);
     check_split(loop, cpu_loop, false);
-    if (use_metal) {
+    if (has_gpu(target)) {
         // Reverse cell storage to force the general-link kernel path. An odd
         // command batch also exercises both final state-buffer parities.
         const Case reversed = reverse_storage(loop);
         options.batch_steps = 17;
         validate(reversed, options);
-        auto gpu = solve_metal(reversed, options, metallib);
-        check_split(reversed, gpu, true);
+        auto gpu = solve_target(reversed, options, metallib, target);
+        check_split(reversed, gpu, is_fp32_target(target));
         std::reverse(gpu.final.begin(), gpu.final.end());
         compare_final_states(loop, gpu, cpu_loop);
     }
 }
 
-void verify_second_order(const std::filesystem::path& metallib, bool use_metal) {
+void verify_second_order(const std::filesystem::path& metallib, VerifyTarget target) {
     Options options;
     options.duration = 1'200.0;
     options.sample_interval = 120.0;
     const Case lake = lake_at_rest();
     validate(lake, options);
     check_lake(lake, solve_cpu(lake, options, Scheme::second_order), false);
-    if (use_metal) {
-        check_lake(lake, solve_metal(lake, options, metallib, Scheme::second_order), true);
+    if (has_gpu(target)) {
+        check_lake(lake, solve_target(lake, options, metallib, target, Scheme::second_order),
+                   is_fp32_target(target));
     }
 
     const Case inflow = sampled_inflow();
@@ -900,8 +927,9 @@ void verify_second_order(const std::filesystem::path& metallib, bool use_metal) 
     options.max_step = 1.0;
     validate(inflow, options);
     check_sampled_inflow(inflow, solve_cpu(inflow, options, Scheme::second_order), false);
-    if (use_metal) {
-        check_sampled_inflow(inflow, solve_metal(inflow, options, metallib, Scheme::second_order), true);
+    if (has_gpu(target)) {
+        check_sampled_inflow(inflow, solve_target(inflow, options, metallib, target, Scheme::second_order),
+                             is_fp32_target(target));
     }
 
     Case dam = closed_reach(4800, 1.0 / 12.0);
@@ -913,13 +941,14 @@ void verify_second_order(const std::filesystem::path& metallib, bool use_metal) 
     options.max_step = Options{}.max_step;
     validate(dam, options);
     check_ritter(dam, solve_cpu(dam, options, Scheme::second_order), options.duration, false);
-    if (use_metal) {
-        check_ritter(dam, solve_metal(dam, options, metallib, Scheme::second_order), options.duration, true);
+    if (has_gpu(target)) {
+        check_ritter(dam, solve_target(dam, options, metallib, target, Scheme::second_order),
+                     options.duration, is_fp32_target(target));
     }
 
-    check_steady_manning(metallib, use_metal, Scheme::second_order);
-    check_compound_storage(metallib, use_metal, Scheme::second_order);
-    check_lateral_sources(metallib, use_metal, Scheme::second_order);
+    check_steady_manning(metallib, target, Scheme::second_order);
+    check_compound_storage(metallib, target, Scheme::second_order);
+    check_lateral_sources(metallib, target, Scheme::second_order);
 
     options.duration = 12.0 * 3600.0;
     options.sample_interval = 120.0;
@@ -960,11 +989,13 @@ void verify_second_order(const std::filesystem::path& metallib, bool use_metal) 
 
     const Result cpu_forward = solve_cpu(loop, options, Scheme::second_order);
     check_loop(cpu_forward, solve_cpu(reversed, reversed_options, Scheme::second_order), false);
-    if (use_metal) {
-        const Result gpu_forward = solve_metal(loop, options, metallib, Scheme::second_order);
-        check_loop(gpu_forward, solve_metal(reversed, reversed_options, metallib, Scheme::second_order), true);
+    if (has_gpu(target)) {
+        const Result gpu_forward = solve_target(loop, options, metallib, target, Scheme::second_order);
+        check_loop(gpu_forward,
+                   solve_target(reversed, reversed_options, metallib, target, Scheme::second_order),
+                   is_fp32_target(target));
         compare_final_states(loop, gpu_forward, cpu_forward);
     }
 }
 
-} // namespace hydro
+} // namespace venant

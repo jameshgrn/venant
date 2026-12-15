@@ -11,10 +11,10 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-import hydro
+import venant
 
 
-def _reach_stage_and_discharge(net: hydro.Network, reach: str) -> tuple[np.ndarray, np.ndarray]:
+def _reach_stage_and_discharge(net: venant.Network, reach: str) -> tuple[np.ndarray, np.ndarray]:
     idx = list(net._reaches).index(reach)
     cells = net._cells[idx]
     state = net._initial[idx]
@@ -46,7 +46,7 @@ def test_serial_reaches_exact_single_reach_parity_and_dry_transcritical_seam(
     manning = np.full(total, 0.029)
     init_stage = np.maximum(bed + 1.8, 2.6)
 
-    mono = hydro.Network()
+    mono = venant.Network()
     mono.add_reach(
         "all",
         dx=dx,
@@ -64,7 +64,7 @@ def test_serial_reaches_exact_single_reach_parity_and_dry_transcritical_seam(
     mono.add_gauge("g1", "all", float(x[counts[0] + 5]))
     mono.add_gauge("g2", "all", float(x[counts[0] + counts[1] + 6]))
 
-    chained = hydro.Network()
+    chained = venant.Network()
     s0, s1 = counts[0], counts[0] + counts[1]
     slices = (("r0", slice(0, s0)), ("r1", slice(s0, s1)), ("r2", slice(s1, total)))
     for r_name, sl in slices:
@@ -104,7 +104,7 @@ def test_serial_reaches_exact_single_reach_parity_and_dry_transcritical_seam(
     np.testing.assert_allclose(res_chain.final_discharge, res_mono.final_discharge, atol=1e-12, rtol=1e-12)
 
     # Dry-bed dam break crossing a serial reach seam (wet left reach -> initially dry right reach).
-    dam = hydro.Network()
+    dam = venant.Network()
     dam.add_reach("reservoir", dx=10.0, bed=0.0, width=5.0, initial_stage=2.5, cells=15)
     dam.add_reach("dry_floodway", dx=10.0, bed=0.0, width=5.0, initial_area=0.0, cells=25)
     dam.add_link("reservoir", "dry_floodway")
@@ -119,7 +119,7 @@ def test_serial_reaches_exact_single_reach_parity_and_dry_transcritical_seam(
 
 
 def test_serial_links_bundle_tables_diagnostics_and_ensemble_roundtrip(tmp_path: Path) -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("up_a", dx=30.0, bed=0.6, width=10.0, side_slope=0.5, manning=0.03, initial_stage=2.5, cells=8)
     net.add_reach("up_b", dx=20.0, bed=0.5, width=10.0, side_slope=0.5, manning=0.03, initial_stage=2.5, cells=8)
     net.add_reach("trib", dx=25.0, bed=0.5, width=8.0, side_slope=0.5, manning=0.03, initial_stage=2.5, cells=8)
@@ -138,10 +138,10 @@ def test_serial_links_bundle_tables_diagnostics_and_ensemble_roundtrip(tmp_path:
 
     tables = net.to_tables()
     assert "links" in tables
-    from_tbl = hydro.Network.from_tables(**tables)
+    from_tbl = venant.Network.from_tables(**tables)
     bundle_dir = net.save(tmp_path / "serial_bundle")
     assert (bundle_dir / "links.parquet").is_file()
-    from_bundle = hydro.Network.load(bundle_dir)
+    from_bundle = venant.Network.load(bundle_dir)
 
     ref = net.solve(duration=600.0, sample_interval=150.0, backend="cpu", scheme="second", cpu_threads=1)
     r_tbl = from_tbl.solve(duration=600.0, sample_interval=150.0, backend="cpu", scheme="second", cpu_threads=1)
@@ -149,7 +149,7 @@ def test_serial_links_bundle_tables_diagnostics_and_ensemble_roundtrip(tmp_path:
     np.testing.assert_allclose(r_tbl.stage, ref.stage, atol=1e-12)
     np.testing.assert_allclose(r_bnd.stage, ref.stage, atol=1e-12)
 
-    ens = hydro.sweep_ensemble(
+    ens = venant.sweep_ensemble(
         net,
         {"run_id": ["smooth_b", "rough_b"], "manning:up_b": [0.020, 0.055]},
         duration=600.0,
@@ -160,7 +160,7 @@ def test_serial_links_bundle_tables_diagnostics_and_ensemble_roundtrip(tmp_path:
     assert float(ens.stage[1, -1, 0]) > float(ens.stage[0, -1, 0])
 
     # Steep bed drop right across a serial reach seam must emit steep_bed_step.
-    stepped = hydro.Network()
+    stepped = venant.Network()
     stepped.add_reach("hi", dx=25.0, bed=3.0, width=8.0, initial_stage=4.0, cells=4)
     stepped.add_reach("lo", dx=25.0, bed=0.5, width=8.0, initial_stage=4.0, cells=4)
     stepped.add_link("hi", "lo")
@@ -172,7 +172,7 @@ def test_serial_links_bundle_tables_diagnostics_and_ensemble_roundtrip(tmp_path:
     assert diags[0].cell_index == 3
 
     # Validation errors on add_link.
-    err_net = hydro.Network()
+    err_net = venant.Network()
     err_net.add_reach("a", dx=20.0, bed=0.0, width=5.0, initial_stage=1.0, cells=3)
     err_net.add_reach("b", dx=20.0, bed=0.0, width=5.0, initial_stage=1.0, cells=3)
     with pytest.raises(ValueError, match="unknown reach"):
@@ -238,7 +238,7 @@ def test_pointer_topology_duckdb_and_sword_bifurcation_lists() -> None:
         "distance_m": [200.0, 200.0, 200.0],
     }
 
-    net_sql = hydro.Network.from_tables(cells_rel, reaches=edges_rel, boundaries=bounds, gauges=gauges)
+    net_sql = venant.Network.from_tables(cells_rel, reaches=edges_rel, boundaries=bounds, gauges=gauges)
     assert net_sql._serial_links == [("hw_1", "hw_2")]
     assert len(net_sql._junctions) == 2
 
@@ -252,7 +252,7 @@ def test_pointer_topology_duckdb_and_sword_bifurcation_lists() -> None:
             ),
         }
     )
-    net_list = hydro.Network.from_tables(cells_rel, reaches=arrow_reaches, boundaries=bounds, gauges=gauges)
+    net_list = venant.Network.from_tables(cells_rel, reaches=arrow_reaches, boundaries=bounds, gauges=gauges)
 
     net_sql.warm_start()
     net_list.warm_start()
@@ -271,22 +271,22 @@ def test_pointer_topology_duckdb_and_sword_bifurcation_lists() -> None:
         "initial_stage": [1.0, 1.0],
     }
     with pytest.raises(ValueError, match="not both"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             simple_cells,
             reaches={"reach": ["a", "b"], "from_node": ["0", "1"], "to_node": ["1", "2"], "to_reach": ["b", None]},
         )
     with pytest.raises(ValueError, match="unknown to_reach"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             simple_cells,
             reaches={"reach": ["a", "b"], "to_reach": ["ghost", None]},
         )
     with pytest.raises(ValueError, match="self-loop"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             simple_cells,
             reaches={"reach": ["a", "b"], "to_reach": ["a", None]},
         )
     with pytest.raises(ValueError, match="duplicate directed"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             simple_cells,
             reaches={"reach": ["a", "a", "b"], "to_reach": ["b", "b", None]},
         )
@@ -341,7 +341,7 @@ def test_degree_4_and_5_junction_autosplit_cfl_and_physics() -> None:
         "distance_m": [180.0, 200.0, 175.0, 150.0, 225.0],
     }
 
-    net = hydro.Network.from_tables(cells, reaches=reaches_tbl, boundaries=boundaries, gauges=gauges)
+    net = venant.Network.from_tables(cells, reaches=reaches_tbl, boundaries=boundaries, gauges=gauges)
     case = net.to_case()
     # Smallest user dx at hub5/head4 is 30.0 m; generated couplers must not reduce cfl_dx below 30.0 m.
     assert float(np.min(case.cells["cfl_dx"])) == pytest.approx(30.0)
@@ -364,7 +364,7 @@ def test_degree_4_and_5_junction_autosplit_cfl_and_physics() -> None:
 
     # Raise pass_3 tailwater by 10 cm (2.90 m vs 2.75 m at pass_1) to drive tidal backflow (q_p3 < 0).
     tidal_bounds = dict(boundaries, base=[20.0, 15.0, 10.0, 2.85, 2.75, 2.80, 2.90])
-    tidal_net = hydro.Network.from_tables(cells, reaches=reaches_tbl, boundaries=tidal_bounds, gauges=gauges)
+    tidal_net = venant.Network.from_tables(cells, reaches=reaches_tbl, boundaries=tidal_bounds, gauges=gauges)
     tidal_net.warm_start()
     _, tq_mid_b = _reach_stage_and_discharge(tidal_net, "mid_b")
     _, tq_p1 = _reach_stage_and_discharge(tidal_net, "pass_1")
@@ -380,7 +380,7 @@ def test_degree_4_and_5_junction_autosplit_cfl_and_physics() -> None:
 
 def test_warm_start_multi_outlet_delta_and_multi_loop_braided_network() -> None:
     # 1. Pure stage-driven channel (0 discharge BCs -> len(a_eq) == 0, nullity = 1).
-    stage_only = hydro.Network()
+    stage_only = venant.Network()
     n_c = 25
     dx = 40.0
     x = (n_c - (np.arange(n_c) + 0.5)) * dx
@@ -408,7 +408,7 @@ def test_warm_start_multi_outlet_delta_and_multi_loop_braided_network() -> None:
     #   hw_b splits into loop1_w & loop1_n -> rejoin into mid_trunk
     #   mid_trunk splits into loop2_w & loop2_n -> rejoin into delta_apex
     #   delta_apex splits into west_bay (stage 2.55 m) & east_bay (stage 2.70 m)
-    braid = hydro.Network()
+    braid = venant.Network()
     specs = [
         ("hw_a", 0.90, 30.0, 0.026),
         ("hw_b", 0.80, 30.0, 0.026),

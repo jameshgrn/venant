@@ -1,19 +1,19 @@
-"""Unit, physics, and error tests for `hydro._hydraulics`."""
+"""Unit, physics, and error tests for `venant._hydraulics`."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-import hydro
-from hydro._hydraulics import FittedSection, fit_transect, transect_properties, warm_start_network
+import venant
+from venant._hydraulics import FittedSection, fit_transect, transect_properties, warm_start_network
 
 
 def _trapezoidal_stage(bed: np.ndarray, width: np.ndarray, side_slope: np.ndarray, area: np.ndarray) -> np.ndarray:
     return bed + 2.0 * area / (width + np.sqrt(width * width + 4.0 * side_slope * area))
 
 
-def _reach_stage_and_discharge(net: hydro.Network, reach: str) -> tuple[np.ndarray, np.ndarray]:
+def _reach_stage_and_discharge(net: venant.Network, reach: str) -> tuple[np.ndarray, np.ndarray]:
     idx = list(net._reaches).index(reach)
     cells = net._cells[idx]
     state = net._initial[idx]
@@ -127,7 +127,7 @@ def test_warm_start_coastal_m1_and_m2_zero_transient(
     distance_from_mouth = length * (1.0 - (np.arange(count) + 0.5) / count)
     bed = sea_level - mouth_depth + slope * distance_from_mouth
 
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         name,
         dx=dx,
@@ -163,7 +163,7 @@ def test_warm_start_confluence_tree() -> None:
     q_b = 80.0
     stage_out = 4.0
 
-    net = hydro.Network()
+    net = venant.Network()
     dx = 50.0
     n_cells = 40
     x_trib = (n_cells - (np.arange(n_cells) + 0.5)) * dx
@@ -229,7 +229,7 @@ def test_warm_start_split_rejoin_loop() -> None:
     q_in = 150.0
     stage_out = 3.5
 
-    net = hydro.Network()
+    net = venant.Network()
     dx = 50.0
     n_cells = 30
     net.add_reach("inflow", dx=dx, bed=0.6, width=40.0, side_slope=0.5, manning=0.025, initial_stage=2.0, cells=n_cells)
@@ -275,7 +275,7 @@ def test_warm_start_split_rejoin_loop() -> None:
 
 def test_warm_start_distributary_t0_and_errors() -> None:
     # Distributary network (like Lower Mississippi) + t0 series/pulse evaluation
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("upper", dx=100.0, bed=0.0, width=50.0, manning=0.025, initial_stage=1.0, cells=20)
     net.add_reach("lower", dx=100.0, bed=0.0, width=40.0, manning=0.025, initial_stage=1.0, cells=20)
     net.add_reach("side_pass", dx=100.0, bed=0.0, width=20.0, manning=0.025, initial_stage=1.0, cells=10)
@@ -295,7 +295,7 @@ def test_warm_start_distributary_t0_and_errors() -> None:
     assert q_l[0] == pytest.approx(90.0)
 
     # Error: no stage boundary
-    no_stage = hydro.Network()
+    no_stage = venant.Network()
     no_stage.add_reach("r", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=5)
     no_stage.add_pulse_boundary("r", "left", "discharge", base=10.0)
     no_stage.add_wall("r", "right")
@@ -303,7 +303,7 @@ def test_warm_start_distributary_t0_and_errors() -> None:
         warm_start_network(no_stage)
 
     # Error: inconsistent overdetermined discharge BCs with a stage boundary present
-    inconsistent = hydro.Network()
+    inconsistent = venant.Network()
     inconsistent.add_reach("a", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=5)
     inconsistent.add_reach("b", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=5)
     inconsistent.add_reach("c", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=5)
@@ -320,7 +320,7 @@ def test_warm_start_distributary_t0_and_errors() -> None:
     np.testing.assert_array_equal(inconsistent._initial[3], before_d)
 
     # Error: disconnected component without any stage boundary
-    disconnected = hydro.Network()
+    disconnected = venant.Network()
     disconnected.add_reach("wet", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=4)
     disconnected.add_pulse_boundary("wet", "left", "discharge", base=5.0)
     disconnected.add_pulse_boundary("wet", "right", "stage", base=2.0)
@@ -333,7 +333,7 @@ def test_warm_start_distributary_t0_and_errors() -> None:
 
 def test_warm_start_negative_discharge_and_critical_floor() -> None:
     # Right-to-left flow (Q < 0): stage at left, inflow from right toward left
-    net = hydro.Network()
+    net = venant.Network()
     count = 30
     dx = 50.0
     bed = 0.0002 * (np.arange(count) + 0.5) * dx
@@ -351,7 +351,7 @@ def test_warm_start_negative_discharge_and_critical_floor() -> None:
     assert float(np.max(result.froude)) < 1.0
 
     # Steep channel where normal depth is supercritical: warm_start_network clamps every cell >= 1.05 * h_c (Fr < 1)
-    steep = hydro.Network()
+    steep = venant.Network()
     steep_bed = 0.02 * (20 - (np.arange(20) + 0.5)) * 20.0
     steep.add_reach("steep", dx=20.0, bed=steep_bed, width=5.0, manning=0.015, initial_stage=steep_bed + 1.0, cells=20)
     steep.add_pulse_boundary("steep", "left", "discharge", base=15.0)
@@ -359,7 +359,7 @@ def test_warm_start_negative_discharge_and_critical_floor() -> None:
     warm_start_network(steep)
     steep_stages, steep_qs = _reach_stage_and_discharge(steep, "steep")
     steep_depths = steep_stages - steep_bed
-    h_crit = (15.0**2 / (hydro.GRAVITY * 5.0**2)) ** (1.0 / 3.0)
+    h_crit = (15.0**2 / (venant.GRAVITY * 5.0**2)) ** (1.0 / 3.0)
     assert np.all(steep_depths >= 1.05 * h_crit - 1e-12)
-    steep_fr = (np.abs(steep_qs) / (5.0 * steep_depths)) / np.sqrt(hydro.GRAVITY * steep_depths)
+    steep_fr = (np.abs(steep_qs) / (5.0 * steep_depths)) / np.sqrt(venant.GRAVITY * steep_depths)
     assert float(np.max(steep_fr)) < 1.0

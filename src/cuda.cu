@@ -1,0 +1,1588 @@
+#include "venant/model.hpp"
+#include "venant/muscl.hpp"
+#include "venant/physics.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace venant {
+namespace {
+
+constexpr Index warp_width = 32;
+constexpr Index block_width = 256;
+constexpr unsigned int err_invalid_state = 1u;
+constexpr unsigned int err_invalid_flux = 2u;
+constexpr unsigned int err_invalid_step = 4u;
+constexpr unsigned int err_invalid_rk_stage = 8u;
+
+#define VENANT_CUDA_CHECK(expr)                                                                     \
+    do {                                                                                           \
+        const cudaError_t status__ = (expr);                                                       \
+        if (status__ != cudaSuccess) {                                                             \
+            throw std::runtime_error(std::string("CUDA error in ") + #expr + ": " +                \
+                                     cudaGetErrorString(status__));                                \
+        }                                                                                          \
+    } while (0)
+
+template<class T>
+struct DeviceOptions {
+    T cfl;
+    T max_step;
+    Index cells;
+    Index boundaries;
+    Index junctions;
+    Index gauges;
+    Index intervals;
+    Index partials;
+    Index sources;
+};
+
+template<class T>
+struct alignas(16) ControlBlock {
+    std::uint64_t steps;
+    T elapsed;
+    T dt;
+    T forcing_time;
+    Index interval;
+    Index write_sample;
+    unsigned int errors;
+    unsigned int pad;
+};
+
+template<class T>
+struct Interval {
+    T start;
+    T duration;
+};
+
+template<class T>
+struct Volume {
+    T net;
+    T net_error;
+    T gross;
+    T gross_error;
+};
+
+template<class T>
+struct DeviceSample {
+    T stage;
+    T discharge;
+};
+
+template<class T>
+__device__ __forceinline__ bool finite_scalar(T v) {
+    return ::isfinite(v);
+}
+
+template<class T>
+__device__ __forceinline__ T abs_scalar(T v) {
+    return ::fabs(v);
+}
+
+template<class T>
+__device__ __forceinline__ T max_scalar(T a, T b) {
+    return a > b ? a : b;
+}
+
+template<class T>
+__device__ __forceinline__ T min_scalar(T a, T b) {
+    return a < b ? a : b;
+}
+
+template<class T>
+__device__ __forceinline__ bool finite_flux(PortFlux<T> flux) {
+    return finite_scalar(flux.mass) && finite_scalar(flux.momentum);
+}
+
+template<class T, bool UseKahan>
+__device__ __forceinline__ void accumulate_val(T value, T& total, T& error) {
+    if constexpr (UseKahan) {
+        const T adjusted = value - error;
+        const T next = total + adjusted;
+        error = (next - total) - adjusted;
+        total = next;
+    } else {
+        total += value;
+        (void)error;
+    }
+}
+
+template<class T>
+__device__ __forceinline__ T warp_max(T val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const T other = __shfl_xor_sync(0xffffffffu, val, offset);
+        val = max_scalar(val, other);
+    }
+    return val;
+}
+
+template<class T, Index BlockSize>
+__device__ __forceinline__ T block_max(T val) {
+    __shared__ T shared_warp[BlockSize / warp_width];
+    const Index tid = threadIdx.x;
+    const Index lane = tid & (warp_width - 1u);
+    const Index warp = tid / warp_width;
+    const T wmax = warp_max(val);
+    if (lane == 0) {
+        shared_warp[warp] = wmax;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const T bval = lane < (BlockSize / warp_width) ? shared_warp[lane] : T(0);
+        return warp_max(bval);
+    }
+    return T(0);
+}
+
+template<class T>
+__device__ __forceinline__ T checked_rate(State<T> state, T rate, unsigned int* errors) {
+    if (!finite_scalar(rate) || !finite_scalar(state.area) || !finite_scalar(state.discharge) ||
+        state.area < T(0) || rate < T(0)) {
+        atomicOr(errors, err_invalid_state);
+        return T(0);
+    }
+    return rate;
+}
+
+template<class T>
+__global__ void initial_cfl_kernel(const Cell<T>* __restrict__ cells,
+                                   const State<T>* __restrict__ input,
+                                   const DeviceOptions<T>* __restrict__ opts_ptr,
+                                   T* __restrict__ partials,
+                                   ControlBlock<T>* __restrict__ ctrl) {
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    T rate = T(0);
+    if (gid < options.cells) {
+        const State<T> state = input[gid];
+        rate = checked_rate(state, cfl_rate(cells[gid], state), &ctrl->errors);
+    }
+    const T maximum = block_max<T, block_width>(rate);
+    if (threadIdx.x == 0) {
+        partials[blockIdx.x] = maximum;
+    }
+}
+
+template<class T>
+__global__ void choose_step_kernel(const DeviceOptions<T>* __restrict__ opts_ptr,
+                                   ControlBlock<T>* __restrict__ ctrl,
+                                   const T* __restrict__ partials,
+                                   const Interval<T>* __restrict__ intervals) {
+    const DeviceOptions<T> options = *opts_ptr;
+    if (ctrl->interval == options.intervals || ctrl->errors != 0u) {
+        if (threadIdx.x == 0) {
+            ctrl->dt = T(0);
+            ctrl->write_sample = 0u;
+        }
+        return;
+    }
+    T rate = T(0);
+    for (Index i = threadIdx.x; i < options.partials; i += blockDim.x) {
+        rate = max_scalar(rate, partials[i]);
+    }
+    const T maximum = block_max<T, block_width>(rate);
+    if (threadIdx.x == 0) {
+        const Interval<T> interval = intervals[ctrl->interval];
+        const T limit = maximum > T(0) ? min_scalar(options.max_step, options.cfl / maximum)
+                                       : options.max_step;
+        const T remaining = interval.duration - ctrl->elapsed;
+        const T dt = min_scalar(remaining, limit);
+        const T next = ctrl->elapsed + dt;
+        if (!(dt > T(0)) || !(next > ctrl->elapsed) ||
+            ctrl->steps == std::numeric_limits<std::uint64_t>::max()) {
+            atomicOr(&ctrl->errors, err_invalid_step);
+            ctrl->dt = T(0);
+            ctrl->write_sample = 0u;
+            return;
+        }
+        ctrl->dt = dt;
+        ctrl->forcing_time = interval.start + ctrl->elapsed;
+        const Index write_sample = (dt == remaining || next >= interval.duration) ? 1u : 0u;
+        ctrl->write_sample = write_sample;
+        ctrl->elapsed = write_sample ? T(0) : next;
+        ctrl->interval += write_sample;
+        ctrl->steps += 1u;
+    }
+}
+
+template<class T>
+__device__ __forceinline__ DeviceSample<T> hydrograph_sample(Cell<T> cell, State<T> state) {
+    return {cell.bed + depth(cell, state.area), state.discharge};
+}
+
+template<class T>
+__global__ void initial_samples_kernel(const Cell<T>* __restrict__ cells,
+                                       const State<T>* __restrict__ input,
+                                       const DeviceOptions<T>* __restrict__ opts_ptr,
+                                       const Index* __restrict__ gauges,
+                                       DeviceSample<T>* __restrict__ samples) {
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < options.gauges) {
+        const Index cell = gauges[gid];
+        samples[gid] = hydrograph_sample(cells[cell], input[cell]);
+    }
+}
+
+template<class T, bool UseKahan>
+__global__ void endpoint_series_fluxes_kernel(const Cell<T>* __restrict__ cells,
+                                              const Port* __restrict__ ports,
+                                              const Boundary<T>* __restrict__ boundaries,
+                                              const BoundarySample<T>* __restrict__ samples,
+                                              const Junction* __restrict__ junctions,
+                                              const State<T>* __restrict__ input,
+                                              PortFlux<T>* __restrict__ fluxes,
+                                              const DeviceOptions<T>* __restrict__ opts_ptr,
+                                              ControlBlock<T>* __restrict__ ctrl,
+                                              Volume<T>* __restrict__ volumes) {
+    const T dt = ctrl->dt;
+    if (!(dt > T(0))) {
+        return;
+    }
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < options.boundaries) {
+        const Boundary<T> boundary = boundaries[gid];
+        const Port port = ports[boundary.port];
+        const PortFlux<T> flux = boundary_flux(cells[port.cell], input[port.cell], port,
+                                               boundary, ctrl->forcing_time, samples);
+        if (!finite_flux(flux)) {
+            atomicOr(&ctrl->errors, err_invalid_flux);
+        }
+        fluxes[boundary.port] = flux;
+        Volume<T> volume = volumes[gid];
+        const T inward = port.end == left_end ? flux.mass : -flux.mass;
+        accumulate_val<T, UseKahan>(inward * dt, volume.net, volume.net_error);
+        accumulate_val<T, UseKahan>(abs_scalar(inward) * dt, volume.gross, volume.gross_error);
+        volumes[gid] = volume;
+    } else if (gid - options.boundaries < options.junctions) {
+        const Junction junction = junctions[gid - options.boundaries];
+        const Port first = ports[junction.ports[0]];
+        const Port second = ports[junction.ports[1]];
+        const Port third = ports[junction.ports[2]];
+        const JunctionFlux<T> flux = junction_flux(
+            cells[first.cell], input[first.cell], first,
+            cells[second.cell], input[second.cell], second,
+            cells[third.cell], input[third.cell], third);
+        if (!finite_flux(flux.first) || !finite_flux(flux.second) || !finite_flux(flux.third)) {
+            atomicOr(&ctrl->errors, err_invalid_flux);
+        }
+        fluxes[junction.ports[0]] = flux.first;
+        fluxes[junction.ports[1]] = flux.second;
+        fluxes[junction.ports[2]] = flux.third;
+    }
+}
+
+template<class T>
+__device__ __forceinline__ PortFlux<T> left_face_dev(
+    Index left, Cell<T> cell, detail::Water<T> water,
+    const Cell<T>* __restrict__ cells, const State<T>* __restrict__ input,
+    const PortFlux<T>* __restrict__ fluxes) {
+    if (left & port_bit) {
+        return fluxes[left & ~port_bit];
+    }
+    const Cell<T> section = cells[left];
+    const detail::Water<T> neighbor = detail::water(section, input[left]);
+    const InterfaceFlux<T> face = detail::reconstructed_flux(section, neighbor, cell, water);
+    return {face.mass, face.right_momentum};
+}
+
+template<class T>
+__device__ __forceinline__ InterfaceFlux<T> right_face_dev(
+    Index right, Cell<T> cell, detail::Water<T> water,
+    const Cell<T>* __restrict__ cells, const State<T>* __restrict__ input,
+    const PortFlux<T>* __restrict__ fluxes) {
+    if (right & port_bit) {
+        const PortFlux<T> flux = fluxes[right & ~port_bit];
+        return {flux.mass, flux.momentum, T(0)};
+    }
+    const Cell<T> section = cells[right];
+    const detail::Water<T> neighbor = detail::water(section, input[right]);
+    return detail::reconstructed_flux(cell, water, section, neighbor);
+}
+
+__device__ __forceinline__ bool has_cell_source_dev(Index cell_index, Index source_count,
+                                                    const Index* __restrict__ source_bits) {
+    return source_count != 0u && (source_bits[cell_index >> 5] & (1u << (cell_index & 31u))) != 0u;
+}
+
+template<class T>
+__device__ __forceinline__ T cell_lateral_q_dev(
+    Index cell_index, T time, Index source_count,
+    const Index* __restrict__ source_bits,
+    const SourceSpan* __restrict__ source_spans,
+    const LateralSource<T>* __restrict__ sources,
+    const BoundarySample<T>* __restrict__ samples) {
+    if (!has_cell_source_dev(cell_index, source_count, source_bits)) {
+        return T(0);
+    }
+    const SourceSpan span = source_spans[cell_index];
+    T q_lat = T(0);
+    for (Index k = 0; k < span.count; ++k) {
+        q_lat += detail::lateral_discharge(sources[span.first + k], time, samples);
+    }
+    return q_lat;
+}
+
+template<bool KeepDepth, class T, bool UseKahan>
+__device__ __forceinline__ detail::UpdatedCell<T> advance_compensated_dev(
+    Cell<T> cell, State<T> state, T& area_err,
+    PortFlux<T> left, PortFlux<T> right, T dt) {
+    const T ratio = dt / cell.dx;
+    T a = state.area;
+    accumulate_val<T, UseKahan>(ratio * (left.mass - right.mass), a, area_err);
+    T q = state.discharge + ratio * (left.momentum - right.momentum);
+    if (a >= T(0) && a <= area(cell, detail::dry_depth<T>())) {
+        return {{a, T(0)}, KeepDepth ? depth(cell, a) : T(0)};
+    }
+    const bool has_drag = cell.manning != T(0) && q != T(0) && a > T(0);
+    const T h = (KeepDepth || has_drag) ? depth(cell, a) : T(0);
+    if (has_drag) {
+        q = detail::manning_discharge(cell, q, h, dt);
+    }
+    return {{a, q}, h};
+}
+
+template<bool KeepDepth, class T, bool UseKahan>
+__device__ __forceinline__ detail::UpdatedCell<T> advance_compensated_lateral_dev(
+    Cell<T> cell, State<T> state, T u_streamwise, T& area_err,
+    PortFlux<T> left, PortFlux<T> right, T q_lat, T dt,
+    detail::LateralIncrement<T>& lat_out) {
+    const T ratio = dt / cell.dx;
+    const T delta_a_face = ratio * (left.mass - right.mass);
+    const T true_start_a = max_scalar(T(0), UseKahan ? (state.area - area_err) : state.area);
+    const T a_avail = max_scalar(T(0), true_start_a + delta_a_face);
+    lat_out = detail::resolve_lateral(cell, u_streamwise, a_avail, q_lat, dt);
+    T a = state.area;
+    if (lat_out.clamped_to_dry) {
+        a = T(0);
+        area_err = T(0);
+    } else {
+        accumulate_val<T, UseKahan>(delta_a_face, a, area_err);
+        accumulate_val<T, UseKahan>(lat_out.delta_area, a, area_err);
+    }
+    T q = state.discharge + ratio * (left.momentum - right.momentum) + lat_out.delta_discharge;
+    if (a >= T(0) && a <= area(cell, detail::dry_depth<T>())) {
+        return {{a, T(0)}, KeepDepth ? depth(cell, a) : T(0)};
+    }
+    const bool has_drag = cell.manning != T(0) && q != T(0) && a > T(0);
+    const T h = (KeepDepth || has_drag) ? depth(cell, a) : T(0);
+    if (has_drag) {
+        q = detail::manning_discharge(cell, q, h, dt);
+    }
+    return {{a, q}, h};
+}
+
+template<class T, bool UseKahan>
+__device__ __forceinline__ State<T> step_cell_dev(
+    Index index, Cell<T> cell, T dt, T forcing_time, Index source_count,
+    const Cell<T>* __restrict__ cells, const Links* __restrict__ links,
+    const State<T>* __restrict__ input, const T* __restrict__ area_err_in,
+    const PortFlux<T>* __restrict__ fluxes, const Index* __restrict__ source_bits,
+    const SourceSpan* __restrict__ source_spans, const LateralSource<T>* __restrict__ sources,
+    const BoundarySample<T>* __restrict__ samples) {
+    const State<T> state = input[index];
+    const detail::Water<T> water = detail::water(cell, state);
+    const Links link = links[index];
+    const PortFlux<T> left = left_face_dev(link.left, cell, water, cells, input, fluxes);
+    const InterfaceFlux<T> right = right_face_dev(link.right, cell, water, cells, input, fluxes);
+    T err = UseKahan ? area_err_in[index] : T(0);
+    if (source_count != 0u && has_cell_source_dev(index, source_count, source_bits)) {
+        const T q_lat = cell_lateral_q_dev(index, forcing_time, source_count,
+                                           source_bits, source_spans, sources, samples);
+        detail::LateralIncrement<T> lat{};
+        return advance_compensated_lateral_dev<false, T, UseKahan>(
+            cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat).state;
+    }
+    return advance_compensated_dev<false, T, UseKahan>(
+        cell, state, err, left, {right.mass, right.left_momentum}, dt).state;
+}
+
+template<class T, bool UseKahan, bool UseWarpShuffle>
+__global__ void update_cells_kernel(const Cell<T>* __restrict__ cells,
+                                    const Links* __restrict__ links,
+                                    const State<T>* __restrict__ input,
+                                    State<T>* __restrict__ output,
+                                    const T* __restrict__ area_err_in,
+                                    T* __restrict__ area_err_out,
+                                    const PortFlux<T>* __restrict__ fluxes,
+                                    const DeviceOptions<T>* __restrict__ opts_ptr,
+                                    ControlBlock<T>* __restrict__ ctrl,
+                                    T* __restrict__ partials,
+                                    const Index* __restrict__ gauges,
+                                    DeviceSample<T>* __restrict__ samples,
+                                    const Index* __restrict__ source_bits,
+                                    const SourceSpan* __restrict__ source_spans,
+                                    const LateralSource<T>* __restrict__ sources,
+                                    const BoundarySample<T>* __restrict__ boundary_samples,
+                                    Volume<T>* __restrict__ volumes) {
+    const T dt = ctrl->dt;
+    if (!(dt > T(0))) {
+        return;
+    }
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const Index lane = threadIdx.x & (warp_width - 1u);
+    const Index cell_index = UseWarpShuffle ? (gid - (gid / warp_width) - 1u) : gid;
+    const bool valid_cell = cell_index < options.cells;
+
+    Cell<T> cell{};
+    State<T> state{};
+    Links link{};
+    detail::Water<T> water{};
+    InterfaceFlux<T> right{};
+    if (valid_cell) {
+        cell = cells[cell_index];
+        state = input[cell_index];
+        link = links[cell_index];
+        water = detail::water(cell, state);
+        right = right_face_dev(link.right, cell, water, cells, input, fluxes);
+    }
+
+    T preceding_mass = T(0);
+    T preceding_rmom = T(0);
+    if constexpr (UseWarpShuffle) {
+        preceding_mass = __shfl_up_sync(0xffffffffu, right.mass, 1);
+        preceding_rmom = __shfl_up_sync(0xffffffffu, right.right_momentum, 1);
+    }
+
+    T rate = T(0);
+    const bool active_lane = (!UseWarpShuffle || lane != 0u) && valid_cell;
+    if (active_lane) {
+        const PortFlux<T> left =
+            (UseWarpShuffle && cell_index > 0u && link.left == cell_index - 1u)
+                ? PortFlux<T>{preceding_mass, preceding_rmom}
+                : left_face_dev(link.left, cell, water, cells, input, fluxes);
+        T err = UseKahan ? area_err_in[cell_index] : T(0);
+        detail::UpdatedCell<T> update;
+        if (options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits)) {
+            const T q_lat = cell_lateral_q_dev(cell_index, ctrl->forcing_time, options.sources,
+                                               source_bits, source_spans, sources, boundary_samples);
+            detail::LateralIncrement<T> lat{};
+            update = advance_compensated_lateral_dev<true, T, UseKahan>(
+                cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat);
+            const SourceSpan span = source_spans[cell_index];
+            const Index vol_idx = options.boundaries + span.volume_slot;
+            Volume<T> vol = volumes[vol_idx];
+            accumulate_val<T, UseKahan>(lat.volume, vol.net, vol.net_error);
+            accumulate_val<T, UseKahan>(abs_scalar(lat.volume), vol.gross, vol.gross_error);
+            volumes[vol_idx] = vol;
+        } else {
+            update = advance_compensated_dev<true, T, UseKahan>(
+                cell, state, err, left, {right.mass, right.left_momentum}, dt);
+        }
+        const State<T> next = update.state;
+        rate = checked_rate(next, detail::rate(cell, detail::water(cell, update.h, next)), &ctrl->errors);
+        output[cell_index] = next;
+        if constexpr (UseKahan) {
+            area_err_out[cell_index] = err;
+        }
+        if (ctrl->write_sample != 0u) {
+            for (std::size_t j = cell_index; j < options.gauges; j += options.cells) {
+                const Index gauge = gauges[j];
+                const Cell<T> section = cells[gauge];
+                const State<T> gauge_state =
+                    gauge == cell_index
+                        ? next
+                        : step_cell_dev<T, UseKahan>(
+                              gauge, section, dt, ctrl->forcing_time, options.sources,
+                              cells, links, input, area_err_in, fluxes,
+                              source_bits, source_spans, sources, boundary_samples);
+                samples[static_cast<std::size_t>(ctrl->interval) * options.gauges + j] =
+                    hydrograph_sample(section, gauge_state);
+            }
+        }
+    }
+    const T maximum = block_max<T, block_width>(rate);
+    if (threadIdx.x == 0) {
+        partials[blockIdx.x] = maximum;
+    }
+}
+
+template<class T>
+__device__ __forceinline__ CellReconstruction<T> reconstruct_dev(
+    Index gid, const Cell<T>* __restrict__ cells,
+    const Links* __restrict__ links, const State<T>* __restrict__ input) {
+    const Cell<T> cell = cells[gid];
+    const State<T> state = input[gid];
+    const Links link = links[gid];
+    const bool has_left = (link.left & port_bit) == 0u;
+    const bool has_right = (link.right & port_bit) == 0u;
+    const Cell<T> left = has_left ? cells[link.left] : cell;
+    const State<T> left_state = has_left ? input[link.left] : state;
+    const Cell<T> right = has_right ? cells[link.right] : cell;
+    const State<T> right_state = has_right ? input[link.right] : state;
+    return reconstruct_cell(cell, state, has_left, left, left_state, has_right, right, right_state);
+}
+
+template<class T>
+__device__ __forceinline__ ReconstructedFace<T> endpoint_dev(
+    Port port, const Cell<T>* __restrict__ cells,
+    const Links* __restrict__ links, const State<T>* __restrict__ input) {
+    return endpoint_face(port, reconstruct_dev(port.cell, cells, links, input));
+}
+
+template<class T>
+__device__ __forceinline__ void store_port_flux_dev(
+    Index port, PortFlux<T> flux, T correction,
+    PortFlux<T>* __restrict__ fluxes, unsigned int* errors) {
+    flux.momentum += correction;
+    if (!finite_flux(flux)) {
+        atomicOr(errors, err_invalid_flux);
+    }
+    fluxes[port] = flux;
+}
+
+template<class T, bool UseKahan>
+__global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
+                                           const Links* __restrict__ links,
+                                           const Port* __restrict__ ports,
+                                           const Boundary<T>* __restrict__ boundaries,
+                                           const BoundarySample<T>* __restrict__ samples,
+                                           const Junction* __restrict__ junctions,
+                                           const State<T>* __restrict__ input,
+                                           PortFlux<T>* __restrict__ fluxes,
+                                           const DeviceOptions<T>* __restrict__ opts_ptr,
+                                           ControlBlock<T>* __restrict__ ctrl,
+                                           Volume<T>* __restrict__ volumes,
+                                           Index phase) {
+    const T dt = ctrl->dt;
+    if (!(dt > T(0))) {
+        return;
+    }
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < options.boundaries) {
+        const Boundary<T> boundary = boundaries[gid];
+        const Port port = ports[boundary.port];
+        const ReconstructedFace<T> face = endpoint_dev(port, cells, links, input);
+        const T time = ctrl->forcing_time + (phase == 0u ? T(0) : dt);
+        const PortFlux<T> flux = boundary_flux(face_geometry(face), face_state(face),
+                                               port, boundary, time, samples);
+        store_port_flux_dev(boundary.port, flux, face.pressure_correction, fluxes, &ctrl->errors);
+        Volume<T> volume = volumes[gid];
+        const T inward = port.end == left_end ? flux.mass : -flux.mass;
+        accumulate_val<T, UseKahan>(inward * (T(0.5) * dt), volume.net, volume.net_error);
+        accumulate_val<T, UseKahan>(abs_scalar(inward) * (T(0.5) * dt), volume.gross, volume.gross_error);
+        volumes[gid] = volume;
+    } else if (gid - options.boundaries < options.junctions) {
+        const Junction junction = junctions[gid - options.boundaries];
+        const Port first = ports[junction.ports[0]];
+        const Port second = ports[junction.ports[1]];
+        const Port third = ports[junction.ports[2]];
+        const ReconstructedFace<T> f1 = endpoint_dev(first, cells, links, input);
+        const ReconstructedFace<T> f2 = endpoint_dev(second, cells, links, input);
+        const ReconstructedFace<T> f3 = endpoint_dev(third, cells, links, input);
+        const JunctionFlux<T> flux = junction_flux(
+            face_geometry(f1), face_state(f1), first,
+            face_geometry(f2), face_state(f2), second,
+            face_geometry(f3), face_state(f3), third);
+        store_port_flux_dev(junction.ports[0], flux.first, f1.pressure_correction, fluxes, &ctrl->errors);
+        store_port_flux_dev(junction.ports[1], flux.second, f2.pressure_correction, fluxes, &ctrl->errors);
+        store_port_flux_dev(junction.ports[2], flux.third, f3.pressure_correction, fluxes, &ctrl->errors);
+    }
+}
+
+template<class T, bool UseKahan, bool UseWarpShuffle>
+__global__ void rk_predict_kernel(const Cell<T>* __restrict__ cells,
+                                  const Links* __restrict__ links,
+                                  const State<T>* __restrict__ input,
+                                  State<T>* __restrict__ output,
+                                  const PortFlux<T>* __restrict__ fluxes,
+                                  const DeviceOptions<T>* __restrict__ opts_ptr,
+                                  ControlBlock<T>* __restrict__ ctrl,
+                                  const T* __restrict__ area_err_in,
+                                  RKCarry<T>* __restrict__ carry_out,
+                                  const Index* __restrict__ source_bits,
+                                  const SourceSpan* __restrict__ source_spans,
+                                  const LateralSource<T>* __restrict__ sources,
+                                  const BoundarySample<T>* __restrict__ samples,
+                                  Volume<T>* __restrict__ volumes) {
+    const T dt = ctrl->dt;
+    if (!(dt > T(0))) {
+        return;
+    }
+    [[maybe_unused]] __shared__ ReconstructedFace<T> shared_left[UseWarpShuffle ? block_width : 1];
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index tid = threadIdx.x;
+    const Index gid = blockIdx.x * blockDim.x + tid;
+    const Index lane = tid & (warp_width - 1u);
+    const Index cell_index = UseWarpShuffle ? (gid - (gid / warp_width) - 1u) : gid;
+    const bool valid_cell = cell_index < options.cells;
+
+    Cell<T> cell{};
+    State<T> stage_state{};
+    Links link{};
+    CellReconstruction<T> recon{};
+    if (valid_cell) {
+        cell = cells[cell_index];
+        stage_state = input[cell_index];
+        link = links[cell_index];
+        const bool has_left = (link.left & port_bit) == 0u;
+        const bool has_right = (link.right & port_bit) == 0u;
+        recon = reconstruct_cell(
+            cell, stage_state,
+            has_left, has_left ? cells[link.left] : cell,
+            has_left ? input[link.left] : stage_state,
+            has_right, has_right ? cells[link.right] : cell,
+            has_right ? input[link.right] : stage_state);
+        if constexpr (UseWarpShuffle) {
+            shared_left[tid] = recon.left;
+        }
+    }
+    if constexpr (UseWarpShuffle) {
+        __syncthreads();
+    }
+
+    InterfaceFlux<T> right{};
+    if (valid_cell) {
+        if (link.right & port_bit) {
+            const PortFlux<T> flux = fluxes[link.right & ~port_bit];
+            right = {flux.mass, flux.momentum, T(0)};
+        } else if constexpr (UseWarpShuffle) {
+            const Index next_tid = (lane + 1u < warp_width) ? (tid + 1u) : (tid + 2u);
+            const ReconstructedFace<T> right_left =
+                (link.right == cell_index + 1u && next_tid < block_width)
+                    ? shared_left[next_tid]
+                    : reconstruct_dev(link.right, cells, links, input).left;
+            right = muscl_flux(recon.right, right_left);
+        } else {
+            const ReconstructedFace<T> right_left = reconstruct_dev(link.right, cells, links, input).left;
+            right = muscl_flux(recon.right, right_left);
+        }
+    }
+
+    T preceding_mass = T(0);
+    T preceding_rmom = T(0);
+    if constexpr (UseWarpShuffle) {
+        preceding_mass = __shfl_up_sync(0xffffffffu, right.mass, 1);
+        preceding_rmom = __shfl_up_sync(0xffffffffu, right.right_momentum, 1);
+    }
+
+    const bool active_lane = (!UseWarpShuffle || lane != 0u) && valid_cell;
+    if (active_lane) {
+        PortFlux<T> left;
+        if (UseWarpShuffle && cell_index > 0u && link.left == cell_index - 1u) {
+            left = {preceding_mass, preceding_rmom};
+        } else if (link.left & port_bit) {
+            left = fluxes[link.left & ~port_bit];
+        } else {
+            const ReconstructedFace<T> left_right = reconstruct_dev(link.left, cells, links, input).right;
+            const InterfaceFlux<T> face = muscl_flux(left_right, recon.left);
+            left = {face.mass, face.right_momentum};
+        }
+        const T ratio = dt / cell.dx;
+        const T delta_a_face = ratio * (left.mass - right.mass);
+        T a = stage_state.area;
+        T err = UseKahan ? area_err_in[cell_index] : T(0);
+        T delta_a_total = delta_a_face;
+        T dq1 = ratio * (left.momentum - right.left_momentum);
+        if (options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits)) {
+            const T q_lat = cell_lateral_q_dev(cell_index, ctrl->forcing_time, options.sources,
+                                               source_bits, source_spans, sources, samples);
+            const T true_start_a = max_scalar(T(0), UseKahan ? (stage_state.area - err) : stage_state.area);
+            const T a_avail = max_scalar(T(0), true_start_a + delta_a_face);
+            const T u = detail::water(cell, stage_state).u;
+            const auto lat = detail::resolve_lateral(cell, u, a_avail, q_lat, dt);
+            if (lat.clamped_to_dry) {
+                a = T(0);
+                delta_a_total = -true_start_a;
+            } else {
+                delta_a_total = delta_a_face + lat.delta_area;
+                accumulate_val<T, UseKahan>(delta_a_total, a, err);
+            }
+            dq1 += lat.delta_discharge;
+            const SourceSpan span = source_spans[cell_index];
+            const Index vol_idx = options.boundaries + span.volume_slot;
+            Volume<T> vol = volumes[vol_idx];
+            accumulate_val<T, UseKahan>(T(0.5) * lat.volume, vol.net, vol.net_error);
+            accumulate_val<T, UseKahan>(T(0.5) * abs_scalar(lat.volume), vol.gross, vol.gross_error);
+            volumes[vol_idx] = vol;
+        } else {
+            accumulate_val<T, UseKahan>(delta_a_total, a, err);
+        }
+        const IMEXStage1<T> s1 = imex_stage1(cell, stage_state, a, dq1, dt);
+        const State<T> next{a, s1.q1};
+        if (!valid_state(next)) {
+            atomicOr(&ctrl->errors, err_invalid_rk_stage);
+        }
+        output[cell_index] = next;
+        carry_out[cell_index] = {delta_a_total, s1.q_part, s1.theta};
+    }
+}
+
+template<class T, bool UseKahan, bool UseWarpShuffle>
+__global__ void rk_finish_kernel(const Cell<T>* __restrict__ cells,
+                                 const Links* __restrict__ links,
+                                 const State<T>* __restrict__ start_states,
+                                 const State<T>* __restrict__ stage,
+                                 State<T>* __restrict__ output,
+                                 const PortFlux<T>* __restrict__ fluxes,
+                                 const DeviceOptions<T>* __restrict__ opts_ptr,
+                                 ControlBlock<T>* __restrict__ ctrl,
+                                 const T* __restrict__ area_err_in,
+                                 T* __restrict__ area_err_out,
+                                 const RKCarry<T>* __restrict__ carry_in,
+                                 T* __restrict__ partials,
+                                 const Index* __restrict__ source_bits,
+                                 const SourceSpan* __restrict__ source_spans,
+                                 const LateralSource<T>* __restrict__ sources,
+                                 const BoundarySample<T>* __restrict__ samples,
+                                 Volume<T>* __restrict__ volumes) {
+    const T dt = ctrl->dt;
+    if (!(dt > T(0))) {
+        return;
+    }
+    [[maybe_unused]] __shared__ ReconstructedFace<T> shared_left[UseWarpShuffle ? block_width : 1];
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index tid = threadIdx.x;
+    const Index gid = blockIdx.x * blockDim.x + tid;
+    const Index lane = tid & (warp_width - 1u);
+    const Index cell_index = UseWarpShuffle ? (gid - (gid / warp_width) - 1u) : gid;
+    const bool valid_cell = cell_index < options.cells;
+
+    Cell<T> cell{};
+    State<T> stage_state{};
+    Links link{};
+    CellReconstruction<T> recon{};
+    if (valid_cell) {
+        cell = cells[cell_index];
+        stage_state = stage[cell_index];
+        link = links[cell_index];
+        const bool has_left = (link.left & port_bit) == 0u;
+        const bool has_right = (link.right & port_bit) == 0u;
+        recon = reconstruct_cell(
+            cell, stage_state,
+            has_left, has_left ? cells[link.left] : cell,
+            has_left ? stage[link.left] : stage_state,
+            has_right, has_right ? cells[link.right] : cell,
+            has_right ? stage[link.right] : stage_state);
+        if constexpr (UseWarpShuffle) {
+            shared_left[tid] = recon.left;
+        }
+    }
+    if constexpr (UseWarpShuffle) {
+        __syncthreads();
+    }
+
+    InterfaceFlux<T> right{};
+    if (valid_cell) {
+        if (link.right & port_bit) {
+            const PortFlux<T> flux = fluxes[link.right & ~port_bit];
+            right = {flux.mass, flux.momentum, T(0)};
+        } else if constexpr (UseWarpShuffle) {
+            const Index next_tid = (lane + 1u < warp_width) ? (tid + 1u) : (tid + 2u);
+            const ReconstructedFace<T> right_left =
+                (link.right == cell_index + 1u && next_tid < block_width)
+                    ? shared_left[next_tid]
+                    : reconstruct_dev(link.right, cells, links, stage).left;
+            right = muscl_flux(recon.right, right_left);
+        } else {
+            const ReconstructedFace<T> right_left = reconstruct_dev(link.right, cells, links, stage).left;
+            right = muscl_flux(recon.right, right_left);
+        }
+    }
+
+    T preceding_mass = T(0);
+    T preceding_rmom = T(0);
+    if constexpr (UseWarpShuffle) {
+        preceding_mass = __shfl_up_sync(0xffffffffu, right.mass, 1);
+        preceding_rmom = __shfl_up_sync(0xffffffffu, right.right_momentum, 1);
+    }
+
+    T rate = T(0);
+    const bool active_lane = (!UseWarpShuffle || lane != 0u) && valid_cell;
+    if (active_lane) {
+        PortFlux<T> left;
+        if (UseWarpShuffle && cell_index > 0u && link.left == cell_index - 1u) {
+            left = {preceding_mass, preceding_rmom};
+        } else if (link.left & port_bit) {
+            left = fluxes[link.left & ~port_bit];
+        } else {
+            const ReconstructedFace<T> left_right = reconstruct_dev(link.left, cells, links, stage).right;
+            const InterfaceFlux<T> face = muscl_flux(left_right, recon.left);
+            left = {face.mass, face.right_momentum};
+        }
+        const T ratio = dt / cell.dx;
+        const T delta_a_face2 = ratio * (left.mass - right.mass);
+        T delta_a2 = delta_a_face2;
+        T euler_area = stage_state.area + delta_a2;
+        T dq2 = ratio * (left.momentum - right.left_momentum);
+        if (options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits)) {
+            const T q_lat2 = cell_lateral_q_dev(cell_index, ctrl->forcing_time + dt, options.sources,
+                                                source_bits, source_spans, sources, samples);
+            const T a_avail2 = max_scalar(T(0), stage_state.area + delta_a_face2);
+            const T u2 = detail::water(cell, stage_state).u;
+            const auto lat2 = detail::resolve_lateral(cell, u2, a_avail2, q_lat2, dt);
+            delta_a2 = lat2.clamped_to_dry ? -max_scalar(T(0), stage_state.area)
+                                           : (delta_a_face2 + lat2.delta_area);
+            euler_area = lat2.clamped_to_dry ? T(0) : (stage_state.area + delta_a2);
+            dq2 += lat2.delta_discharge;
+            const SourceSpan span = source_spans[cell_index];
+            const Index vol_idx = options.boundaries + span.volume_slot;
+            Volume<T> vol = volumes[vol_idx];
+            accumulate_val<T, UseKahan>(T(0.5) * lat2.volume, vol.net, vol.net_error);
+            accumulate_val<T, UseKahan>(T(0.5) * abs_scalar(lat2.volume), vol.gross, vol.gross_error);
+            volumes[vol_idx] = vol;
+        }
+        if (!(euler_area >= T(0) && finite_scalar(euler_area) && finite_scalar(dq2))) {
+            atomicOr(&ctrl->errors, err_invalid_rk_stage);
+        }
+        const State<T> u0 = start_states[cell_index];
+        const RKCarry<T> carry = carry_in[cell_index];
+        T combined_area = u0.area;
+        T err = UseKahan ? area_err_in[cell_index] : T(0);
+        accumulate_val<T, UseKahan>(T(0.5) * (carry.delta_area + delta_a2), combined_area, err);
+        const auto upd2 = imex_stage2<true>(
+            cell, u0, carry.q_part, carry.theta, combined_area, euler_area, dq2, dt);
+        const State<T> next = upd2.state;
+        rate = checked_rate(next, detail::rate(cell, detail::water(cell, upd2.h, next)), &ctrl->errors);
+        output[cell_index] = next;
+        if constexpr (UseKahan) {
+            area_err_out[cell_index] = err;
+        }
+    }
+    const T maximum = block_max<T, block_width>(rate);
+    if (threadIdx.x == 0) {
+        partials[blockIdx.x] = maximum;
+    }
+}
+
+template<class T>
+__global__ void stream_triad_kernel(T* __restrict__ a, const T* __restrict__ b,
+                                    const T* __restrict__ c, T scalar, std::size_t n) {
+    const std::size_t gid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (gid < n) {
+        a[gid] = b[gid] + scalar * c[gid];
+    }
+}
+
+template<class T>
+__global__ void rk_samples_kernel(const Cell<T>* __restrict__ cells,
+                                  const State<T>* __restrict__ output,
+                                  const DeviceOptions<T>* __restrict__ opts_ptr,
+                                  const ControlBlock<T>* __restrict__ ctrl,
+                                  const Index* __restrict__ gauges,
+                                  DeviceSample<T>* __restrict__ samples) {
+    if (ctrl->write_sample == 0u) {
+        return;
+    }
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < options.gauges) {
+        const Index cell = gauges[gid];
+        samples[static_cast<std::size_t>(ctrl->interval) * options.gauges + gid] =
+            hydrograph_sample(cells[cell], output[cell]);
+    }
+}
+
+template<class T>
+T as_scalar(double value) {
+    const T result = static_cast<T>(value);
+    if (!std::isfinite(result)) {
+        throw std::invalid_argument("input exceeds CUDA scalar range");
+    }
+    return result;
+}
+
+template<class T>
+T positive_scalar(double value) {
+    const T result = as_scalar<T>(value);
+    if (!(result > T(0))) {
+        throw std::invalid_argument("positive input is too small for CUDA precision");
+    }
+    return result;
+}
+
+Index as_index(std::size_t count) {
+    if (count > std::numeric_limits<Index>::max()) {
+        throw std::invalid_argument("CUDA grid or sample count exceeds 32-bit indexing");
+    }
+    return static_cast<Index>(count);
+}
+
+Index groups_for(std::size_t count, Index width) {
+    return as_index(count / width + (count % width != 0));
+}
+
+std::size_t align256(std::size_t bytes) {
+    return (bytes + 255u) & ~std::size_t{255u};
+}
+
+bool env_flag(const char* name) {
+    const char* raw = std::getenv(name);
+    return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
+}
+
+struct CudaGraphHandle {
+    cudaGraphExec_t exec = nullptr;
+    ~CudaGraphHandle() {
+        if (exec != nullptr) {
+            cudaGraphExecDestroy(exec);
+        }
+    }
+    CudaGraphHandle() = default;
+    CudaGraphHandle(const CudaGraphHandle&) = delete;
+    CudaGraphHandle& operator=(const CudaGraphHandle&) = delete;
+};
+
+class CudaWorkspace {
+public:
+    static CudaWorkspace& thread_local_instance() {
+        thread_local CudaWorkspace ws;
+        return ws;
+    }
+
+    void ensure(int device_id, std::size_t device_bytes, std::size_t pinned_bytes) {
+        if (initialized_ && device_id != device_id_) {
+            release();
+        }
+        if (!initialized_) {
+            VENANT_CUDA_CHECK(cudaSetDevice(device_id));
+            VENANT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+            VENANT_CUDA_CHECK(cudaEventCreate(&ev_start_));
+            VENANT_CUDA_CHECK(cudaEventCreate(&ev_stop_));
+            device_id_ = device_id;
+            initialized_ = true;
+        }
+        if (device_bytes > d_cap_) {
+            if (d_arena_ != nullptr) {
+                VENANT_CUDA_CHECK(cudaFree(d_arena_));
+                d_arena_ = nullptr;
+                d_cap_ = 0;
+            }
+            const std::size_t alloc_bytes = std::max<std::size_t>(device_bytes, 16u * 1024u * 1024u);
+            VENANT_CUDA_CHECK(cudaMalloc(&d_arena_, alloc_bytes));
+            d_cap_ = alloc_bytes;
+        }
+        if (pinned_bytes > h_cap_) {
+            if (h_pinned_ != nullptr) {
+                VENANT_CUDA_CHECK(cudaFreeHost(h_pinned_));
+                h_pinned_ = nullptr;
+                h_cap_ = 0;
+            }
+            const std::size_t alloc_bytes = std::max<std::size_t>(pinned_bytes, 4u * 1024u * 1024u);
+            VENANT_CUDA_CHECK(cudaMallocHost(&h_pinned_, alloc_bytes));
+            h_cap_ = alloc_bytes;
+        }
+    }
+
+    void trim_if_huge() {
+        constexpr std::size_t max_retained = 512ULL * 1024ULL * 1024ULL;
+        if (h_cap_ > max_retained && h_pinned_ != nullptr) {
+            cudaFreeHost(h_pinned_);
+            h_pinned_ = nullptr;
+            h_cap_ = 0;
+        }
+    }
+
+    ~CudaWorkspace() {
+        release();
+    }
+
+    cudaStream_t stream() const { return stream_; }
+    cudaEvent_t ev_start() const { return ev_start_; }
+    cudaEvent_t ev_stop() const { return ev_stop_; }
+    unsigned char* d_bytes() const { return static_cast<unsigned char*>(d_arena_); }
+    unsigned char* h_bytes() const { return static_cast<unsigned char*>(h_pinned_); }
+
+private:
+    CudaWorkspace() = default;
+
+    void release() {
+        if (d_arena_ != nullptr) {
+            cudaFree(d_arena_);
+            d_arena_ = nullptr;
+            d_cap_ = 0;
+        }
+        if (h_pinned_ != nullptr) {
+            cudaFreeHost(h_pinned_);
+            h_pinned_ = nullptr;
+            h_cap_ = 0;
+        }
+        if (ev_start_ != nullptr) {
+            cudaEventDestroy(ev_start_);
+            ev_start_ = nullptr;
+        }
+        if (ev_stop_ != nullptr) {
+            cudaEventDestroy(ev_stop_);
+            ev_stop_ = nullptr;
+        }
+        if (stream_ != nullptr) {
+            cudaStreamDestroy(stream_);
+            stream_ = nullptr;
+        }
+        initialized_ = false;
+    }
+
+    bool initialized_ = false;
+    int device_id_ = -1;
+    cudaStream_t stream_ = nullptr;
+    cudaEvent_t ev_start_ = nullptr;
+    cudaEvent_t ev_stop_ = nullptr;
+    void* d_arena_ = nullptr;
+    std::size_t d_cap_ = 0;
+    void* h_pinned_ = nullptr;
+    std::size_t h_cap_ = 0;
+};
+
+void check_errors(unsigned int errors) {
+    if (errors & err_invalid_rk_stage) {
+        throw std::runtime_error("CUDA SSPRK2 stage produced a nonfinite hydraulic state or negative area");
+    }
+    if (errors & err_invalid_state) {
+        throw std::runtime_error("CUDA solver found a nonfinite hydraulic state or negative area");
+    }
+    if (errors & err_invalid_step) {
+        throw std::runtime_error("CUDA solver time step did not advance the clock, or the step counter overflowed");
+    }
+}
+
+template<class T>
+std::vector<State<double>> read_device_states_as_double(const State<T>* d_ptr, std::size_t count,
+                                                        cudaStream_t stream) {
+    std::vector<State<T>> raw(count);
+    if (count > 0) {
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(raw.data(), d_ptr, count * sizeof(State<T>),
+                                         cudaMemcpyDeviceToHost, stream));
+        VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    std::vector<State<double>> out;
+    out.reserve(count);
+    for (const auto& s : raw) {
+        out.push_back({static_cast<double>(s.area), static_cast<double>(s.discharge)});
+    }
+    return out;
+}
+
+template<class T, bool UseKahan, bool UseWarpShuffle>
+Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme, bool use_graph) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        throw std::runtime_error("no CUDA device available");
+    }
+    int device_id = 0;
+    VENANT_CUDA_CHECK(cudaGetDevice(&device_id));
+    cudaDeviceProp prop{};
+    VENANT_CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
+
+    const bool second_order = scheme == Scheme::second_order;
+    constexpr Index update_payload = UseWarpShuffle ? (block_width - block_width / warp_width) : block_width;
+    const Index endpoint_groups = groups_for(input.boundaries.size() + input.junctions.size(), block_width);
+    const Index update_groups = groups_for(input.cells.size(), update_payload);
+    const Index initial_groups = groups_for(input.gauges.size(), block_width);
+    const Index sample_groups = initial_groups;
+
+    const auto times = sample_times(options);
+    if (!input.gauges.empty() &&
+        times.size() > std::numeric_limits<Index>::max() / input.gauges.size()) {
+        throw std::invalid_argument("too many CUDA hydrograph samples");
+    }
+    const std::size_t sample_count = times.size() * input.gauges.size();
+    const Index interval_count = as_index(times.size() - 1);
+
+    std::vector<Index> source_bits((input.cells.size() + 31) / 32, 0);
+    std::vector<SourceSpan> source_spans(input.sources.empty() ? 1 : input.cells.size(), {0, 0, 0});
+    std::vector<LateralSource<T>> sorted_sources(input.sources.size());
+    Index active_source_cells = 0;
+    if (!input.sources.empty()) {
+        for (const auto& src : input.sources) {
+            source_spans[src.cell].count += 1;
+            source_bits[src.cell >> 5] |= (1u << (src.cell & 31u));
+        }
+        Index offset = 0;
+        for (std::size_t c = 0; c < input.cells.size(); ++c) {
+            if (source_spans[c].count != 0) {
+                source_spans[c].first = offset;
+                source_spans[c].volume_slot = active_source_cells++;
+                offset += source_spans[c].count;
+                source_spans[c].count = 0;
+            }
+        }
+    }
+    const std::size_t volume_count = input.boundaries.size() + active_source_cells;
+
+    // Arena slice offsets: [0 .. upload_bytes) are mirrored in pinned host memory
+    // so all input arrays upload in a single coalesced PCIe DMA transaction.
+    std::size_t cursor = 0;
+    auto reserve_slice = [&](std::size_t count, std::size_t elem_size) {
+        const std::size_t off = cursor;
+        cursor += align256(std::max<std::size_t>(1, count) * elem_size);
+        return off;
+    };
+
+    const std::size_t off_cells = reserve_slice(input.cells.size(), sizeof(Cell<T>));
+    const std::size_t off_links = reserve_slice(input.links.size(), sizeof(Links));
+    const std::size_t off_ports = reserve_slice(input.ports.size(), sizeof(Port));
+    const std::size_t off_boundaries = reserve_slice(input.boundaries.size(), sizeof(Boundary<T>));
+    const std::size_t off_bsamples = reserve_slice(input.boundary_samples.size(), sizeof(BoundarySample<T>));
+    const std::size_t off_junctions = reserve_slice(input.junctions.size(), sizeof(Junction));
+    const std::size_t off_state_a = reserve_slice(input.cells.size(), sizeof(State<T>));
+    const std::size_t off_err_a = reserve_slice(UseKahan ? input.cells.size() : 1, sizeof(T));
+    const std::size_t off_err_b = reserve_slice(UseKahan ? input.cells.size() : 1, sizeof(T));
+    const std::size_t off_options = reserve_slice(1, sizeof(DeviceOptions<T>));
+    const std::size_t off_ctrl = reserve_slice(1, sizeof(ControlBlock<T>));
+    const std::size_t off_intervals = reserve_slice(interval_count, sizeof(Interval<T>));
+    const std::size_t off_volumes = reserve_slice(volume_count, sizeof(Volume<T>));
+    const std::size_t off_gauges = reserve_slice(input.gauges.size(), sizeof(Index));
+    const std::size_t off_source_bits = reserve_slice(source_bits.size(), sizeof(Index));
+    const std::size_t off_source_spans = reserve_slice(source_spans.size(), sizeof(SourceSpan));
+    const std::size_t off_sources = reserve_slice(sorted_sources.size(), sizeof(LateralSource<T>));
+    const std::size_t upload_bytes = cursor;
+
+    const std::size_t off_state_b = reserve_slice(input.cells.size(), sizeof(State<T>));
+    const std::size_t off_fluxes = reserve_slice(input.ports.size(), sizeof(PortFlux<T>));
+    const std::size_t off_partials = reserve_slice(update_groups, sizeof(T));
+    const std::size_t off_samples = reserve_slice(sample_count, sizeof(DeviceSample<T>));
+    const std::size_t off_rk_stage = second_order ? reserve_slice(input.cells.size(), sizeof(State<T>)) : 0;
+    const std::size_t off_rk_carry = second_order ? reserve_slice(input.cells.size(), sizeof(RKCarry<T>)) : 0;
+    const std::size_t total_device_bytes = cursor;
+
+    // Pinned host layout: [0 .. upload_bytes) upload staging, plus readback slots
+    std::size_t h_cursor = upload_bytes;
+    auto reserve_host = [&](std::size_t count, std::size_t elem_size) {
+        const std::size_t off = h_cursor;
+        h_cursor += align256(std::max<std::size_t>(1, count) * elem_size);
+        return off;
+    };
+    const std::size_t h_off_ctrl_rb = reserve_host(1, sizeof(ControlBlock<T>));
+    const std::size_t h_off_samples_rb = reserve_host(sample_count, sizeof(DeviceSample<T>));
+    const std::size_t h_off_final_rb = reserve_host(input.cells.size(), sizeof(State<T>));
+    const std::size_t h_off_err_rb = reserve_host(UseKahan ? input.cells.size() : 1, sizeof(T));
+    const std::size_t h_off_vol_rb = reserve_host(volume_count, sizeof(Volume<T>));
+    const std::size_t total_pinned_bytes = h_cursor;
+
+    auto& ws = CudaWorkspace::thread_local_instance();
+    ws.ensure(device_id, total_device_bytes, total_pinned_bytes);
+    unsigned char* h_base = ws.h_bytes();
+    unsigned char* d_base = ws.d_bytes();
+    cudaStream_t stream = ws.stream();
+
+    auto h_ptr = [&](std::size_t off) -> void* { return h_base + off; };
+    auto d_ptr = [&](std::size_t off) -> void* { return d_base + off; };
+
+    auto* h_cells = static_cast<Cell<T>*>(h_ptr(off_cells));
+    auto* h_states = static_cast<State<T>*>(h_ptr(off_state_a));
+    auto* h_err_a = static_cast<T*>(h_ptr(off_err_a));
+    auto* h_err_b = static_cast<T*>(h_ptr(off_err_b));
+    for (std::size_t i = 0; i < input.cells.size(); ++i) {
+        const auto& cell = input.cells[i];
+        const auto& st = input.initial[i];
+        h_cells[i] = {as_scalar<T>(cell.bed), positive_scalar<T>(cell.width),
+                      as_scalar<T>(cell.side_slope), positive_scalar<T>(cell.dx),
+                      as_scalar<T>(cell.manning), positive_scalar<T>(cell.cfl_dx),
+                      as_scalar<T>(cell.storage_depth), as_scalar<T>(cell.storage_slope)};
+        const T a0 = as_scalar<T>(st.area);
+        h_states[i] = {a0, as_scalar<T>(st.discharge)};
+        if constexpr (UseKahan) {
+            h_err_a[i] = static_cast<T>(static_cast<double>(a0) - st.area);
+            h_err_b[i] = T(0);
+        }
+    }
+    if (!input.links.empty()) {
+        std::memcpy(h_ptr(off_links), input.links.data(), input.links.size() * sizeof(Links));
+    }
+    if (!input.ports.empty()) {
+        std::memcpy(h_ptr(off_ports), input.ports.data(), input.ports.size() * sizeof(Port));
+    }
+    if (!input.junctions.empty()) {
+        std::memcpy(h_ptr(off_junctions), input.junctions.data(), input.junctions.size() * sizeof(Junction));
+    }
+    if (!input.gauges.empty()) {
+        std::memcpy(h_ptr(off_gauges), input.gauges.data(), input.gauges.size() * sizeof(Index));
+    }
+
+    auto* h_bsamples = static_cast<BoundarySample<T>*>(h_ptr(off_bsamples));
+    for (std::size_t i = 0; i < input.boundary_samples.size(); ++i) {
+        h_bsamples[i] = {as_scalar<T>(input.boundary_samples[i].time),
+                         as_scalar<T>(input.boundary_samples[i].value)};
+    }
+    auto* h_boundaries = static_cast<Boundary<T>*>(h_ptr(off_boundaries));
+    for (std::size_t i = 0; i < input.boundaries.size(); ++i) {
+        const auto& b = input.boundaries[i];
+        h_boundaries[i] = {b.port, b.kind, as_scalar<T>(b.base), as_scalar<T>(b.amplitude),
+                           as_scalar<T>(b.start), as_scalar<T>(b.duration),
+                           b.first_sample, b.sample_count};
+        for (Index j = 1; j < b.sample_count; ++j) {
+            const Index idx = b.first_sample + j;
+            if (!(h_bsamples[idx].time > h_bsamples[idx - 1].time)) {
+                throw std::invalid_argument("boundary series times are indistinguishable in CUDA precision");
+            }
+        }
+    }
+    for (const auto& src : input.sources) {
+        auto& span = source_spans[src.cell];
+        sorted_sources[span.first + span.count] = {
+            src.cell, src.reserved, as_scalar<T>(src.base), as_scalar<T>(src.amplitude),
+            as_scalar<T>(src.start), as_scalar<T>(src.duration), as_scalar<T>(src.scale),
+            src.first_sample, src.sample_count};
+        span.count += 1;
+        for (Index j = 1; j < src.sample_count; ++j) {
+            const Index idx = src.first_sample + j;
+            if (!(h_bsamples[idx].time > h_bsamples[idx - 1].time)) {
+                throw std::invalid_argument("lateral source series times are indistinguishable in CUDA precision");
+            }
+        }
+    }
+    if (!source_bits.empty()) {
+        std::memcpy(h_ptr(off_source_bits), source_bits.data(), source_bits.size() * sizeof(Index));
+    }
+    if (!source_spans.empty()) {
+        std::memcpy(h_ptr(off_source_spans), source_spans.data(), source_spans.size() * sizeof(SourceSpan));
+    }
+    if (!sorted_sources.empty()) {
+        std::memcpy(h_ptr(off_sources), sorted_sources.data(), sorted_sources.size() * sizeof(LateralSource<T>));
+    }
+    if (volume_count > 0) {
+        std::memset(h_ptr(off_volumes), 0, volume_count * sizeof(Volume<T>));
+    }
+    auto* h_intervals = static_cast<Interval<T>*>(h_ptr(off_intervals));
+    for (Index i = 0; i < interval_count; ++i) {
+        h_intervals[i] = {as_scalar<T>(times[i]), positive_scalar<T>(times[i + 1] - times[i])};
+    }
+
+    const T cfl = positive_scalar<T>(options.cfl);
+    *static_cast<DeviceOptions<T>*>(h_ptr(off_options)) = {
+        second_order ? std::min(cfl, T(0.40)) : cfl,
+        positive_scalar<T>(options.max_step),
+        as_index(input.cells.size()),
+        as_index(input.boundaries.size()),
+        as_index(input.junctions.size()),
+        as_index(input.gauges.size()),
+        interval_count,
+        update_groups,
+        as_index(input.sources.size())};
+    *static_cast<ControlBlock<T>*>(h_ptr(off_ctrl)) = {};
+
+    auto* h_ctrl_rb = static_cast<ControlBlock<T>*>(h_ptr(h_off_ctrl_rb));
+    *h_ctrl_rb = {};
+
+    // Device typed pointers
+    auto* d_cells = static_cast<const Cell<T>*>(d_ptr(off_cells));
+    auto* d_links = static_cast<const Links*>(d_ptr(off_links));
+    auto* d_ports = static_cast<const Port*>(d_ptr(off_ports));
+    auto* d_boundaries = static_cast<const Boundary<T>*>(d_ptr(off_boundaries));
+    auto* d_bsamples = static_cast<const BoundarySample<T>*>(d_ptr(off_bsamples));
+    auto* d_junctions = static_cast<const Junction*>(d_ptr(off_junctions));
+    auto* d_state_a = static_cast<State<T>*>(d_ptr(off_state_a));
+    auto* d_state_b = static_cast<State<T>*>(d_ptr(off_state_b));
+    auto* d_err_a = static_cast<T*>(d_ptr(off_err_a));
+    auto* d_err_b = static_cast<T*>(d_ptr(off_err_b));
+    auto* d_options = static_cast<const DeviceOptions<T>*>(d_ptr(off_options));
+    auto* d_ctrl = static_cast<ControlBlock<T>*>(d_ptr(off_ctrl));
+    auto* d_intervals = static_cast<const Interval<T>*>(d_ptr(off_intervals));
+    auto* d_volumes = static_cast<Volume<T>*>(d_ptr(off_volumes));
+    auto* d_gauges = static_cast<const Index*>(d_ptr(off_gauges));
+    auto* d_source_bits = static_cast<const Index*>(d_ptr(off_source_bits));
+    auto* d_source_spans = static_cast<const SourceSpan*>(d_ptr(off_source_spans));
+    auto* d_sources = static_cast<const LateralSource<T>*>(d_ptr(off_sources));
+    auto* d_fluxes = static_cast<PortFlux<T>*>(d_ptr(off_fluxes));
+    auto* d_partials = static_cast<T*>(d_ptr(off_partials));
+    auto* d_samples = static_cast<DeviceSample<T>*>(d_ptr(off_samples));
+    auto* d_rk_stage = second_order ? static_cast<State<T>*>(d_ptr(off_rk_stage)) : nullptr;
+    auto* d_rk_carry = second_order ? static_cast<RKCarry<T>*>(d_ptr(off_rk_carry)) : nullptr;
+
+    // Single coalesced PCIe DMA upload of all input tables
+    VENANT_CUDA_CHECK(cudaMemcpyAsync(d_base, h_base, upload_bytes, cudaMemcpyHostToDevice, stream));
+    double total_gpu_ms = 0.0;
+    VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_start(), stream));
+
+    initial_cfl_kernel<T><<<update_groups, block_width, 0, stream>>>(
+        d_cells, d_state_a, d_options, d_partials, d_ctrl);
+    if (initial_groups != 0) {
+        initial_samples_kernel<T><<<initial_groups, block_width, 0, stream>>>(
+            d_cells, d_state_a, d_options, d_gauges, d_samples);
+    }
+    VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_stop(), stream));
+    VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    {
+        float init_ms = 0.0f;
+        VENANT_CUDA_CHECK(cudaEventElapsedTime(&init_ms, ws.ev_start(), ws.ev_stop()));
+        total_gpu_ms += static_cast<double>(init_ms);
+    }
+
+    const unsigned batch_steps = options.batch_steps != 0
+        ? options.batch_steps
+        : static_cast<unsigned>(std::clamp<std::size_t>(
+              2'000'000 / std::max<std::size_t>(1, input.cells.size()), 64, 512));
+
+    auto enqueue_batch = [&](unsigned start_parity) {
+        for (unsigned step = 0; step < batch_steps; ++step) {
+            const bool alternate = ((start_parity ^ step) & 1u) != 0u;
+            State<T>* in_state = alternate ? d_state_b : d_state_a;
+            State<T>* out_state = alternate ? d_state_a : d_state_b;
+            T* in_err = alternate ? d_err_b : d_err_a;
+            T* out_err = alternate ? d_err_a : d_err_b;
+
+            choose_step_kernel<T><<<1, block_width, 0, stream>>>(
+                d_options, d_ctrl, d_partials, d_intervals);
+            if (second_order) {
+                if (endpoint_groups != 0) {
+                    rk_series_endpoints_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
+                        d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions,
+                        in_state, d_fluxes, d_options, d_ctrl, d_volumes, 0u);
+                }
+                rk_predict_kernel<T, UseKahan, UseWarpShuffle><<<update_groups, block_width, 0, stream>>>(
+                    d_cells, d_links, in_state, d_rk_stage, d_fluxes, d_options, d_ctrl,
+                    in_err, d_rk_carry, d_source_bits, d_source_spans, d_sources, d_bsamples, d_volumes);
+                if (endpoint_groups != 0) {
+                    rk_series_endpoints_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
+                        d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions,
+                        d_rk_stage, d_fluxes, d_options, d_ctrl, d_volumes, 1u);
+                }
+                rk_finish_kernel<T, UseKahan, UseWarpShuffle><<<update_groups, block_width, 0, stream>>>(
+                    d_cells, d_links, in_state, d_rk_stage, out_state, d_fluxes, d_options, d_ctrl,
+                    in_err, out_err, d_rk_carry, d_partials, d_source_bits, d_source_spans,
+                    d_sources, d_bsamples, d_volumes);
+                if (sample_groups != 0) {
+                    rk_samples_kernel<T><<<sample_groups, block_width, 0, stream>>>(
+                        d_cells, out_state, d_options, d_ctrl, d_gauges, d_samples);
+                }
+            } else {
+                if (endpoint_groups != 0) {
+                    endpoint_series_fluxes_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
+                        d_cells, d_ports, d_boundaries, d_bsamples, d_junctions,
+                        in_state, d_fluxes, d_options, d_ctrl, d_volumes);
+                }
+                update_cells_kernel<T, UseKahan, UseWarpShuffle><<<update_groups, block_width, 0, stream>>>(
+                    d_cells, d_links, in_state, out_state, in_err, out_err, d_fluxes,
+                    d_options, d_ctrl, d_partials, d_gauges, d_samples,
+                    d_source_bits, d_source_spans, d_sources, d_bsamples, d_volumes);
+            }
+        }
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(h_ctrl_rb, d_ctrl, sizeof(ControlBlock<T>),
+                                         cudaMemcpyDeviceToHost, stream));
+    };
+
+    CudaGraphHandle graph_handles[2];
+    while (h_ctrl_rb->interval < interval_count) {
+        const std::uint64_t previous_steps = h_ctrl_rb->steps;
+        const unsigned parity = static_cast<unsigned>(previous_steps & 1u);
+        if (use_graph) {
+            if (graph_handles[parity].exec == nullptr) {
+                cudaGraph_t graph = nullptr;
+                VENANT_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                enqueue_batch(parity);
+                VENANT_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+#if CUDART_VERSION >= 12000
+                const cudaError_t inst_err = cudaGraphInstantiate(&graph_handles[parity].exec, graph, 0);
+#else
+                const cudaError_t inst_err =
+                    cudaGraphInstantiate(&graph_handles[parity].exec, graph, nullptr, nullptr, 0);
+#endif
+                cudaGraphDestroy(graph);
+                VENANT_CUDA_CHECK(inst_err);
+            }
+            VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_start(), stream));
+            VENANT_CUDA_CHECK(cudaGraphLaunch(graph_handles[parity].exec, stream));
+            VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_stop(), stream));
+        } else {
+            VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_start(), stream));
+            enqueue_batch(parity);
+            VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_stop(), stream));
+        }
+        VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        {
+            float batch_ms = 0.0f;
+            VENANT_CUDA_CHECK(cudaEventElapsedTime(&batch_ms, ws.ev_start(), ws.ev_stop()));
+            total_gpu_ms += static_cast<double>(batch_ms);
+        }
+
+        if (h_ctrl_rb->errors & err_invalid_flux) {
+            const std::uint64_t failing_step = h_ctrl_rb->steps > 0 ? (h_ctrl_rb->steps - 1u) : 0u;
+            const State<T>* active_in = (failing_step & 1u) ? d_state_b : d_state_a;
+            const double t0 = static_cast<double>(h_ctrl_rb->forcing_time);
+            std::string detail = describe_flux_failure(
+                input, read_device_states_as_double(active_in, input.cells.size(), stream), t0);
+            if (second_order &&
+                detail.find("no failing boundary or junction port") != std::string::npos) {
+                detail = describe_flux_failure(
+                    input, read_device_states_as_double(d_rk_stage, input.cells.size(), stream),
+                    t0 + static_cast<double>(h_ctrl_rb->dt));
+            }
+            throw std::runtime_error(
+                "CUDA solver found an unsupported or nonfinite boundary or junction flux (" +
+                detail + ")");
+        }
+        check_errors(h_ctrl_rb->errors);
+        if (h_ctrl_rb->interval < interval_count && h_ctrl_rb->steps == previous_steps) {
+            throw std::runtime_error("CUDA command batch did not advance the simulation");
+        }
+    }
+
+    const bool odd_final = (h_ctrl_rb->steps & 1u) != 0u;
+    const State<T>* d_final_state = odd_final ? d_state_b : d_state_a;
+    const T* d_final_err = odd_final ? d_err_b : d_err_a;
+
+    auto* h_samples_rb = static_cast<DeviceSample<T>*>(h_ptr(h_off_samples_rb));
+    auto* h_final_rb = static_cast<State<T>*>(h_ptr(h_off_final_rb));
+    auto* h_err_rb = static_cast<T*>(h_ptr(h_off_err_rb));
+    auto* h_vol_rb = static_cast<Volume<T>*>(h_ptr(h_off_vol_rb));
+
+    if (sample_count > 0) {
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(h_samples_rb, d_samples,
+                                         sample_count * sizeof(DeviceSample<T>),
+                                         cudaMemcpyDeviceToHost, stream));
+    }
+    if (!input.cells.empty()) {
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(h_final_rb, d_final_state,
+                                         input.cells.size() * sizeof(State<T>),
+                                         cudaMemcpyDeviceToHost, stream));
+        if constexpr (UseKahan) {
+            VENANT_CUDA_CHECK(cudaMemcpyAsync(h_err_rb, d_final_err,
+                                             input.cells.size() * sizeof(T),
+                                             cudaMemcpyDeviceToHost, stream));
+        }
+    }
+    if (volume_count > 0) {
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(h_vol_rb, d_volumes,
+                                         volume_count * sizeof(Volume<T>),
+                                         cudaMemcpyDeviceToHost, stream));
+    }
+    VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    Result result;
+    result.device = std::string(prop.name) + (std::is_same_v<T, double> ? " (CUDA FP64)" : " (CUDA)");
+    if (second_order) {
+        result.device += " (MUSCL SSPRK2)";
+    }
+    result.gpu_seconds = 1e-3 * total_gpu_ms;
+    result.steps = h_ctrl_rb->steps;
+
+    for (std::size_t i = 0; i < volume_count; ++i) {
+        const Volume<T> vol = h_vol_rb[i];
+        if (!std::isfinite(vol.net) || !std::isfinite(vol.gross)) {
+            throw std::runtime_error("CUDA boundary volume exceeds scalar range");
+        }
+        if constexpr (UseKahan) {
+            result.boundary_volume += static_cast<double>(vol.net) - static_cast<double>(vol.net_error);
+            result.gross_boundary_volume +=
+                static_cast<double>(vol.gross) - static_cast<double>(vol.gross_error);
+        } else {
+            result.boundary_volume += static_cast<double>(vol.net);
+            result.gross_boundary_volume += static_cast<double>(vol.gross);
+        }
+    }
+
+    result.samples.reserve(sample_count);
+    for (std::size_t i = 0; i < sample_count; ++i) {
+        const DeviceSample<T> sample = h_samples_rb[i];
+        if (!std::isfinite(sample.stage) || !std::isfinite(sample.discharge)) {
+            throw std::runtime_error("CUDA solver generated a nonfinite hydrograph sample");
+        }
+        result.samples.push_back({static_cast<double>(sample.stage),
+                                  static_cast<double>(sample.discharge)});
+    }
+
+    result.final.reserve(input.cells.size());
+    for (std::size_t i = 0; i < input.cells.size(); ++i) {
+        if constexpr (UseKahan) {
+            if (!std::isfinite(h_err_rb[i])) {
+                throw std::runtime_error("CUDA solver generated a nonfinite area compensation");
+            }
+            const double area_val =
+                std::max(0.0, static_cast<double>(h_final_rb[i].area) - static_cast<double>(h_err_rb[i]));
+            result.final.push_back({area_val, static_cast<double>(h_final_rb[i].discharge)});
+        } else {
+            const double area_val = std::max(0.0, static_cast<double>(h_final_rb[i].area));
+            result.final.push_back({area_val, static_cast<double>(h_final_rb[i].discharge)});
+        }
+    }
+
+    ws.trim_if_huge();
+    return result;
+}
+
+} // namespace
+
+bool cuda_available() {
+    int count = 0;
+    const cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return count > 0;
+}
+
+double cuda_stream_triad_gbps(std::size_t n_floats) {
+    if (!cuda_available() || n_floats == 0) {
+        return 0.0;
+    }
+    float* d_a = nullptr;
+    float* d_b = nullptr;
+    float* d_c = nullptr;
+    const std::size_t bytes = n_floats * sizeof(float);
+    VENANT_CUDA_CHECK(cudaMalloc(&d_a, bytes));
+    VENANT_CUDA_CHECK(cudaMalloc(&d_b, bytes));
+    VENANT_CUDA_CHECK(cudaMalloc(&d_c, bytes));
+    VENANT_CUDA_CHECK(cudaMemset(d_a, 0, bytes));
+    VENANT_CUDA_CHECK(cudaMemset(d_b, 1, bytes));
+    VENANT_CUDA_CHECK(cudaMemset(d_c, 2, bytes));
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    VENANT_CUDA_CHECK(cudaEventCreate(&ev0));
+    VENANT_CUDA_CHECK(cudaEventCreate(&ev1));
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((n_floats + threads - 1) / threads);
+    std::vector<double> samples;
+    for (int iter = 0; iter < 11; ++iter) {
+        VENANT_CUDA_CHECK(cudaEventRecord(ev0));
+        stream_triad_kernel<float><<<blocks, threads>>>(d_a, d_b, d_c, 3.0f, n_floats);
+        VENANT_CUDA_CHECK(cudaEventRecord(ev1));
+        VENANT_CUDA_CHECK(cudaEventSynchronize(ev1));
+        if (iter >= 2) {
+            float ms = 0.0f;
+            VENANT_CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (ms > 0.0f) {
+                samples.push_back((3.0 * static_cast<double>(bytes)) / (static_cast<double>(ms) * 1e6));
+            }
+        }
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(d_a);
+    cudaFree(d_b);
+    cudaFree(d_c);
+    if (samples.empty()) return 0.0;
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+}
+
+Result solve_cuda(const Case& input, const Options& options, Scheme scheme) {
+    const bool use_graph = !env_flag("VENANT_CUDA_NO_GRAPH");
+    const bool use_kahan = !env_flag("VENANT_CUDA_NO_KAHAN");
+    const bool use_shuffle = !env_flag("VENANT_CUDA_NO_SHUFFLE");
+    if (use_kahan) {
+        if (use_shuffle) {
+            return solve_cuda_impl<float, true, true>(input, options, scheme, use_graph);
+        }
+        return solve_cuda_impl<float, true, false>(input, options, scheme, use_graph);
+    }
+    if (use_shuffle) {
+        return solve_cuda_impl<float, false, true>(input, options, scheme, use_graph);
+    }
+    return solve_cuda_impl<float, false, false>(input, options, scheme, use_graph);
+}
+
+Result solve_cuda_fp64(const Case& input, const Options& options, Scheme scheme) {
+    const bool use_graph = !env_flag("VENANT_CUDA_NO_GRAPH");
+    const bool use_shuffle = !env_flag("VENANT_CUDA_NO_SHUFFLE");
+    if (use_shuffle) {
+        return solve_cuda_impl<double, false, true>(input, options, scheme, use_graph);
+    }
+    return solve_cuda_impl<double, false, false>(input, options, scheme, use_graph);
+}
+
+} // namespace venant

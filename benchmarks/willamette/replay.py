@@ -2,7 +2,7 @@
 
 Builds a 154-COMID dendritic river network (264.7 km total length, 141 serial
 NHDPlus links, 6 tributary confluences) from Harrisburg to Newberg directly via
-`hydro.Network.from_hydrography`, parameterizes channel widths and baseline
+`venant.Network.from_hydrography`, parameterizes channel widths and baseline
 Manning roughness strictly from the 8 boundary gauges' USGS ADCP field surveys,
 and evaluates blind 15-minute discharge and water-surface elevation predictions
 at three completely withheld interior mainstem gauges (Corvallis, Albany, Salem)
@@ -10,6 +10,10 @@ during the December 14-30, 2025 atmospheric-river flood.
 """
 
 from __future__ import annotations
+
+import os
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl_cache")
 
 import argparse
 from collections import defaultdict
@@ -32,10 +36,18 @@ from shapely.geometry import LineString, MultiLineString, Point, shape
 from shapely.ops import linemerge
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+for _p in (REPO_ROOT, REPO_ROOT / "python"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
-import hydro  # noqa: E402 -- allow direct python3 invocation without editable install
+import venant  # noqa: E402 -- allow direct python3 invocation without editable install
+from benchmarks.thalweg_hydraulics import (  # noqa: E402
+    assert_no_hydrodem_priors,
+    extract_rings_lonlat,
+    measure_reach_polygon_width,
+    solve_monotone_network_profile_qp,
+    strip_banned_hydrodem_fields,
+)
 
 OGC = "https://api.waterdata.usgs.gov/ogcapi/v0/collections"
 NLDI = "https://api.water.usgs.gov/nldi/linked-data"
@@ -75,7 +87,7 @@ def _fetch_json(url: str, cache_path: Path) -> dict[str, Any]:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     if cache_path.exists():
         return json.loads(cache_path.read_text(encoding="utf-8"))
-    req = urllib.request.Request(url, headers={"User-Agent": "hydro-willamette-benchmark/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "venant-willamette-benchmark/0.1"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         data: dict[str, Any] = json.load(resp)
     cache_path.write_text(json.dumps(data), encoding="utf-8")
@@ -191,14 +203,18 @@ def _load_series_15min(cache_dir: Path, site_id: str, pcode: str, grid: pd.Datet
     files = sorted(cache_dir.glob(f"cont_{site_id}_{pcode}_p*.json"))
     if not files:
         raise FileNotFoundError(f"Missing cached continuous series for {site_id} ({pcode}) in {cache_dir}")
-    times: list[pd.Timestamp] = []
+    times: list[str] = []
     vals: list[float] = []
     for fp in files:
         for f in json.loads(fp.read_text(encoding="utf-8"))["features"]:
             if f["properties"].get("value") is not None:
-                times.append(pd.Timestamp(f["properties"]["time"]).tz_convert("UTC"))
+                times.append(str(f["properties"]["time"]))
                 vals.append(float(f["properties"]["value"]))
-    df = pd.DataFrame({"timestamp": times, "value": vals}).drop_duplicates("timestamp").sort_values("timestamp")
+    df = (
+        pd.DataFrame({"timestamp": pd.to_datetime(times, utc=True), "value": vals})
+        .drop_duplicates("timestamp")
+        .sort_values("timestamp")
+    )
     s0 = df.set_index("timestamp")["value"]
     aligned = s0.reindex(s0.index.union(grid)).interpolate("time").bfill().ffill().reindex(grid)
     return aligned.to_numpy(dtype=np.float64)
@@ -288,7 +304,7 @@ def compute_metrics(obs: np.ndarray, sim: np.ndarray, grid: pd.DatetimeIndex) ->
 def build_willamette_case(
     cache_dir: Path,
 ) -> tuple[
-    hydro.Network,
+    venant.Network,
     gpd.GeoDataFrame,
     gpd.GeoDataFrame,
     pd.DatetimeIndex,
@@ -296,14 +312,37 @@ def build_willamette_case(
     dict[str, np.ndarray],
     dict[str, float],
 ]:
-    """Build the 154-COMID Willamette `Network` via `Network.from_hydrography`."""
+    """Build the 154-COMID Willamette `Network` via `Network.from_hydrography` (zero HydroDEM)."""
     _require_cached(cache_dir)
     nhd_feats = json.loads((cache_dir / "nhdflowline_tree_all.json").read_text(encoding="utf-8"))["features"]
-    by_cid: dict[int, dict[str, Any]] = {int(f["properties"]["comid"]): f["properties"] for f in nhd_feats}
+    by_cid: dict[int, dict[str, Any]] = {
+        int(f["properties"]["comid"]): strip_banned_hydrodem_fields(f["properties"]) for f in nhd_feats
+    }
+    assert_no_hydrodem_priors(by_cid.values())
+
     locs: dict[str, dict[str, Any]] = {
         str(f["id"]): f
         for f in json.loads((cache_dir / "monitoring_locations.json").read_text(encoding="utf-8"))["features"]
     }
+    vd_path = cache_dir / "vdatum_ngvd29_to_navd88.json"
+    vd_shifts: dict[str, float] = (
+        {str(k): float(v) for k, v in json.loads(vd_path.read_text(encoding="utf-8")).items()}
+        if vd_path.is_file()
+        else {}
+    )
+    rim_path = cache_dir / "usgs_3dep_bank_rim_by_comid.json"
+    rim_by_cid: dict[str, float | None] = json.loads(rim_path.read_text(encoding="utf-8")) if rim_path.is_file() else {}
+    poly_path = cache_dir / "usgs_3dhp_river_polygons.json"
+    rings_3dhp: list[list[tuple[float, float]]] = (
+        [
+            ring
+            for feat in json.loads(poly_path.read_text(encoding="utf-8"))
+            for ring in extract_rings_lonlat(feat.get("geometry"))
+        ]
+        if poly_path.is_file()
+        else []
+    )
+
     grid = pd.date_range(WINDOW_START, WINDOW_END, freq="15min")
 
     obs_q: dict[str, np.ndarray] = {}
@@ -314,39 +353,86 @@ def build_willamette_case(
         gh_m = _load_series_15min(cache_dir, sid, "00065", grid) * FT
         p = locs[sid]["properties"]
         alt_ft = float(p["altitude"]) if p.get("altitude") is not None else 0.0
-        datum = alt_ft * FT + (NGVD29_TO_NAVD88_M if p.get("vertical_datum") == "NGVD29" else 0.0)
-        obs_wse[sid] = datum + gh_m
+        v_shift = vd_shifts.get(sid, NGVD29_TO_NAVD88_M) if p.get("vertical_datum") == "NGVD29" else 0.0
+        obs_wse[sid] = alt_ft * FT + v_shift + gh_m
         nldi_site = json.loads((cache_dir / f"nldi_site_{sid}.json").read_text(encoding="utf-8"))
         site_comid[sid] = int(nldi_site["features"][0]["properties"]["comid"])
-
-    a_w, b_w, n_main_adcp, n_trib_adcp = _fit_boundary_adcp_hydraulics(cache_dir, by_cid)
-    fit_info = {
-        "width_coef_a": a_w,
-        "width_exp_b": b_w,
-        "manning_main_adcp": n_main_adcp,
-        "manning_trib_adcp": n_trib_adcp,
-    }
 
     cids = sorted(by_cid.keys())
     u_node = {c: int(round(float(by_cid[c]["fromnode"]))) for c in cids}
     v_node = {c: int(round(float(by_cid[c]["tonode"]))) for c in cids}
+    all_nodes = sorted({*u_node.values(), *v_node.values()})
     by_from = {u_node[c]: c for c in cids}
     down_cid = {c: by_from[v_node[c]] for c in cids if v_node[c] in by_from}
 
-    # Reconstruct continuous low-flow water-surface profile from NHDPlus smoothed DEM elevations
-    node_wse: dict[int, float] = {}
-    for c in cids:
-        p = by_cid[c]
-        node_wse[u_node[c]] = max(node_wse.get(u_node[c], -1e9), float(p["maxelevsmo"]) / 100.0)
-        node_wse[v_node[c]] = max(node_wse.get(v_node[c], -1e9), float(p["minelevsmo"]) / 100.0)
-    for _ in range(len(cids)):
-        for c in cids:
-            u, v = u_node[c], v_node[c]
-            min_drop = float(by_cid[c]["lengthkm"]) * 1000.0 * max(float(by_cid[c]["slope"]), 1e-5)
-            if node_wse[u] < node_wse[v] + min_drop:
-                node_wse[u] = node_wse[v] + min_drop
+    geom_by_cid: dict[int, LineString] = {}
+    poly_w_by_cid: dict[int, float] = {}
+    node_rim_samples: dict[int, list[float]] = defaultdict(list)
+    for f in nhd_feats:
+        c = int(f["properties"]["comid"])
+        raw_geom = shape(f["geometry"])
+        geom = linemerge(raw_geom) if isinstance(raw_geom, MultiLineString) else raw_geom
+        assert isinstance(geom, LineString)
+        geom_by_cid[c] = geom
+        rv = rim_by_cid.get(str(c))
+        if rv is not None and np.isfinite(rv):
+            node_rim_samples[u_node[c]].append(float(rv))
+            node_rim_samples[v_node[c]].append(float(rv))
+        if rings_3dhp:
+            pw = measure_reach_polygon_width([(float(x), float(y)) for x, y, *_ in geom.coords], rings_3dhp)
+            if np.isfinite(pw) and pw >= 35.0:
+                poly_w_by_cid[c] = float(pw)
 
-    # Smooth water-surface slope over 20 km downstream windows to estimate equilibrium channel depth H_ma
+    lens_list = [max(float(by_cid[c]["lengthkm"]) * 1000.0, 20.0) for c in cids]
+    rim_pins = {n: (float(np.median(vals)), 0.80) for n, vals in node_rim_samples.items() if vals}
+    z_rim_qp = solve_monotone_network_profile_qp(
+        all_nodes,
+        [u_node[c] for c in cids],
+        [v_node[c] for c in cids],
+        lens_list,
+        [0.0 for _ in cids],
+        [ln * 2.0e-5 for ln in lens_list],
+        rim_pins,
+        slope_weight=0.2,
+        curvature_weight=8.0,
+    )
+
+    # Calibrate terrace incision exclusively from the 8 boundary gauges and solve monotone low-flow WSE QP
+    b_incisions: list[float] = []
+    for sid in (*INFLOW_IDS, OUTLET_ID):
+        rv_b = rim_by_cid.get(str(site_comid[sid]))
+        if rv_b is not None and np.isfinite(rv_b):
+            inc_b = float(rv_b) - float(np.percentile(obs_wse[sid], 10))
+            if 0.2 <= inc_b <= 12.0:
+                b_incisions.append(inc_b)
+    med_incision_m = float(np.median(b_incisions)) if b_incisions else 4.5
+
+    node_tether_vals: dict[int, list[float]] = defaultdict(list)
+    for c in poly_w_by_cid:
+        rv = rim_by_cid.get(str(c))
+        if rv is not None and np.isfinite(rv):
+            node_tether_vals[u_node[c]].append(float(rv) - med_incision_m)
+            node_tether_vals[v_node[c]].append(float(rv) - med_incision_m)
+
+    wse_pins: dict[int, tuple[float, float]] = {
+        n: (float(np.median(vals)), 2.50) for n, vals in node_tether_vals.items() if vals
+    }
+    for sid in INFLOW_IDS:
+        wse_pins[u_node[site_comid[sid]]] = (float(np.percentile(obs_wse[sid], 10)), 0.03)
+    wse_pins[v_node[site_comid[OUTLET_ID]]] = (float(np.percentile(obs_wse[OUTLET_ID], 10)), 0.02)
+
+    node_wse = solve_monotone_network_profile_qp(
+        all_nodes,
+        [u_node[c] for c in cids],
+        [v_node[c] for c in cids],
+        lens_list,
+        [0.0 for _ in cids],
+        [ln * 2.5e-5 for ln in lens_list],
+        wse_pins,
+        slope_weight=0.15,
+        curvature_weight=12.0,
+    )
+
     smooth_slope: dict[int, float] = {}
     for c in cids:
         dist = 0.0
@@ -357,36 +443,58 @@ def build_willamette_case(
             dist += ln
             drop += node_wse[u_node[cur]] - node_wse[v_node[cur]]
             cur = down_cid.get(cur)
-        smooth_slope[c] = max(drop / max(dist, 1.0), 2.5e-5)
+        smooth_slope[c] = max(drop / max(dist, 1.0), 3.0e-5)
+
+    by_cid_adcp = {c: {**by_cid[c], "slope": smooth_slope[c]} for c in cids}
+    a_w, b_w, n_main_adcp, n_trib_adcp = _fit_boundary_adcp_hydraulics(cache_dir, by_cid_adcp)
+
+    q_p10_total = sum(float(np.percentile(obs_q[s], 10)) for s in INFLOW_IDS)
+    da_gauged = sum(float(by_cid[site_comid[s]]["divdasqkm"]) for s in INFLOW_IDS)
+    yield_p10 = q_p10_total / max(da_gauged, 1.0)
 
     reach_w: dict[int, float] = {}
     reach_z: dict[int, float] = {}
     reach_n: dict[int, float] = {}
-    reach_hma: dict[int, float] = {}
+    reach_hlow: dict[int, float] = {}
+    reach_hs: dict[int, float] = {}
+    reach_ms: dict[int, float] = {}
     for c in cids:
         qe_ma = max(float(by_cid[c]["qe_ma"]) * CFS, 2.0)
-        w0 = max(a_w * (qe_ma**b_w), 10.0)
+        da_c = max(float(by_cid[c].get("divdasqkm") or 10.0), 10.0)
+        q_low_c = max(yield_p10 * da_c, 0.35 * qe_ma)
+        w_adcp = max(a_w * (qe_ma**b_w), 10.0)
+        w0 = float(np.clip(0.88 * poly_w_by_cid[c], 0.65 * w_adcp, 1.55 * w_adcp)) if c in poly_w_by_cid else w_adcp
         is_main = qe_ma >= 150.0
         n_val = n_main_adcp if is_main else n_trib_adcp
-        z_val = 22.0 if is_main else 5.0
-        h_ma = ((n_val * qe_ma) / (w0 * np.sqrt(smooth_slope[c]))) ** 0.6
+        z_val = 2.0 if is_main else 1.5
+        sl_c = max(
+            (node_wse[u_node[c]] - node_wse[v_node[c]]) / max(float(by_cid[c]["lengthkm"]) * 1000.0, 20.0),
+            3.0e-5,
+        )
+        h_low = float(np.clip(((n_val * q_low_c) / (w0 * np.sqrt(sl_c))) ** 0.6, 0.7, 7.5))
+        h_ma = float(np.clip(((n_val * qe_ma) / (w0 * np.sqrt(sl_c))) ** 0.6, h_low + 0.55, h_low + 2.6))
+        z_wse_mid = 0.5 * (node_wse[u_node[c]] + node_wse[v_node[c]])
+        z_bed_mid = z_wse_mid - h_low
+        z_rim_mid = 0.5 * (z_rim_qp[u_node[c]] + z_rim_qp[v_node[c]])
+        hs_bench = float(np.clip(h_ma, h_low + 0.60, max(h_low + 0.80, z_rim_mid - z_bed_mid)))
+
         reach_w[c] = w0
         reach_z[c] = z_val
         reach_n[c] = n_val
-        reach_hma[c] = float(np.clip(h_ma, 0.8, 9.0))
+        reach_hlow[c] = h_low
+        reach_hs[c] = hs_bench
+        reach_ms[c] = 68.0 if is_main else 16.0
 
-    inc_hma: dict[int, float] = defaultdict(float)
+    inc_hlow: dict[int, float] = defaultdict(float)
     for c in cids:
-        inc_hma[u_node[c]] = max(inc_hma[u_node[c]], reach_hma[c])
-        inc_hma[v_node[c]] = max(inc_hma[v_node[c]], reach_hma[c])
-    node_bed = {n: node_wse[n] - inc_hma[n] for n in node_wse}
+        inc_hlow[u_node[c]] = max(inc_hlow[u_node[c]], reach_hlow[c])
+        inc_hlow[v_node[c]] = max(inc_hlow[v_node[c]], reach_hlow[c])
+    node_bed = {n: node_wse[n] - inc_hlow[n] for n in node_wse}
 
     rows_reaches: list[dict[str, Any]] = []
     for f in nhd_feats:
-        p = f["properties"]
-        c = int(p["comid"])
-        raw_geom = shape(f["geometry"])
-        geom = linemerge(raw_geom) if isinstance(raw_geom, MultiLineString) else raw_geom
+        c = int(f["properties"]["comid"])
+        p = by_cid[c]
         rows_reaches.append(
             {
                 "reach": f"comid_{c}",
@@ -400,13 +508,92 @@ def build_willamette_case(
                 "width": reach_w[c],
                 "side_slope": reach_z[c],
                 "manning": reach_n[c],
-                "geometry": geom,
+                "storage_depth": reach_hs[c],
+                "storage_slope": reach_ms[c],
+                "geometry": geom_by_cid[c],
             }
         )
     reaches_gdf = gpd.GeoDataFrame(rows_reaches, crs="EPSG:4269").to_crs("EPSG:32610")
     dz_arr = np.abs(reaches_gdf["up_bed"].to_numpy() - reaches_gdf["dn_bed"].to_numpy())
     len_arr = reaches_gdf.geometry.length.to_numpy()
     reaches_gdf["cells"] = np.maximum(1, np.maximum(np.ceil(len_arr / 400.0), np.ceil(dz_arr / 0.40)).astype(int))
+
+    # Divergence-partitioned (`divdasqkm`) ungauged valley-floor lateral runoff closed strictly across
+    # the 8 boundary gauges (Newberg outlet minus 7 upstream inflows; zero interior holdout feedback!)
+    valley_trib_sids = ("USGS-14170000", "USGS-14171000", "USGS-14173500", "USGS-14190500", "USGS-14194150")
+    trib_yield_by_sid = {s: obs_q[s] / max(float(by_cid[site_comid[s]]["divdasqkm"]), 1.0) for s in valley_trib_sids}
+    trib_pts_utm = {
+        s: gpd.GeoSeries([Point(*locs[s]["geometry"]["coordinates"])], crs="EPSG:4326").to_crs("EPSG:32610").iloc[0]
+        for s in valley_trib_sids
+    }
+    reach_centroid_utm = {int(r["comid"]): r.geometry.centroid for _, r in reaches_gdf.iterrows()}
+
+    inflow_cids = {site_comid[s] for s in INFLOW_IDS}
+    up_cids_at_node: dict[int, list[int]] = defaultdict(list)
+    dn_cids_at_node: dict[int, list[int]] = defaultdict(list)
+    for c in cids:
+        up_cids_at_node[v_node[c]].append(c)
+        dn_cids_at_node[u_node[c]].append(c)
+
+    ungauged_da_by_cid: dict[int, float] = {}
+    for c in cids:
+        if c in inflow_cids:
+            ungauged_da_by_cid[c] = 0.0
+            continue
+        ups = up_cids_at_node.get(u_node[c], [])
+        dns = dn_cids_at_node.get(u_node[c], [c])
+        da_ups = sum(float(by_cid[uc].get("divdasqkm") or 0.0) for uc in ups)
+        da_dns = sum(float(by_cid[dc].get("divdasqkm") or 0.0) for dc in dns)
+        share = float(by_cid[c].get("divdasqkm") or 0.0) / max(da_dns, 1e-6)
+        ungauged_da_by_cid[c] = max(0.0, da_dns - da_ups) * share
+
+    q_in_sum = sum((obs_q[s] for s in INFLOW_IDS), np.zeros(len(grid), dtype=np.float64))
+    net_boundary_gain_m3 = float(np.sum(obs_q[OUTLET_ID] - q_in_sum) * 900.0)
+    raw_idw_series_by_cid: dict[int, np.ndarray] = {}
+    raw_ungauged_vol_m3 = 0.0
+    for c in cids:
+        uda = ungauged_da_by_cid[c]
+        if uda < 10.0:
+            continue
+        pt_c = reach_centroid_utm[c]
+        wts = np.array([1.0 / ((pt_c.distance(trib_pts_utm[s]) + 8_000.0) ** 2) for s in valley_trib_sids])
+        wts /= np.sum(wts)
+        local_yield = sum(w * trib_yield_by_sid[s] for w, s in zip(wts, valley_trib_sids))
+        q_c = uda * local_yield
+        raw_idw_series_by_cid[c] = q_c
+        raw_ungauged_vol_m3 += float(np.sum(q_c) * 900.0)
+    valley_rainshadow_factor = float(np.clip(net_boundary_gain_m3 / max(raw_ungauged_vol_m3, 1.0), 0.25, 1.25))
+
+    fit_info = {
+        "width_coef_a": a_w,
+        "width_exp_b": b_w,
+        "manning_main_adcp": n_main_adcp,
+        "manning_trib_adcp": n_trib_adcp,
+        "3dhp_polygon_reaches": float(len(poly_w_by_cid)),
+        "3dep_boundary_median_incision_m": med_incision_m,
+        "ungauged_da_km2": float(sum(ungauged_da_by_cid.values())),
+        "boundary_rainshadow_yield_factor": valley_rainshadow_factor,
+    }
+
+    hr_mask = np.arange(0, len(grid), 4)
+    if hr_mask[-1] != len(grid) - 1:
+        hr_mask = np.append(hr_mask, len(grid) - 1)
+    src_rows: list[dict[str, Any]] = []
+    for c, q_c in raw_idw_series_by_cid.items():
+        r_name = f"comid_{c}"
+        r_len = float(reaches_gdf.loc[reaches_gdf["comid"] == c, "geometry"].iloc[0].length)
+        for idx_t in hr_mask:
+            src_rows.append(
+                {
+                    "reach": r_name,
+                    "name": f"lat_{c}",
+                    "start_m": 0.0,
+                    "end_m": r_len,
+                    "timestamp": grid[idx_t],
+                    "value": float(valley_rainshadow_factor * q_c[idx_t]),
+                }
+            )
+    source_series_df = pd.DataFrame(src_rows) if src_rows else None
 
     b_rows: list[dict[str, Any]] = []
     for sid in INFLOW_IDS:
@@ -435,10 +622,11 @@ def build_willamette_case(
         ["name", "geometry"]
     ].reset_index(drop=True)
 
-    net = hydro.Network.from_hydrography(
+    net = venant.Network.from_hydrography(
         reaches_gdf,
         min_reach_length_m=200.0,
         boundary_series=boundary_series_df,
+        source_series=source_series_df,
         gauges=eval_gauges_gdf,
         max_snap_distance_m=250.0,
     )
@@ -586,6 +774,8 @@ def render_figure(
     ax_map.spines["right"].set_visible(False)
 
     # Panels B-G: Blind interior mainstem holdouts (row-major: B/C Corvallis, D/E Albany, F/G Salem)
+    df_plot = df_ens.copy()
+    df_plot["timestamp"] = pd.to_datetime(df_plot["timestamp"], utc=True)
     panel_pairs = (("B", "C"), ("D", "E"), ("F", "G"))
     legend_handles = []
     for row_idx, (sid, site_title) in enumerate(HOLDOUT_GAUGES):
@@ -593,7 +783,7 @@ def render_figure(
         ax_q = fig.add_subplot(gs[row_idx, 1])
         ax_h = fig.add_subplot(gs[row_idx, 2])
 
-        sub_site = df_ens[df_ens["gauge"] == sid]
+        sub_site = df_plot[df_plot["gauge"] == sid]
         piv_q = sub_site.pivot(index="timestamp", columns="run_id", values="discharge_m3_s").reindex(grid)
         piv_h = sub_site.pivot(index="timestamp", columns="run_id", values="stage_m").reindex(grid)
 
@@ -672,9 +862,9 @@ def render_figure(
         legend_handles,
         [
             "USGS 15-min observed",
-            "Simulated Q (1.4× ADCP n)",
-            "Simulated WSE (1.4× ADCP n)",
-            "Metal GPU ensemble (1.0–1.6× ADCP n)",
+            "Simulated Q (1.0× blind ADCP n)",
+            "Simulated WSE (1.0× blind ADCP n)",
+            "Metal GPU ensemble (0.8–1.4× ADCP n)",
         ],
         loc="upper center",
         bbox_to_anchor=(0.52, 0.930),
@@ -701,7 +891,7 @@ def run_benchmark(
     cache_dir: Path,
     out_dir: Path,
     *,
-    backend: hydro.Backend = "auto",
+    backend: venant.Backend = "auto",
     plot_path: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -721,13 +911,13 @@ def run_benchmark(
     out_dir.mkdir(parents=True, exist_ok=True)
     net.save(out_dir / "bundle")
 
-    scales = [1.0, 1.2, 1.4, 1.6]
+    scales = [0.8, 1.0, 1.2, 1.4]
     run_ids = [f"adcp_x{s:.1f}" for s in scales]
-    baseline_run = "adcp_x1.4"
+    baseline_run = "adcp_x1.0"
     params = {"run_id": run_ids, "manning_scale": scales}
 
     t2 = time.perf_counter()
-    ens = hydro.sweep_ensemble(
+    ens = venant.sweep_ensemble(
         net,
         params,
         duration=duration,
@@ -758,7 +948,8 @@ def run_benchmark(
         all_metrics[run_id] = run_metrics
 
     case = net.to_case()
-    rel_mass_residuals = [abs(r.volume_residual) / max(r.gross_boundary_volume, 1.0) for r in ens.results]
+    # `r.volume_residual` in python/venant/_core.py:724 is already normalized by max(V_0, V_gross, 1 m^3).
+    rel_mass_residuals = [abs(float(r.volume_residual)) for r in ens.results]
     summary: dict[str, Any] = {
         "window_utc": WINDOW_ISO,
         "reaches": len(reaches_gdf),
@@ -840,7 +1031,7 @@ def main() -> None:
     if args.plot_only:
         _, reaches_gdf, gauge_points_gdf, grid, obs_q, obs_wse, _ = build_willamette_case(args.cache_dir)
         summary = json.loads((args.out_dir / "summary.json").read_text(encoding="utf-8"))
-        summary["baseline_run"] = "adcp_x1.4"
+        summary["baseline_run"] = "adcp_x1.0"
         (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         df_ens = pd.read_parquet(args.out_dir / "ensemble_hydrographs.parquet")
         render_figure(
@@ -850,8 +1041,8 @@ def main() -> None:
             grid=grid,
             obs_q=obs_q,
             obs_wse=obs_wse,
-            metrics_by_site=summary["metrics"]["adcp_x1.4"],
-            baseline_run="adcp_x1.4",
+            metrics_by_site=summary["metrics"]["adcp_x1.0"],
+            baseline_run="adcp_x1.0",
             figure_path=args.plot,
         )
     else:

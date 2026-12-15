@@ -1,6 +1,6 @@
-#include "hydro/model.hpp"
-#include "hydro/muscl.hpp"
-#include "hydro/physics.hpp"
+#include "venant/model.hpp"
+#include "venant/muscl.hpp"
+#include "venant/physics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace hydro {
+namespace venant {
 
 void set_cfl_lengths(Case& input) {
     const std::size_t count = input.cells.size();
@@ -484,4 +484,36 @@ std::string describe_flux_failure(const Case& input, const std::vector<State<dou
     return "at t=" + fmt6(time) + " s: no failing boundary or junction port identified for supplied state";
 }
 
-} // namespace hydro
+#if !defined(VENANT_HAS_METAL) || !VENANT_HAS_METAL
+bool metal_available() {
+    return false;
+}
+
+double metal_stream_triad_gbps(std::size_t) {
+    return 0.0;
+}
+
+Result solve_metal(const Case&, const Options&, const std::filesystem::path&, Scheme) {
+    throw std::runtime_error("Metal backend is unavailable in this build");
+}
+#endif
+
+#if !defined(VENANT_HAS_CUDA) || !VENANT_HAS_CUDA
+bool cuda_available() {
+    return false;
+}
+
+double cuda_stream_triad_gbps(std::size_t) {
+    return 0.0;
+}
+
+Result solve_cuda(const Case&, const Options&, Scheme) {
+    throw std::runtime_error("CUDA backend is unavailable in this build");
+}
+
+Result solve_cuda_fp64(const Case&, const Options&, Scheme) {
+    throw std::runtime_error("CUDA FP64 backend is unavailable in this build");
+}
+#endif
+
+} // namespace venant

@@ -3,7 +3,7 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hydrodynamics-benchmarks"
+name = "venant"
 version = "0.1.0"
 description = "Benchmark and preprocessing scripts for the 1D Saint-Venant river network solver"
 requires-python = ">=3.10"
@@ -29,8 +29,8 @@ tabular = [
 ]
 
 [project.scripts]
-hydro-py = "hydro.cli:main"
-hydro-mcp = "hydro.mcp:serve_stdio"
+venant = "venant.cli:main"
+venant-mcp = "venant.mcp:serve_stdio"
 
 [dependency-groups]
 dev = [
@@ -53,4 +53,7 @@ select = ["E4", "E7", "E9", "F", "W", "UP"]
 pythonpath = ["python"]
 testpaths = ["tests"]
 addopts = "-q"
-markers = ["metal: tests requiring an Apple Metal GPU device"]
+markers = [
+    "metal: tests requiring an Apple Metal GPU device",
+    "cuda: tests requiring an NVIDIA CUDA GPU device",
+]

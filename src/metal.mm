@@ -1,15 +1,15 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "hydro/model.hpp"
-#include "hydro/muscl.hpp"
+#include "venant/model.hpp"
+#include "venant/muscl.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
-namespace hydro {
+namespace venant {
 namespace {
 
 // Buffer indices and wire types match solver.metal.
@@ -182,6 +182,76 @@ void check_errors(Index errors) {
 }
 
 } // namespace
+
+bool metal_available() {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        return device != nil;
+    }
+}
+
+double metal_stream_triad_gbps(std::size_t n_floats) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device || n_floats == 0) {
+            return 0.0;
+        }
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        NSString* src = @"#include <metal_stdlib>\n"
+                         "using namespace metal;\n"
+                         "kernel void triad(device float* a [[buffer(0)]],\n"
+                         "                  device const float* b [[buffer(1)]],\n"
+                         "                  device const float* c [[buffer(2)]],\n"
+                         "                  constant uint& n [[buffer(3)]],\n"
+                         "                  uint gid [[thread_position_in_grid]]) {\n"
+                         "    if (gid < n) a[gid] = b[gid] + 3.0f * c[gid];\n"
+                         "}\n";
+        NSError* err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        if (!lib) {
+            throw std::runtime_error("Metal triad compile failed: " + error_text(err));
+        }
+        id<MTLComputePipelineState> pso = pipeline(device, lib, @"triad");
+        id<MTLBuffer> buf_a = buffer<float>(device, n_floats, @"triad_a");
+        id<MTLBuffer> buf_b = buffer<float>(device, n_floats, @"triad_b");
+        id<MTLBuffer> buf_c = buffer<float>(device, n_floats, @"triad_c");
+        auto* pa = contents<float>(buf_a);
+        auto* pb = contents<float>(buf_b);
+        auto* pc = contents<float>(buf_c);
+        for (std::size_t i = 0; i < n_floats; ++i) {
+            pa[i] = 0.0f;
+            pb[i] = 1.0f;
+            pc[i] = 2.0f;
+        }
+        const Index n32 = as_index(n_floats);
+        const NSUInteger width = 256;
+        const NSUInteger groups = groups_for(n_floats, width);
+        std::vector<double> samples;
+        for (int iter = 0; iter < 11; ++iter) {
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:buf_a offset:0 atIndex:0];
+            [enc setBuffer:buf_b offset:0 atIndex:1];
+            [enc setBuffer:buf_c offset:0 atIndex:2];
+            [enc setBytes:&n32 length:sizeof(n32) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (iter >= 2) {
+                const double dt = [cmd GPUEndTime] - [cmd GPUStartTime];
+                if (dt > 0.0) {
+                    samples.push_back((3.0 * static_cast<double>(n_floats) * sizeof(float)) / (dt * 1e9));
+                }
+            }
+        }
+        if (samples.empty()) return 0.0;
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    }
+}
 
 Result solve_metal(const Case& input, const Options& options, const std::filesystem::path& metallib,
                    Scheme scheme) {
@@ -482,4 +552,4 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
     }
 }
 
-} // namespace hydro
+} // namespace venant

@@ -58,7 +58,7 @@ if str(REPO_ROOT / "python") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import hydro  # noqa: E402 -- allow direct python3 invocation without editable install
+import venant  # noqa: E402 -- allow direct python3 invocation without editable install
 
 OGC = "https://api.waterdata.usgs.gov/ogcapi/v0/collections"
 WFS = "https://api.water.usgs.gov/geoserver/wmadata/ows"
@@ -119,7 +119,7 @@ def _fetch_json(url: str, cache_path: Path) -> dict[str, Any]:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     if cache_path.exists():
         return json.loads(cache_path.read_text(encoding="utf-8"))
-    req = urllib.request.Request(url, headers={"User-Agent": "hydro-sacramento-benchmark/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "venant-sacramento-benchmark/0.1"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         data: dict[str, Any] = json.load(resp)
     cache_path.write_text(json.dumps(data), encoding="utf-8")
@@ -538,7 +538,7 @@ def build_sacramento_delta_case(
     extra_series_dir: Path | None = None,
     extra_gauges: gpd.GeoDataFrame | None = None,
 ) -> tuple[
-    hydro.Network,
+    venant.Network,
     gpd.GeoDataFrame,
     gpd.GeoDataFrame,
     pd.DatetimeIndex,
@@ -1072,7 +1072,7 @@ def build_sacramento_delta_case(
             crs="EPSG:32610",
         )
 
-    net = hydro.Network.from_hydrography(
+    net = venant.Network.from_hydrography(
         reaches_gdf,
         min_reach_length_m=200.0,
         boundaries=wall_df,
@@ -1330,7 +1330,7 @@ def render_distributary_figure(
     w_bar = 0.27
     ax_bar.bar(x_pos - w_bar, obs_frac, width=w_bar, color="#24292f", label="USGS 15-min obs")
     ax_bar.bar(x_pos, rc_frac, width=w_bar, color="#6c8ebf", label="Steady rivercircuits prior")
-    ax_bar.bar(x_pos + w_bar, sim_frac, width=w_bar, color="#1b7f5c", label="Unsteady hydro (Metal)")
+    ax_bar.bar(x_pos + w_bar, sim_frac, width=w_bar, color="#1b7f5c", label="Unsteady venant (Metal)")
     for xi, (fo, fr, fs) in enumerate(zip(obs_frac, rc_frac, sim_frac)):
         ax_bar.text(xi - w_bar, fo + 0.9, f"{fo:.1f}", ha="center", va="bottom", fontsize=6.0, color="#24292f")
         ax_bar.text(xi, fr + 0.9, f"{fr:.1f}", ha="center", va="bottom", fontsize=6.0, color="#3b5d8f")
@@ -1445,7 +1445,7 @@ def run_sacramento_benchmark(
     cache_dir: Path,
     out_dir: Path,
     *,
-    backend: hydro.Backend = "auto",
+    backend: venant.Backend = "auto",
     plot_path: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -1472,7 +1472,7 @@ def run_sacramento_benchmark(
     params = {"run_id": run_ids, "manning_scale": scales}
 
     t2 = time.perf_counter()
-    ens = hydro.sweep_ensemble(
+    ens = venant.sweep_ensemble(
         net,
         params,
         duration=duration,

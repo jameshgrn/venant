@@ -1,0 +1,148 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct VenantCell {
+    double bed;
+    double width;
+    double side_slope;
+    double dx;
+    double manning;
+    double cfl_dx;
+    double storage_depth;
+    double storage_slope;
+} VenantCell;
+
+typedef struct VenantState {
+    double area;
+    double discharge;
+} VenantState;
+
+typedef struct VenantLinks {
+    uint32_t left;
+    uint32_t right;
+} VenantLinks;
+
+typedef struct VenantPort {
+    uint32_t cell;
+    uint32_t end;
+} VenantPort;
+
+typedef struct VenantJunction {
+    uint32_t ports[3];
+} VenantJunction;
+
+typedef struct VenantBoundary {
+    uint32_t port;
+    uint32_t kind;
+    double base;
+    double amplitude;
+    double start;
+    double duration;
+    uint32_t first_sample;
+    uint32_t sample_count;
+} VenantBoundary;
+
+typedef struct VenantBoundarySample {
+    double time;
+    double value;
+} VenantBoundarySample;
+
+typedef struct VenantLateralSource {
+    uint32_t cell;
+    uint32_t reserved;
+    double base;
+    double amplitude;
+    double start;
+    double duration;
+    double scale;
+    uint32_t first_sample;
+    uint32_t sample_count;
+} VenantLateralSource;
+
+typedef struct VenantSample {
+    double stage;
+    double discharge;
+} VenantSample;
+
+typedef struct VenantCaseView {
+    const VenantCell* cells;
+    size_t cell_count;
+    const VenantState* initial;
+    size_t initial_count;
+    const VenantLinks* links;
+    size_t link_count;
+    const VenantPort* ports;
+    size_t port_count;
+    const VenantJunction* junctions;
+    size_t junction_count;
+    const VenantBoundary* boundaries;
+    size_t boundary_count;
+    const uint32_t* gauges;
+    size_t gauge_count;
+    const VenantBoundarySample* boundary_samples;
+    size_t boundary_sample_count;
+    const VenantLateralSource* sources;
+    size_t source_count;
+} VenantCaseView;
+
+enum VenantBackend {
+    VENANT_BACKEND_METAL = 0,
+    VENANT_BACKEND_CPU_FP64 = 1,
+    VENANT_BACKEND_CPU_FP32 = 2,
+    VENANT_BACKEND_CUDA = 3,
+    VENANT_BACKEND_CUDA_FP64 = 4,
+};
+
+enum VenantScheme {
+    VENANT_SCHEME_FIRST_ORDER = 0,
+    VENANT_SCHEME_SECOND_ORDER = 1,
+};
+
+typedef struct VenantSolveOptions {
+    double duration;
+    double sample_interval;
+    double max_step;
+    double cfl;
+    uint32_t cpu_threads;
+    uint32_t batch_steps;
+    int32_t backend;
+    int32_t scheme;
+    const char* metallib_path;
+} VenantSolveOptions;
+
+typedef struct VenantStats {
+    uint64_t steps;
+    double gpu_seconds;
+    double boundary_volume;
+    double gross_boundary_volume;
+    char device[128];
+} VenantStats;
+
+int venant_backend_available(int32_t backend);
+
+int venant_sample_times(double duration, double sample_interval,
+                       size_t* out_count, double* out_times,
+                       char* err_buf, size_t err_cap);
+
+int venant_compute_cfl_lengths(size_t cell_count, VenantCell* cells,
+                              size_t link_count, const VenantLinks* links,
+                              size_t port_count, const VenantPort* ports,
+                              size_t junction_count, const VenantJunction* junctions,
+                              char* err_buf, size_t err_cap);
+
+int venant_solve(const VenantCaseView* case_view,
+                const VenantSolveOptions* options,
+                VenantSample* out_samples, size_t out_sample_capacity,
+                VenantState* out_final, size_t out_final_capacity,
+                VenantStats* out_stats,
+                char* err_buf, size_t err_cap);
+
+#ifdef __cplusplus
+}
+#endif

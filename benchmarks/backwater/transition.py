@@ -13,10 +13,10 @@ from scipy.integrate import solve_ivp
 from scipy.optimize import brentq
 
 try:
-    import hydro
+    import venant
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
-    import hydro
+    import venant
 
 
 G = 9.80665
@@ -85,7 +85,7 @@ def prepare(out, count):
     initial_stage = z + steady_profile(INFLOW[0], distance)
     case_path = out / "case.txt"
     with case_path.open("w") as case:
-        print("hydro_case 1", file=case)
+        print("venant_case 1", file=case)
         print("time", DAYS[-1] * DAY, SAMPLE_INTERVAL, 180, file=case)
         print("reaches 1", file=case)
         print("coastal", count, file=case)
@@ -211,7 +211,7 @@ def run(
     z = bed(distance)
     initial_stage = z + steady_profile(INFLOW[0], distance)
 
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "coastal",
         dx=dx,

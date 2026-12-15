@@ -1,4 +1,4 @@
-# Agent Guide (`hydro`)
+# Agent Guide (`venant`)
 
 Apple-silicon Metal + multicore CPU solver for unsteady 1D Saint-Venant open-channel flow on connected river networks.
 
@@ -23,18 +23,18 @@ uv run ruff check python tests benchmarks
 uv run ty check python tests
 ```
 
-## Python API (`python/hydro`)
+## Python API (`python/venant`)
 
 ### 1. Fit bathymetry, warm-start, inspect, and solve
 
 ```python
 import duckdb
-import hydro
+import venant
 
 # Optional: fit surveyed (station_m, elevation_m) transect to trapezoid
-sec = hydro.fit_transect(stations_m, elevations_m, stage_range=(2.0, 12.0), manning=0.028)
+sec = venant.fit_transect(stations_m, elevations_m, stage_range=(2.0, 12.0), manning=0.028)
 
-net = hydro.Network()
+net = venant.Network()
 net.add_reach("main", dx=250.0, bed=bed_z, width=sec.width_m, side_slope=sec.side_slope,
               manning=sec.manning, storage_depth=4.5, storage_slope=20.0, initial_stage=bed_z + 2.0)
 net.add_series_boundary("main", "left", "discharge", times=[0.0, 86400.0], values=[800.0, 2400.0])
@@ -71,7 +71,7 @@ Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relati
 - `source_series` (optional): `reach`, `time_s` (or `timestamp`), `value`, optional `name`, `distance_m`, `start_m`, `end_m`, `per_meter`.
 - `gauges`: `name` (or `gauge`), `reach`, `distance_m` (or `Point` `geometry` / `x`, `y` in `from_hydrography`).
 
-Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `hydro.Network.load("case_dir")`.
+Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `venant.Network.load("case_dir")`.
 
 ### 3. Single-Dispatch GPU Ensembles (`sweep_ensemble` / `solve_ensemble`)
 
@@ -79,7 +79,7 @@ Pack hundreds of parameter realizations into one GPU launch to saturate Apple Si
 
 ```python
 params = {"run_id": ["low_n", "base", "high_n"], "manning_scale": [0.85, 1.0, 1.15]}
-ens = hydro.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0, backend="metal")
+ens = venant.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0, backend="metal")
 # Query all runs at once in DuckDB:
 con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").show()
 ```
@@ -90,29 +90,29 @@ Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `mannin
 Assimilate gauge or satellite water-surface elevation (`WSE`) observations across batched `solve_ensemble` runs:
 
 ```python
-macro_edges = hydro.decompose_macro_edges(reaches_df)  # Maximal degree-2 chains between junctions/ports
+macro_edges = venant.decompose_macro_edges(reaches_df)  # Maximal degree-2 chains between junctions/ports
 
 # Project single-pass SWOT WSE into (bias, xtrk_roll) nuisance modes + roll-free orthogonal WSE:
-g_proj, y_proj, sig_proj, orth_slice = hydro.project_swath_observations(
+g_proj, y_proj, sig_proj, orth_slice = venant.project_swath_observations(
     g_pass, y_pass, sigma_orth=0.05, xtrk_m=xtrk_dist_m, sigma_bias=0.16, sigma_roll_per_10km=0.14
 )
-alpha = hydro.morozov_inflation(g_proj, y_proj, sig_proj, target_rmse=0.06, eval_mask=orth_slice)
+alpha = venant.morozov_inflation(g_proj, y_proj, sig_proj, target_rmse=0.06, eval_mask=orth_slice)
 if alpha is not None:
-    u_ens = hydro.eki_update(u_ens, g_proj, y_proj, sig_proj, alpha=alpha, svd_tol=0.0, rng=42)
+    u_ens = venant.eki_update(u_ens, g_proj, y_proj, sig_proj, alpha=alpha, svd_tol=0.0, rng=42)
 ```
 
 ## JSON CLI & MCP Server
 
 ```sh
 # Machine-readable JSON CLI:
-uv run python -m hydro schema
-uv run python -m hydro inspect path/to/bundle --duration 86400
-uv run python -m hydro warm-start path/to/bundle
-uv run python -m hydro solve path/to/bundle --duration 86400 --sample-interval 900 \
+uv run python -m venant schema
+uv run python -m venant inspect path/to/bundle --duration 86400
+uv run python -m venant warm-start path/to/bundle
+uv run python -m venant solve path/to/bundle --duration 86400 --sample-interval 900 \
   --backend metal --scheme second --output out.parquet \
   --sql "SELECT gauge, MAX(stage_m) AS peak_stage_m FROM res GROUP BY gauge"
 
-# Zero-dependency stdio MCP server (exposes hydro_schema, hydro_inspect,
-# hydro_warm_start, hydro_solve, hydro_fit_transect):
-uv run python -m hydro.mcp
+# Zero-dependency stdio MCP server (exposes venant_schema, venant_inspect,
+# venant_warm_start, venant_solve, venant_fit_transect):
+uv run python -m venant.mcp
 ```

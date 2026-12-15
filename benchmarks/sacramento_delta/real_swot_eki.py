@@ -51,8 +51,8 @@ if str(REPO_ROOT / "python") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import hydro  # noqa: E402
-from hydro._core import depth_from_total_area, total_area_from_depth  # noqa: E402
+import venant  # noqa: E402
+from venant._core import depth_from_total_area, total_area_from_depth  # noqa: E402
 from benchmarks.sacramento_delta.stage_eki import (  # noqa: E402
     EVAL_Q_IDS,
     PART_IDS,
@@ -313,7 +313,7 @@ def screen_and_bin_real_swot_nodes(
 def irregular_swot_swath_eki_update(
     u_ens: np.ndarray,
     agg_passes: pd.DataFrame,
-    results: list[hydro.Result],
+    results: list[venant.Result],
     grid: pd.DatetimeIndex,
     g_idx: dict[str, int],
     *,
@@ -349,7 +349,7 @@ def irregular_swot_swath_eki_update(
         n_nodes_p = np.maximum(grp["n_nodes"].to_numpy(dtype=np.float64), 2.0)
         sig_orth = np.sqrt(sigma_structural_bin**2 + (mad_p / np.sqrt(n_nodes_p)) ** 2)
 
-        gp, yp, sp, orth_slice = hydro.project_swath_observations(
+        gp, yp, sp, orth_slice = venant.project_swath_observations(
             sim_p,
             obs_navd_equiv,
             sig_orth,
@@ -370,17 +370,17 @@ def irregular_swot_swath_eki_update(
     orth_mask = np.concatenate(orth_masks)
 
     curr_orth_rmse = float(np.sqrt(np.mean((y_vec[orth_mask] - np.mean(g_mat[orth_mask], axis=1)) ** 2)))
-    alpha_opt = hydro.morozov_inflation(g_mat, y_vec, sig_vec, target_orth_rmse, eval_mask=orth_mask)
+    alpha_opt = venant.morozov_inflation(g_mat, y_vec, sig_vec, target_orth_rmse, eval_mask=orth_mask)
     if alpha_opt is None:
         return u_ens.copy(), curr_orth_rmse
 
-    u_next = hydro.eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, rng=seed)
+    u_next = venant.eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, rng=seed)
     return u_next, curr_orth_rmse
 
 
 def _compute_swot_orth_rmse(
     agg_passes: pd.DataFrame,
-    results: list[hydro.Result],
+    results: list[venant.Result],
     grid: pd.DatetimeIndex,
     g_idx: dict[str, int],
 ) -> float:
@@ -394,13 +394,13 @@ def _compute_swot_orth_rmse(
         sim_mean = np.mean(np.column_stack([r.stage[ti, bin_indices] for r in results]), axis=1)
         obs_v = grp["wse_egm08_m"].to_numpy(dtype=np.float64)
         xtrk_m = grp["xtrk_km"].to_numpy(dtype=np.float64) * 1000.0 if "xtrk_km" in grp.columns else None
-        gp, yp, _, orth_slice = hydro.project_swath_observations(sim_mean[:, None], obs_v, 1.0, xtrk_m=xtrk_m)
+        gp, yp, _, orth_slice = venant.project_swath_observations(sim_mean[:, None], obs_v, 1.0, xtrk_m=xtrk_m)
         sq_errs.append((gp[orth_slice, 0] - yp[orth_slice]) ** 2)
     return float(np.sqrt(np.mean(np.concatenate(sq_errs))))
 
 
 def _summarize_blind_holdouts(
-    results: list[hydro.Result],
+    results: list[venant.Result],
     agg_all: pd.DataFrame,
     grid: pd.DatetimeIndex,
     g_idx: dict[str, int],
@@ -455,8 +455,8 @@ def _build_mainstem_profile_df(
     core_rgdf: gpd.GeoDataFrame,
     swot_gauges_gdf: gpd.GeoDataFrame,
     agg_all: pd.DataFrame,
-    res_prior: list[hydro.Result],
-    res_post: list[hydro.Result],
+    res_prior: list[venant.Result],
+    res_post: list[venant.Result],
     grid: pd.DatetimeIndex,
     g_idx: dict[str, int],
 ) -> pd.DataFrame:
@@ -508,7 +508,7 @@ def _build_mainstem_profile_df(
     if int(valid.sum()) >= 3:
         xt_m = df_prof.loc[valid, "xtrk_km"].to_numpy(dtype=np.float64) * 1000.0
         diff_v = (df_prof.loc[valid, "post_mean_m"] - df_prof.loc[valid, "swot_egm08_m"]).to_numpy(dtype=np.float64)
-        _, diff_proj, _, orth_slice = hydro.project_swath_observations(
+        _, diff_proj, _, orth_slice = venant.project_swath_observations(
             np.zeros((len(diff_v), 1), dtype=np.float64),
             diff_v,
             1.0,
@@ -889,7 +889,7 @@ def run_real_swot_eki_benchmark(
     out_dir: Path,
     *,
     nodes_parquet: Path = DEFAULT_RIVER_NODES_PARQUET,
-    backend: hydro.Backend = "auto",
+    backend: venant.Backend = "auto",
     n_ensemble: int = 48,
     plot_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -918,7 +918,7 @@ def run_real_swot_eki_benchmark(
         extra_series_dir=ext_dir,
         extra_gauges=swot_gauges_gdf,
     )
-    macro_edges = hydro.decompose_macro_edges(core_sub, reach_col="comid")
+    macro_edges = venant.decompose_macro_edges(core_sub, reach_col="comid")
     cid_to_macro = {cid: m_idx for m_idx, cids in enumerate(macro_edges) for cid in cids}
 
     net_base.warm_start()
@@ -954,7 +954,7 @@ def run_real_swot_eki_benchmark(
     u_0 = u_prior_mean[:, None] + u_prior_std[:, None] * rng.standard_normal((n_params, n_ensemble))
     u_0 = u_0 - np.mean(u_0, axis=1, keepdims=True) + u_prior_mean[:, None]
 
-    def _build_member(u_vec: np.ndarray) -> hydro.Network:
+    def _build_member(u_vec: np.ndarray) -> venant.Network:
         log_k = u_vec[:n_macro]
         dz_m = 0.70 * np.tanh(u_vec[n_macro:] / 0.70)
         bed_new = base_bed.copy()
@@ -975,13 +975,13 @@ def run_real_swot_eki_benchmark(
         df_c["initial_area"] = new_area
         t_dict = dict(tables_warm)
         t_dict["cells"] = df_c
-        return hydro.Network.from_tables(**t_dict)
+        return venant.Network.from_tables(**t_dict)
 
-    def _eval_batch(u_mat: np.ndarray) -> tuple[list[hydro.Result], float, int, str]:
+    def _eval_batch(u_mat: np.ndarray) -> tuple[list[venant.Result], float, int, str]:
         t_s = time.perf_counter()
         nets = [_build_member(u_mat[:, j]) for j in range(u_mat.shape[1])]
         rids = [f"m{j:02d}" for j in range(u_mat.shape[1])]
-        ens = hydro.solve_ensemble(
+        ens = venant.solve_ensemble(
             nets,
             run_ids=rids,
             duration=timedelta(days=17),

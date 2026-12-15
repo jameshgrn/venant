@@ -14,7 +14,7 @@ import pytest
 from shapely.geometry import LineString
 import xarray as xr
 
-import hydro
+import venant
 
 
 def test_duckdb_sql_topology_and_direct_result_query() -> None:
@@ -75,7 +75,7 @@ def test_duckdb_sql_topology_and_direct_result_query() -> None:
         """
     )
 
-    net = hydro.Network.from_tables(
+    net = venant.Network.from_tables(
         cells_rel,
         reaches=reaches_rel,
         boundaries=boundaries_rel,
@@ -131,7 +131,7 @@ def test_geopandas_pandas_polars_pyarrow_xarray_interop() -> None:
         }
     )
 
-    net = hydro.Network.from_tables(
+    net = venant.Network.from_tables(
         gdf_cells,
         boundaries=df_bounds,
         gauges=pl_gauges,
@@ -189,13 +189,13 @@ def test_geopandas_pandas_polars_pyarrow_xarray_interop() -> None:
             "initial_stage": np.full(n, 2.4),
         }
     )
-    net_rb = hydro.Network.from_tables(rb_cells, boundaries=pa.Table.from_pandas(df_bounds))
+    net_rb = venant.Network.from_tables(rb_cells, boundaries=pa.Table.from_pandas(df_bounds))
     res_rb = net_rb.solve(duration=60.0, sample_interval=60.0, backend="cpu", scheme="second")
     assert res_rb.stage.shape == (2, 0)
 
 
 def test_to_tables_from_tables_round_trip() -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("a", dx=40.0, bed=0.6, width=8.0, side_slope=0.5, manning=0.03, initial_stage=2.5, cells=24)
     net.add_reach("b", dx=25.0, bed=0.3, width=14.0, side_slope=0.5, manning=0.03, initial_stage=2.5, cells=36)
     net.add_reach("c", dx=50.0, bed=0.0, width=22.0, side_slope=0.5, manning=0.03, initial_stage=2.5, cells=30)
@@ -215,7 +215,7 @@ def test_to_tables_from_tables_round_trip() -> None:
 
     tables = net.to_tables()
     assert set(tables) == {"cells", "junctions", "boundaries", "boundary_series", "gauges"}
-    rebuilt = hydro.Network.from_tables(**tables)
+    rebuilt = venant.Network.from_tables(**tables)
 
     orig_res = net.solve(duration=1800.0, sample_interval=180.0, backend="cpu", scheme="second")
     round_res = rebuilt.solve(duration=1800.0, sample_interval=180.0, backend="cpu", scheme="second")
@@ -229,29 +229,29 @@ def test_to_tables_from_tables_round_trip() -> None:
 
 def test_derived_hydraulics_and_dry_cells_and_low_level_solve() -> None:
     stations = (
-        hydro.GaugeStation(
+        venant.GaugeStation(
             name="wet",
             bed_m=1.0,
             width_m=10.0,
             side_slope=0.5,
-            location=hydro.GaugeLocation(reach="r", distance_m=25.0),
+            location=venant.GaugeLocation(reach="r", distance_m=25.0),
         ),
-        hydro.GaugeStation(
+        venant.GaugeStation(
             name="dry",
             bed_m=2.0,
             width_m=8.0,
             side_slope=0.0,
-            location=hydro.GaugeLocation(reach="r", distance_m=75.0),
+            location=venant.GaugeLocation(reach="r", distance_m=75.0),
         ),
-        hydro.GaugeStation(
+        venant.GaugeStation(
             name="near_dry",
             bed_m=1.0,
             width_m=4.0,
             side_slope=1.0,
-            location=hydro.GaugeLocation(reach="r", distance_m=125.0),
+            location=venant.GaugeLocation(reach="r", distance_m=125.0),
         ),
     )
-    res = hydro.Result(
+    res = venant.Result(
         device="cpu",
         steps=1,
         gpu_seconds=0.0,
@@ -259,7 +259,7 @@ def test_derived_hydraulics_and_dry_cells_and_low_level_solve() -> None:
         gross_boundary_volume=0.0,
         volume_residual=0.0,
         times=np.array([0.0, 10.0]),
-        stage=np.array([[3.0, 2.0, 1.0 + hydro.DRY_DEPTH * 0.5], [3.0, 1.8, 1.0]]),
+        stage=np.array([[3.0, 2.0, 1.0 + venant.DRY_DEPTH * 0.5], [3.0, 1.8, 1.0]]),
         discharge=np.array([[44.0, 1.0, 0.001], [0.0, 0.0, 0.0]]),
         final_area=np.zeros(3),
         final_discharge=np.zeros(3),
@@ -279,7 +279,7 @@ def test_derived_hydraulics_and_dry_cells_and_low_level_solve() -> None:
     assert area[0, 0] == pytest.approx(22.0)
     assert top_width[0, 0] == pytest.approx(12.0)
     assert velocity[0, 0] == pytest.approx(2.0)
-    expected_c = np.sqrt(hydro.GRAVITY * 22.0 / 12.0)
+    expected_c = np.sqrt(venant.GRAVITY * 22.0 / 12.0)
     assert froude[0, 0] == pytest.approx(2.0 / expected_c)
 
     # Dry and below-DRY_DEPTH cells must yield exactly 0 velocity & Froude without NaN or warnings.
@@ -294,13 +294,13 @@ def test_derived_hydraulics_and_dry_cells_and_low_level_solve() -> None:
     assert not np.isnan(froude).any()
 
     # Low-level solve produces stations with location=None and Arrow nulls for reach/distance_m.
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("r", dx=20.0, bed=0.0, width=5.0, side_slope=0.5, initial_stage=1.5, cells=4)
     net.add_wall("r", "left")
     net.add_wall("r", "right")
     case = net.to_case()
     case.gauges = np.array([1, 2], dtype=np.uint32)
-    low_res = hydro.solve(case, duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    low_res = venant.solve(case, duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
     assert low_res.gauge_names == ("cell_1", "cell_2")
     assert all(s.location is None for s in low_res.stations)
     low_arrow = low_res.to_arrow()
@@ -312,7 +312,7 @@ def test_derived_hydraulics_and_dry_cells_and_low_level_solve() -> None:
 
 
 def test_empty_gauges_result_exports() -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("r", dx=20.0, bed=0.0, width=5.0, initial_stage=1.5, cells=4)
     net.add_wall("r", "left")
     net.add_wall("r", "right")
@@ -352,10 +352,10 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
         "width": [10.0, 10.0, 10.0, 10.0],
         "initial_stage": [2.0, 2.0, 2.0, 2.0],
     }
-    res_ord = hydro.Network.from_tables(ordered_cells, boundaries=bounds).solve(
+    res_ord = venant.Network.from_tables(ordered_cells, boundaries=bounds).solve(
         duration=60.0, sample_interval=30.0, backend="cpu", scheme="second"
     )
-    res_shuf = hydro.Network.from_tables(shuffled_cells, boundaries=bounds).solve(
+    res_shuf = venant.Network.from_tables(shuffled_cells, boundaries=bounds).solve(
         duration=60.0, sample_interval=30.0, backend="cpu", scheme="second"
     )
     assert np.array_equal(res_ord.final_area, res_shuf.final_area)
@@ -369,11 +369,11 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
         "initial_stage": [1.0, 1.0, 1.0, 1.0],
     }
     with pytest.raises(ValueError, match="not contiguous"):
-        hydro.Network.from_tables(interleaved_cells)
+        venant.Network.from_tables(interleaved_cells)
 
     # Passing both reaches and junctions must fail.
     with pytest.raises(ValueError, match="not both"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             ordered_cells,
             reaches={"reach": ["r1"], "from_node": ["a"], "to_node": ["b"]},
             junctions={"reach_1": [], "end_1": [], "reach_2": [], "end_2": [], "reach_3": [], "end_3": []},
@@ -387,14 +387,14 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
         "width": [5.0, 5.0, 5.0, 5.0],
         "initial_stage": [1.0, 1.0, 1.0, 1.0],
     }
-    serial_net = hydro.Network.from_tables(
+    serial_net = venant.Network.from_tables(
         two_cells,
         reaches={"reach": ["r1", "r2"], "from_node": ["n0", "n_mid"], "to_node": ["n_mid", "n2"]},
         boundaries={"reach": ["r1", "r2"], "end": ["left", "right"], "kind": ["wall", "wall"]},
     )
     assert serial_net._serial_links == [("r1", "r2")]
     with pytest.raises(ValueError, match="n_mid.*degree 2"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             two_cells,
             reaches={"reach": ["r1", "r2"], "from_node": ["n0", "n2"], "to_node": ["n_mid", "n_mid"]},
             boundaries={"reach": ["r1", "r2"], "end": ["left", "left"], "kind": ["wall", "wall"]},
@@ -408,7 +408,7 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
         "width": [5.0, 5.0, 5.0, 5.0],
         "initial_stage": [1.0, 1.0, 1.0, 1.0],
     }
-    hub_net = hydro.Network.from_tables(
+    hub_net = venant.Network.from_tables(
         four_cells,
         reaches={
             "reach": ["r1", "r2", "r3", "r4"],
@@ -423,7 +423,7 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
     )
     assert len(hub_net._junctions) == 2
     with pytest.raises(ValueError, match="n_hub.*degree 4"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             four_cells,
             reaches={
                 "reach": ["r1", "r2", "r3", "r4"],
@@ -434,14 +434,14 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
 
     # Unassigned boundary port must fail immediately inside from_tables.
     with pytest.raises(ValueError, match="unassigned"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             ordered_cells,
             boundaries={"reach": ["r1"], "end": ["left"], "kind": ["wall"]},
         )
 
     # Conflicting boundary_series amplitude or kind must fail.
     with pytest.raises(ValueError, match="amplitude"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             ordered_cells,
             boundaries={
                 "reach": ["r1", "r1"],
@@ -462,7 +462,7 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
 
     # cell_index gaps must fail.
     with pytest.raises(ValueError, match="cell_index"):
-        hydro.Network.from_tables(
+        venant.Network.from_tables(
             {
                 "reach": ["r1", "r1"],
                 "cell_index": [0, 2],

@@ -14,7 +14,7 @@ a purely remote-sensing / regional-prior parameterization built on the
   4. Exact algebraic conversion `kappa = g_bf * sqrt((R_eta / L) / Q_bf)` and
      compound off-channel meander-belt dead storage (`storage_depth`, `storage_slope`
      from Williams 1986 `W_belt = 4.3 * W_90^1.12` above SWOT bar-crest stage) into
-     `hydro.Network.from_hydrography`, evaluated blind at Corvallis, Albany, and Salem
+     `venant.Network.from_hydrography`, evaluated blind at Corvallis, Albany, and Salem
      head-to-head against the in-situ USGS-ADCP-parameterized run.
 """
 
@@ -50,7 +50,7 @@ if str(REPO_ROOT / "python") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import hydro  # noqa: E402 -- allow direct python3 invocation without editable install
+import venant  # noqa: E402 -- allow direct python3 invocation without editable install
 from benchmarks.willamette.replay import (  # noqa: E402 -- reuse shared gauge & metric definitions
     ALL_GAUGE_LABELS,
     ALL_IDS,
@@ -189,7 +189,7 @@ def _require_sword_cache(cache_dir: Path) -> None:
 def build_sword_prior_case(
     cache_dir: Path,
 ) -> tuple[
-    hydro.Network,
+    venant.Network,
     gpd.GeoDataFrame,
     gpd.GeoDataFrame,
     pd.DatetimeIndex,
@@ -370,7 +370,7 @@ def build_sword_prior_case(
     w0_arr = np.maximum(0.55 * w10_arr, w10_arr - 2.0 * z_arr * (0.35 * d_low))
     d_bf_trap = (-w0_arr + np.sqrt(w0_arr**2 + 4.0 * z_arr * a_bf)) / (2.0 * z_arr)
 
-    # Exact algebraic mapping from rivercircuits regularized R_eta -> hydro friction parameter kappa:
+    # Exact algebraic mapping from rivercircuits regularized R_eta -> venant friction parameter kappa:
     # g_bf = A_bf * R_h,bf^(2/3),  kappa = g_bf * sqrt((R_eta / L) / Q_bf)
     p_bf = w0_arr + 2.0 * d_bf_trap * np.sqrt(1.0 + z_arr**2)
     g_bf = a_bf * ((a_bf / p_bf) ** (2.0 / 3.0))
@@ -463,7 +463,7 @@ def build_sword_prior_case(
         ["name", "geometry"]
     ].reset_index(drop=True)
 
-    net = hydro.Network.from_hydrography(
+    net = venant.Network.from_hydrography(
         reaches_gdf,
         min_reach_length_m=200.0,
         boundary_series=boundary_series_df,
@@ -771,7 +771,7 @@ def run_sword_benchmark(
     cache_dir: Path,
     out_dir: Path,
     *,
-    backend: hydro.Backend = "auto",
+    backend: venant.Backend = "auto",
     plot_path: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -798,7 +798,7 @@ def run_sword_benchmark(
     params = {"run_id": run_ids, "manning_scale": scales}
 
     t2 = time.perf_counter()
-    ens = hydro.sweep_ensemble(
+    ens = venant.sweep_ensemble(
         net,
         params,
         duration=duration,

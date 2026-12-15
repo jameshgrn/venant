@@ -11,13 +11,13 @@ import pyarrow as pa
 import pytest
 import xarray as xr
 
-import hydro
-from hydro._ensemble import EnsembleResult, solve_ensemble, sweep_ensemble
+import venant
+from venant._ensemble import EnsembleResult, solve_ensemble, sweep_ensemble
 
 
-def _make_junction_network() -> hydro.Network:
+def _make_junction_network() -> venant.Network:
     """Build a 3-reach network with discordant dx, series+pulse+wall boundaries, and interpolated gauges."""
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "a",
         dx=40.0,
@@ -67,8 +67,8 @@ def _make_junction_network() -> hydro.Network:
     return net
 
 
-def _make_single_reach_network(*, cells: int = 20, with_wall: bool = False) -> hydro.Network:
-    net = hydro.Network()
+def _make_single_reach_network(*, cells: int = 20, with_wall: bool = False) -> venant.Network:
+    net = venant.Network()
     net.add_reach(
         "main",
         dx=50.0,
@@ -304,7 +304,7 @@ def test_heterogeneous_ensemble_and_validation_errors() -> None:
 
     # Same gauge count but different gauge names must fail in to_xarray()
     net_renamed = _make_single_reach_network(cells=16)
-    net_renamed_2 = hydro.Network()
+    net_renamed_2 = venant.Network()
     net_renamed_2.add_reach("main", dx=50.0, bed=0.5, width=10.0, initial_stage=2.5, cells=16)
     net_renamed_2.add_pulse_boundary("main", "left", "discharge", base=8.0)
     net_renamed_2.add_pulse_boundary("main", "right", "stage", base=2.5)

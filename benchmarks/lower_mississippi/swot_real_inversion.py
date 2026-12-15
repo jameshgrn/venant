@@ -28,7 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "python"))
 
-import hydro  # noqa: E402
+import venant  # noqa: E402
 
 HOUR_S = 3_600.0
 DAY_S = 86_400.0
@@ -436,14 +436,14 @@ def build_member_network(
     f_upper_delta: float,
     f_lower_delta: float,
     sea_datum_m: float,
-) -> hydro.Network:
+) -> venant.Network:
     bed_invert, w_bottom, side_sl, manning, _ = cells_from_member(inp, h_low_knots, n_knots, width_scale)
     t_s = inp["grid_times_s"]
     q_br = inp["inflow_q"]
     sea_stage = inp["sea_msl_m"] + sea_datum_m
 
     init_stage = np.maximum(inp["cell_wse_med"], bed_invert + 5.0)
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "mississippi",
         dx=float(inp["dx_m"]),
@@ -840,7 +840,7 @@ def main() -> None:
         phys = unconstrained_to_physical(u_ens)
         h_med_members = np.empty((n_ens, N_CELLS), dtype=np.float64)
         t_w0 = time.perf_counter()
-        nets: list[hydro.Network] = []
+        nets: list[venant.Network] = []
         for j in range(n_ens):
             _, _, _, _, h_med_j = cells_from_member(
                 inp,
@@ -870,7 +870,7 @@ def main() -> None:
                 raise RuntimeError(f"member[0] failed pre-flight inspection: {errs}")
 
         t_s0 = time.perf_counter()
-        ens = hydro.solve_ensemble(
+        ens = venant.solve_ensemble(
             nets,
             duration=duration_s,
             sample_interval=HOUR_S,
@@ -911,7 +911,7 @@ def main() -> None:
         )
 
         if step < n_rounds:
-            u_ens = hydro.eki_update(
+            u_ens = venant.eki_update(
                 u_ens,
                 y_pred,
                 inp["obs_wse"],

@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "python"))
 
-import hydro  # noqa: E402
+import venant  # noqa: E402
 
 DAY_S = 86_400.0
 SEA_STAGE_M = 0.30
@@ -119,7 +119,7 @@ def build_realization(
     swot_chainages_m: np.ndarray,
     initial_area: np.ndarray | None = None,
     initial_discharge: np.ndarray | None = None,
-) -> hydro.Network:
+) -> venant.Network:
     total_len = float(tpl["total_length_m"])
     chainage = np.asarray(tpl["chainage_m"])
     dx = np.asarray(tpl["dx"])
@@ -134,7 +134,7 @@ def build_realization(
     blend_upper = np.clip((chainage - BELLE_CHASSE_CHAINAGE_M + 5_000.0) / 10_000.0, 0.0, 1.0)
     manning = base_n * (n_lower_scale + (n_upper_scale - n_lower_scale) * blend_upper)
 
-    net = hydro.Network()
+    net = venant.Network()
     if initial_area is not None and initial_discharge is not None:
         net.add_reach(
             "mississippi",
@@ -525,7 +525,7 @@ def main() -> None:
         warm_s = time.perf_counter() - t_build0
 
         t_solve0 = time.perf_counter()
-        ens = hydro.solve_ensemble(
+        ens = venant.solve_ensemble(
             nets,
             duration=duration_s,
             sample_interval=sample_interval_s,
@@ -560,7 +560,7 @@ def main() -> None:
         )
 
         if step < n_rounds:
-            u_ens = hydro.eki_update(u_ens, y_pred, y_obs, args.noise_m, alpha=alpha, svd_tol=0.02, rng=rng)
+            u_ens = venant.eki_update(u_ens, y_pred, y_obs, args.noise_m, alpha=alpha, svd_tol=0.02, rng=rng)
 
     assert prior_stage_passes is not None and post_stage_passes is not None
     args.out_dir.mkdir(parents=True, exist_ok=True)

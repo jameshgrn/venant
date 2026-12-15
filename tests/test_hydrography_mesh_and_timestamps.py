@@ -14,10 +14,10 @@ import polars as pl
 import pytest
 from shapely.geometry import LineString, Point
 
-import hydro
+import venant
 
 
-def _reach_bed_and_stage(net: hydro.Network, reach: str) -> tuple[np.ndarray, np.ndarray]:
+def _reach_bed_and_stage(net: venant.Network, reach: str) -> tuple[np.ndarray, np.ndarray]:
     idx = list(net._reaches).index(reach)
     cells = net._cells[idx]
     state = net._initial[idx]
@@ -77,7 +77,7 @@ def test_from_hydrography_geopandas_slope_conditioning_and_point_snapping() -> N
         "base": [5.0, 4.0],
     }
 
-    net = hydro.Network.from_hydrography(
+    net = venant.Network.from_hydrography(
         gdf_reaches,
         max_dx=250.0,
         outlet_bed=5.0,
@@ -118,7 +118,7 @@ def test_from_hydrography_geopandas_slope_conditioning_and_point_snapping() -> N
     # Off-network gauge beyond max_snap_distance_m fails fast with reach and distance context.
     far_gauge = gpd.GeoDataFrame({"name": ["off_river"], "geometry": [Point(350.0, 1000.0)]}, crs="EPSG:32615")
     with pytest.raises(ValueError, match="350.00 m.*max_snap_distance_m"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             gdf_reaches,
             boundaries=boundaries,
             gauges=far_gauge,
@@ -128,7 +128,7 @@ def test_from_hydrography_geopandas_slope_conditioning_and_point_snapping() -> N
     # Geographic CRS (degrees) without metric length_m must fail fast.
     geo_reaches = gdf_reaches.set_crs("EPSG:4326", allow_override=True)
     with pytest.raises(ValueError, match="geographic CRS"):
-        hydro.Network.from_hydrography(geo_reaches, boundaries=boundaries)
+        venant.Network.from_hydrography(geo_reaches, boundaries=boundaries)
 
 
 def test_from_hydrography_bed_modes_and_validation_errors() -> None:
@@ -149,13 +149,13 @@ def test_from_hydrography_bed_modes_and_validation_errors() -> None:
         "kind": ["discharge", "stage"],
         "base": [15.0, 3.6],
     }
-    net = hydro.Network.from_hydrography(reaches_up_dn, boundaries=bounds)
+    net = venant.Network.from_hydrography(reaches_up_dn, boundaries=bounds)
     assert [net._reaches["r1"].count, net._reaches["r2"].count] == [3, 4]
     net.warm_start()
     assert net.inspect() == ()
 
     # Single-reach flat bed mode with explicit cell count and no topology columns.
-    single = hydro.Network.from_hydrography(
+    single = venant.Network.from_hydrography(
         {"reach": ["canal"], "length_m": [500.0], "cells": [5], "bed": [1.0], "width": [10.0]},
         boundaries={"reach": ["canal", "canal"], "end": ["left", "right"], "kind": ["wall", "wall"]},
     )
@@ -163,17 +163,17 @@ def test_from_hydrography_bed_modes_and_validation_errors() -> None:
 
     # Validation errors: conflicting bed modes, negative slope, directed cycle, missing topology.
     with pytest.raises(ValueError, match="one bed mode"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             {"reach": ["r"], "length_m": [100.0], "width": [10.0], "bed": [0.0], "slope": [1e-4]},
             boundaries={"reach": ["r", "r"], "end": ["left", "right"], "kind": ["wall", "wall"]},
         )
     with pytest.raises(ValueError, match="non-negative"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             {"reach": ["r"], "length_m": [100.0], "width": [10.0], "slope": [-1e-4]},
             boundaries={"reach": ["r", "r"], "end": ["left", "right"], "kind": ["wall", "wall"]},
         )
     with pytest.raises(ValueError, match="cycle"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             {
                 "reach": ["a", "b"],
                 "from_node": ["n1", "n2"],
@@ -184,7 +184,7 @@ def test_from_hydrography_bed_modes_and_validation_errors() -> None:
             }
         )
     with pytest.raises(ValueError, match="topology"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             {"reach": ["a", "b"], "length_m": [100.0, 100.0], "width": [10.0, 10.0], "bed": [0.0, 0.0]}
         )
 
@@ -192,7 +192,7 @@ def test_from_hydrography_bed_modes_and_validation_errors() -> None:
 def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tmp_path: Path) -> None:
     # 1. Imperative API with nanosecond epoch, tz-aware Pandas DatetimeIndex (-06:00), and ISO strings.
     epoch_str = "2025-03-01T12:00:00.123456789Z"
-    net = hydro.Network(epoch=epoch_str)
+    net = venant.Network(epoch=epoch_str)
     net.add_reach(
         "main",
         dx=100.0,
@@ -246,14 +246,14 @@ def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tm
     assert ds_xr.attrs["epoch"] == epoch_str
 
     # Round-trip exact nanosecond epoch through to_tables/from_tables and save/load bundle.
-    re_tbl = hydro.Network.from_tables(**net.to_tables())
+    re_tbl = venant.Network.from_tables(**net.to_tables())
     assert re_tbl.epoch == net.epoch
     bundle = net.save(tmp_path / "ts_bundle")
-    re_bnd = hydro.Network.load(bundle)
+    re_bnd = venant.Network.load(bundle)
     assert re_bnd.epoch == net.epoch
 
     # Ensemble timestamps & mixed-epoch rejection.
-    ens = hydro.sweep_ensemble(
+    ens = venant.sweep_ensemble(
         net,
         {"run_id": ["low", "high"], "manning_scale": [0.9, 1.1]},
         duration=np.timedelta64(2, "h"),
@@ -268,12 +268,12 @@ def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tm
     ens_counts = con.sql("SELECT run_id, COUNT(timestamp) FROM ens GROUP BY run_id ORDER BY run_id").fetchall()
     assert ens_counts == [("high", 5), ("low", 5)]
 
-    net_no_epoch = hydro.Network()
+    net_no_epoch = venant.Network()
     net_no_epoch.add_reach("r", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=4)
     net_no_epoch.add_wall("r", "left")
     net_no_epoch.add_wall("r", "right")
     with pytest.raises(ValueError, match="same epoch"):
-        hydro.solve_ensemble([net, net_no_epoch], duration=60.0, sample_interval=30.0, backend="cpu")
+        venant.solve_ensemble([net, net_no_epoch], duration=60.0, sample_interval=30.0, backend="cpu")
 
     # 2. Automatic epoch inference in from_hydrography when USGS starts 15 min earlier than NOAA.
     b_series_rel = con.sql(
@@ -288,7 +288,7 @@ def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tm
         SELECT 'main', 'right', 'stage', TIMESTAMPTZ '2025-05-01 15:00:00Z', 2.7
         """
     )
-    auto_net = hydro.Network.from_hydrography(
+    auto_net = venant.Network.from_hydrography(
         {"reach": ["main"], "length_m": [1000.0], "slope": [2e-4], "width": [18.0]},
         max_dx=200.0,
         boundary_series=b_series_rel,
@@ -303,13 +303,13 @@ def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tm
 
     # 3. Timestamp validation errors.
     with pytest.raises(TypeError, match="epoch"):
-        hydro.Network(epoch=12345)
+        venant.Network(epoch=12345)
     with pytest.raises(ValueError, match="NaT"):
-        hydro.Network(epoch=np.datetime64("NaT", "ns"))
+        venant.Network(epoch=np.datetime64("NaT", "ns"))
     with pytest.raises(ValueError, match="no epoch"):
         net_no_epoch.warm_start(t0="2025-05-01T00:00:00Z")
     with pytest.raises(ValueError, match="exactly one of 'time_s' or 'timestamp'"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             {"reach": ["main"], "length_m": [200.0], "bed": [0.0], "width": [10.0]},
             boundaries={"reach": ["main"], "end": ["right"], "kind": ["wall"]},
             boundary_series={
@@ -374,7 +374,7 @@ def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
         "y": [4.0, 20.0, -3.0],
     }
 
-    net_raw = hydro.Network.from_hydrography(
+    net_raw = venant.Network.from_hydrography(
         reaches,
         max_dx=250.0,
         min_reach_length_m=0.0,
@@ -384,7 +384,7 @@ def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
         gauges=gauges,
         max_snap_distance_m=25.0,
     )
-    net_coal = hydro.Network.from_hydrography(
+    net_coal = venant.Network.from_hydrography(
         reaches,
         max_dx=250.0,
         min_reach_length_m=150.0,
@@ -428,7 +428,7 @@ def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
         "kind": ["discharge", "discharge", "stage", "stage"],
         "base": [15.0, 15.0, 2.5, 2.5],
     }
-    net_coupler = hydro.Network.from_hydrography(
+    net_coupler = venant.Network.from_hydrography(
         coupler_reaches,
         max_dx=200.0,
         min_reach_length_m=150.0,
@@ -438,7 +438,7 @@ def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
     assert len(net_coupler._reaches) == 5
 
     # Single short reach stays intact; negative/NaN min_reach_length_m fails fast.
-    single = hydro.Network.from_hydrography(
+    single = venant.Network.from_hydrography(
         {"reach": ["only"], "length_m": [40.0], "bed": [0.0], "width": [10.0]},
         min_reach_length_m=200.0,
         boundaries={"reach": ["only", "only"], "end": ["left", "right"], "kind": ["wall", "wall"]},
@@ -446,12 +446,12 @@ def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
     assert len(single._reaches) == 1
 
     with pytest.raises(ValueError, match="min_reach_length_m"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             {"reach": ["only"], "length_m": [40.0], "bed": [0.0], "width": [10.0]},
             min_reach_length_m=-10.0,
         )
     with pytest.raises(ValueError, match="min_reach_length_m"):
-        hydro.Network.from_hydrography(
+        venant.Network.from_hydrography(
             {"reach": ["only"], "length_m": [40.0], "bed": [0.0], "width": [10.0]},
             min_reach_length_m=float("nan"),
         )

@@ -1,4 +1,4 @@
-#include "hydro/model.hpp"
+#include "venant/model.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,11 +17,17 @@
 
 namespace {
 
-using namespace hydro;
+using namespace venant;
 using Clock = std::chrono::steady_clock;
 using Path = std::filesystem::path;
 
-enum class Backend { metal, cpu, cpu_fp32, both, all };
+enum class Backend { metal, cuda, cuda_fp64, cpu, cpu_fp32, both, all };
+
+Backend default_gpu_backend() {
+    if (venant::cuda_available()) return Backend::cuda;
+    if (venant::metal_available()) return Backend::metal;
+    return Backend::cpu;
+}
 
 struct Arguments {
     std::string_view command;
@@ -32,25 +38,24 @@ struct Arguments {
     unsigned repeats = 1;
     bool split_rejoin = false;
     Options options;
-    Path metallib = HYDRO_METALLIB;
+    Path metallib = VENANT_METALLIB;
     Path output;
     Path output_dir = "bench-results";
 };
 
 void usage(std::ostream& out) {
     out << R"(Usage:
-  hydro verify [--backend metal|cpu] [--scheme first|second] [--metallib PATH]
-  hydro run [--backend metal|cpu|cpu-fp32] [--cells N] [--output CSV] [case options]
-  hydro benchmark [--backend both|all|metal|cpu|cpu-fp32] [--cells N ...]
+  venant verify [--backend metal|cuda|cuda-fp64|cpu] [--scheme first|second] [--metallib PATH]
+  venant run [--backend metal|cuda|cuda-fp64|cpu|cpu-fp32] [--cells N] [--output CSV] [case options]
+  venant benchmark [--backend both|all|metal|cuda|cuda-fp64|cpu|cpu-fp32] [--cells N ...]
                   [--repeats N] [--output-dir DIRECTORY] [case options]
 
 Case options: --seed N --hours N --sample-seconds N --cpu-threads N
               --batch-steps N --metallib PATH --split-rejoin
               --scheme first|second
 Defaults: 72 hours, seed 1, samples every 900 seconds. Run uses 100,000 cells.
-          Benchmark uses 100,000 and 1,000,000 cells on both backends.
-          Use --backend all to include the same-precision CPU FP32 baseline.
-          Verification uses both solvers unless --backend cpu is supplied.
+          Benchmark uses 100,000 and 1,000,000 cells on GPU and CPU backends.
+          Use --backend all to include CPU FP32 (and CUDA FP64 when CUDA is active).
 )";
 }
 
@@ -87,7 +92,7 @@ Arguments parse(int argc, char** argv) {
     if (!(benchmark || run || verification)) {
         throw std::invalid_argument("unknown command " + std::string(args.command));
     }
-    args.backend = benchmark ? Backend::both : Backend::metal;
+    args.backend = benchmark ? Backend::both : default_gpu_backend();
     for (int i = 2; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--split-rejoin" && !verification) {
@@ -100,6 +105,8 @@ Arguments parse(int argc, char** argv) {
         const std::string_view value = argv[++i];
         if (flag == "--backend") {
             if (value == "metal") args.backend = Backend::metal;
+            else if (value == "cuda") args.backend = Backend::cuda;
+            else if (value == "cuda-fp64") args.backend = Backend::cuda_fp64;
             else if (value == "cpu") args.backend = Backend::cpu;
             else if (value == "cpu-fp32" && !verification) args.backend = Backend::cpu_fp32;
             else if (value == "both" && benchmark) args.backend = Backend::both;
@@ -180,6 +187,8 @@ constexpr double discharge_tolerance = 0.02;
 
 std::string_view backend_name(Backend backend) {
     if (backend == Backend::metal) return "metal";
+    if (backend == Backend::cuda) return "cuda";
+    if (backend == Backend::cuda_fp64) return "cuda-fp64";
     if (backend == Backend::cpu_fp32) return "cpu-fp32";
     return "cpu";
 }
@@ -189,6 +198,8 @@ TimedRun timed_run(const Arguments& args, const Case& input, const std::vector<d
     const auto start = Clock::now();
     Result result;
     if (backend == Backend::metal) result = solve_metal(input, args.options, args.metallib, args.scheme);
+    else if (backend == Backend::cuda) result = solve_cuda(input, args.options, args.scheme);
+    else if (backend == Backend::cuda_fp64) result = solve_cuda_fp64(input, args.options, args.scheme);
     else if (backend == Backend::cpu_fp32) result = solve_cpu_fp32(input, args.options, args.scheme);
     else result = solve_cpu(input, args.options, args.scheme);
     if (result.samples.size() != times.size() * input.gauges.size() ||
@@ -324,16 +335,18 @@ void benchmark(const Arguments& args, const std::vector<double>& times) {
                         << '\n' << std::flush;
                 return result;
             };
+            const Backend gpu_backend = venant::cuda_available() ? Backend::cuda : Backend::metal;
             if (args.backend == Backend::both || args.backend == Backend::all) {
-                const auto metal = run(Backend::metal, metal_times);
+                const auto gpu = run(gpu_backend, metal_times);
                 const auto cpu = run(Backend::cpu, cpu_times);
-                compare(cpu, metal, times, input.gauges.size(), args.options.sample_interval);
+                compare(cpu, gpu, times, input.gauges.size(), args.options.sample_interval);
                 if (args.backend == Backend::all) {
                     const auto fp32 = run(Backend::cpu_fp32, cpu_fp32_times);
                     compare(cpu, fp32, times, input.gauges.size(), args.options.sample_interval);
                 }
-            } else if (args.backend == Backend::metal) {
-                run(Backend::metal, metal_times);
+            } else if (args.backend == Backend::metal || args.backend == Backend::cuda ||
+                       args.backend == Backend::cuda_fp64) {
+                run(args.backend, metal_times);
             } else if (args.backend == Backend::cpu_fp32) {
                 run(Backend::cpu_fp32, cpu_fp32_times);
             } else {
@@ -367,8 +380,13 @@ int main(int argc, char** argv) {
     try {
         const auto args = parse(argc, argv);
         if (args.command == "verify") {
-            if (args.scheme == Scheme::second_order) verify_second_order(args.metallib, args.backend == Backend::metal);
-            else verify(args.metallib, args.backend == Backend::metal);
+            const VerifyTarget target =
+                args.backend == Backend::metal ? VerifyTarget::metal :
+                args.backend == Backend::cuda ? VerifyTarget::cuda :
+                args.backend == Backend::cuda_fp64 ? VerifyTarget::cuda_fp64 :
+                VerifyTarget::cpu_only;
+            if (args.scheme == Scheme::second_order) verify_second_order(args.metallib, target);
+            else verify(args.metallib, target);
             return 0;
         }
         const auto times = sample_times(args.options);
@@ -382,7 +400,7 @@ int main(int argc, char** argv) {
             print_run(size, backend_name(args.backend), result);
         }
     } catch (const std::exception& error) {
-        std::cerr << "hydro: " << error.what() << '\n';
+        std::cerr << "venant: " << error.what() << '\n';
         return 1;
     }
 }

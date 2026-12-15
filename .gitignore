@@ -6,3 +6,12 @@ __pycache__/
 *.pyc
 *.egg-info/
 .DS_Store
+/notes/
+/.dgov/
+/.worktrees/
+*.aux
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out

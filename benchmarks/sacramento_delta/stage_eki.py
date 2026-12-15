@@ -38,8 +38,8 @@ if str(REPO_ROOT / "python") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import hydro  # noqa: E402
-from hydro._core import depth_from_total_area, total_area_from_depth  # noqa: E402
+import venant  # noqa: E402
+from venant._core import depth_from_total_area, total_area_from_depth  # noqa: E402
 from benchmarks.sacramento_delta.sword_prior import (  # noqa: E402
     HOLDOUT_IDS,
     WINDOW_ISO,
@@ -62,7 +62,7 @@ def orthogonal_swot_eki_update(
     target_diff_rmse: float = 0.043,
     seed: int = 101,
 ) -> np.ndarray:
-    """Assimilate multi-pass WSE snapshots via `hydro` planar projection + Morozov inflation."""
+    """Assimilate multi-pass WSE snapshots via `venant` planar projection + Morozov inflation."""
     n_g, n_p, _ = sim_stage_passes.shape
     if obs_stage_passes.shape != (n_g, n_p):
         raise ValueError(f"Expected obs_stage_passes shape {(n_g, n_p)}, got {obs_stage_passes.shape}")
@@ -72,7 +72,7 @@ def orthogonal_swot_eki_update(
     sig_parts: list[np.ndarray] = []
     orth_masks: list[np.ndarray] = []
     for p_idx in range(n_p):
-        gp, yp, sp, orth_slice = hydro.project_swath_observations(
+        gp, yp, sp, orth_slice = venant.project_swath_observations(
             sim_stage_passes[:, p_idx, :],
             obs_stage_passes[:, p_idx],
             sigma_diff,
@@ -90,14 +90,14 @@ def orthogonal_swot_eki_update(
     sig_vec = np.concatenate(sig_parts)
     orth_mask = np.concatenate(orth_masks)
 
-    alpha_opt = hydro.morozov_inflation(g_mat, y_vec, sig_vec, target_diff_rmse, eval_mask=orth_mask)
+    alpha_opt = venant.morozov_inflation(g_mat, y_vec, sig_vec, target_diff_rmse, eval_mask=orth_mask)
     if alpha_opt is None:
         return u_ens.copy()
-    return hydro.eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, rng=seed)
+    return venant.eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, rng=seed)
 
 
 def _summarize_ensemble(
-    results: list[hydro.Result],
+    results: list[venant.Result],
     g_idx: dict[str, int],
     obs_q: dict[str, np.ndarray],
     obs_wse: dict[str, np.ndarray],
@@ -370,14 +370,14 @@ def run_stage_eki_benchmark(
     cache_dir: Path,
     out_dir: Path,
     *,
-    backend: hydro.Backend = "auto",
+    backend: venant.Backend = "auto",
     n_ensemble: int = 48,
     plot_path: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     net_base, rgdf_base, _, grid, obs_q, obs_wse, _ = build_sacramento_delta_case(cache_dir)
     core_sub = rgdf_base[~rgdf_base["is_shunt"]]
-    macro_edges = hydro.decompose_macro_edges(core_sub, reach_col="comid")
+    macro_edges = venant.decompose_macro_edges(core_sub, reach_col="comid")
     cid_to_macro = {cid: m_idx for m_idx, cids in enumerate(macro_edges) for cid in cids}
 
     net_base.warm_start()
@@ -411,7 +411,7 @@ def run_stage_eki_benchmark(
     u_0 = u_prior_mean[:, None] + u_prior_std[:, None] * rng.standard_normal((n_params, n_ensemble))
     u_0 = u_0 - np.mean(u_0, axis=1, keepdims=True) + u_prior_mean[:, None]
 
-    def _build_member(u_vec: np.ndarray) -> hydro.Network:
+    def _build_member(u_vec: np.ndarray) -> venant.Network:
         log_k = u_vec[:n_macro]
         dz_m = 2.0 * np.tanh(u_vec[n_macro:] / 2.0)
         bed_new = base_bed.copy()
@@ -432,13 +432,13 @@ def run_stage_eki_benchmark(
         df_c["initial_area"] = new_area
         t_dict = dict(tables_warm)
         t_dict["cells"] = df_c
-        return hydro.Network.from_tables(**t_dict)
+        return venant.Network.from_tables(**t_dict)
 
-    def _eval_batch(u_mat: np.ndarray) -> tuple[list[hydro.Result], float, int, str]:
+    def _eval_batch(u_mat: np.ndarray) -> tuple[list[venant.Result], float, int, str]:
         t_s = time.perf_counter()
         nets = [_build_member(u_mat[:, j]) for j in range(u_mat.shape[1])]
         rids = [f"m{j:02d}" for j in range(u_mat.shape[1])]
-        ens = hydro.solve_ensemble(
+        ens = venant.solve_ensemble(
             nets,
             run_ids=rids,
             duration=timedelta(days=16),

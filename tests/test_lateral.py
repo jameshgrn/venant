@@ -8,15 +8,15 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-import hydro
-from hydro.mcp import handle_mcp_message
+import venant
+from venant.mcp import handle_mcp_message
 
 
 def test_point_and_distributed_lateral_conservation_and_refinement() -> None:
-    def run_mesh(cells: int) -> tuple[hydro.Result, hydro.Result]:
+    def run_mesh(cells: int) -> tuple[venant.Result, venant.Result]:
         length = 2000.0
         dx = length / cells
-        net = hydro.Network()
+        net = venant.Network()
         net.add_reach(
             "main",
             dx=dx,
@@ -69,7 +69,7 @@ def test_point_and_distributed_lateral_conservation_and_refinement() -> None:
 def test_lateral_outflow_preserves_streamwise_velocity_and_clamps_dry_bed() -> None:
     # Closed tank starting with uniform moving water u = 0.5 m/s in a frictionless flat channel:
     # removing mass laterally should remove u * dA momentum rather than accelerating u!
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "tank",
         dx=20.0,
@@ -92,7 +92,7 @@ def test_lateral_outflow_preserves_streamwise_velocity_and_clamps_dry_bed() -> N
     assert abs(center_u - 0.5) < 1e-14
 
     # Now drain the closed still tank past complete dryness (-100 m3/s * 120 s = -12,000 m3 > initial 4,000 m3)
-    dry_tank = hydro.Network()
+    dry_tank = venant.Network()
     dry_tank.add_reach("tank", dx=20.0, bed=0.0, width=10.0, manning=0.03, initial_area=10.0, cells=20)
     dry_tank.add_wall("tank", "left")
     dry_tank.add_wall("tank", "right")
@@ -114,7 +114,7 @@ def test_lateral_outflow_preserves_streamwise_velocity_and_clamps_dry_bed() -> N
 
 
 def test_warm_start_with_lateral_inflow_and_diversion_on_loop_network() -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("up", dx=50.0, bed=np.linspace(3.0, 2.2, 16), width=20.0, manning=0.03, initial_stage=5.0)
     net.add_reach("north", dx=50.0, bed=np.linspace(2.2, 1.2, 20), width=12.0, manning=0.03, initial_stage=4.5)
     net.add_reach("south", dx=50.0, bed=np.linspace(2.2, 1.2, 20), width=12.0, manning=0.035, initial_stage=4.5)
@@ -145,7 +145,7 @@ def test_warm_start_with_lateral_inflow_and_diversion_on_loop_network() -> None:
 
 
 def test_lateral_validation_and_diagnostics() -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("r", dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0, cells=8)
     net.add_wall("r", "left")
     net.add_pulse_boundary("r", "right", "stage", base=2.0)
@@ -171,7 +171,7 @@ def test_lateral_validation_and_diagnostics() -> None:
     assert "lateral_series_coverage" in codes
 
     # Excessive withdrawal warning on shallow reach
-    shallow = hydro.Network()
+    shallow = venant.Network()
     shallow.add_reach("r", dx=25.0, bed=0.0, width=5.0, manning=0.03, initial_stage=0.05, cells=4)
     shallow.add_wall("r", "left")
     shallow.add_wall("r", "right")
@@ -181,7 +181,7 @@ def test_lateral_validation_and_diagnostics() -> None:
 
 
 def test_lateral_tabular_bundle_and_mcp_roundtrip(tmp_path: Path) -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("main", dx=40.0, bed=np.linspace(1.0, 0.0, 20), width=15.0, manning=0.028, initial_stage=3.0)
     net.add_pulse_boundary("main", "left", "discharge", base=25.0)
     net.add_pulse_boundary("main", "right", "stage", base=3.0)
@@ -200,13 +200,13 @@ def test_lateral_tabular_bundle_and_mcp_roundtrip(tmp_path: Path) -> None:
 
     tables = net.to_tables()
     assert "sources" in tables and "source_series" in tables
-    from_tbl = hydro.Network.from_tables(**tables)
+    from_tbl = venant.Network.from_tables(**tables)
 
     bundle_dir = tmp_path / "lat_bundle"
     net.save(bundle_dir)
     assert (bundle_dir / "sources.parquet").is_file()
     assert (bundle_dir / "source_series.parquet").is_file()
-    from_bundle = hydro.Network.load(bundle_dir)
+    from_bundle = venant.Network.load(bundle_dir)
 
     r_orig = net.solve(duration=360.0, sample_interval=60.0, backend="cpu", scheme="second")
     r_tbl = from_tbl.solve(duration=360.0, sample_interval=60.0, backend="cpu", scheme="second")
@@ -223,7 +223,7 @@ def test_lateral_tabular_bundle_and_mcp_roundtrip(tmp_path: Path) -> None:
             "id": 11,
             "method": "tools/call",
             "params": {
-                "name": "hydro_solve",
+                "name": "venant_solve",
                 "arguments": {
                     "bundle_dir": str(bundle_dir),
                     "duration": 360.0,
@@ -240,7 +240,7 @@ def test_lateral_tabular_bundle_and_mcp_roundtrip(tmp_path: Path) -> None:
 
 @pytest.mark.metal
 def test_lateral_ensemble_sweep_and_metal_parity() -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "main", dx=25.0, bed=np.linspace(1.5, 0.0, 48), width=16.0, side_slope=0.5, manning=0.03, initial_stage=3.2
     )
@@ -258,7 +258,7 @@ def test_lateral_ensemble_sweep_and_metal_parity() -> None:
     net.warm_start()
 
     with pytest.raises(ValueError, match="neptune_typo"):
-        hydro.sweep_ensemble(
+        venant.sweep_ensemble(
             net,
             {"source_scale:neptune_typo": [1.0]},
             duration=120.0,
@@ -266,7 +266,7 @@ def test_lateral_ensemble_sweep_and_metal_parity() -> None:
             backend="cpu",
         )
     with pytest.raises(ValueError):
-        hydro.sweep_ensemble(
+        venant.sweep_ensemble(
             net,
             {"lateral_scale": [-0.5]},
             duration=120.0,
@@ -279,13 +279,13 @@ def test_lateral_ensemble_sweep_and_metal_parity() -> None:
         "source_scale:neptune_pass": [0.0, 0.5, 1.0, 1.5],
         "lateral_scale": [1.0, 1.0, 1.0, 1.0],
     }
-    cpu_ens = hydro.sweep_ensemble(net, params, duration=600.0, sample_interval=120.0, backend="cpu", scheme="second")
+    cpu_ens = venant.sweep_ensemble(net, params, duration=600.0, sample_interval=120.0, backend="cpu", scheme="second")
     # Stronger diversion monotonically lowers downstream discharge and stage
     final_q = cpu_ens.discharge[:, -1, 0]
     assert np.all(np.diff(final_q) < -2.0)
 
     try:
-        metal_ens = hydro.sweep_ensemble(
+        metal_ens = venant.sweep_ensemble(
             net, params, duration=600.0, sample_interval=120.0, backend="metal", scheme="second"
         )
     except RuntimeError as exc:

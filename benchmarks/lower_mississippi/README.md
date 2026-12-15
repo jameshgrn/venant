@@ -47,7 +47,7 @@ uv run python -B benchmarks/lower_mississippi/survey.py "$swot" "$inputs"
 
 out="$results/checked-quarter-km"
 uv run python -B benchmarks/lower_mississippi/replay.py "$inputs" "$out" --pre-flood-fit --dx 250
-build/hydro_observed "$out/case.txt" build/hydro.metallib "$out/hydrographs.csv" second
+build/venant_observed "$out/case.txt" build/venant.metallib "$out/hydrographs.csv" second
 uv run python -B benchmarks/lower_mississippi/diagnose.py "$inputs" "$out"
 uv run python -B benchmarks/lower_mississippi/video.py "$out"
 ```

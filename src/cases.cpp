@@ -1,10 +1,10 @@
-#include "hydro/model.hpp"
+#include "venant/model.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
-namespace hydro {
+namespace venant {
 namespace {
 
 struct Reach {
@@ -121,7 +121,7 @@ Case make_network(Index cell_count, std::uint64_t seed, double duration) {
     input.boundaries.push_back({reaches.front().outlet, stage_boundary, outlet_stage,
                                 rise, 0.05 * duration, 0.30 * duration});
 
-    hydro::set_cfl_lengths(input);
+    venant::set_cfl_lengths(input);
 
     const Reach& root = reaches.front();
     const auto add_gauge = [&](Index cell) {
@@ -179,9 +179,9 @@ Case make_split_rejoin(Index cell_count, std::uint64_t seed, double duration) {
                                 endpoint(bypass_first, left_end)}});
     input.junctions.push_back({{endpoint(last, right_end), endpoint(bypass_last, right_end),
                                 endpoint(last + 1, left_end)}});
-    hydro::set_cfl_lengths(input);
+    venant::set_cfl_lengths(input);
     input.gauges.insert(input.gauges.end() - 1, {first + branch_cells / 2, bypass_first + branch_cells / 2});
     return input;
 }
 
-} // namespace hydro
+} // namespace venant

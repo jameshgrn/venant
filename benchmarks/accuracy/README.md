@@ -9,8 +9,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 
-build/hydro_accuracy reference bench-results/accuracy-reproduction
-build/hydro_accuracy race build/hydro.metallib bench-results/accuracy-reproduction
+build/venant_accuracy reference bench-results/accuracy-reproduction
+build/venant_accuracy race build/venant.metallib bench-results/accuracy-reproduction
 ```
 
 Reference generation runs the FP64 CPU solver at 2,048 and 4,096 cells per reach. This step can take several minutes. It accepts the finer reference only when the pair agrees within 1 cm of stage, 0.4% of each station's peak absolute discharge, and 60 s of arrival time. The benchmark identifies the reference fixture and FP64 sources by a build fingerprint. A fresh output directory is required when that fingerprint changes.
@@ -23,7 +23,7 @@ The sweep starts at eight cells per reach and advances through the prescribed re
 
 The higher-order path uses limited reconstruction of stage, velocity, and cross-section geometry, followed by two SSPRK2 stages and a split Manning drag update. Reconstruction falls back to the cell state near dry fronts or steep gradients. The open-port and junction closures require wet, subcritical adjacent flow. Both RK stages, boundary fluxes, and time-step selection run on Metal.
 
-`hydro_accuracy convergence` compares both schemes to an exact periodic nonlinear simple wave before shock formation and an exact Bernoulli steady flow in a smooth variable trapezoidal channel. Separate `hydro verify --scheme second` checks cover dry lake balance, Ritter wetting, and split/rejoin reversal. The hydrograph gates measure agreement at the sampled gauges. The analytical and wet/dry checks cover separate aspects of the solution. [Conservative Saint-Venant formulation](https://hess.copernicus.org/articles/23/1281/2019/hess-23-1281-2019.html) · [Hydrostatic reconstruction](https://publications.imp.fu-berlin.de/478/1/file_2004_siam.pdf)
+`venant_accuracy convergence` compares both schemes to an exact periodic nonlinear simple wave before shock formation and an exact Bernoulli steady flow in a smooth variable trapezoidal channel. Separate `venant verify --scheme second` checks cover dry lake balance, Ritter wetting, and split/rejoin reversal. The hydrograph gates measure agreement at the sampled gauges. The analytical and wet/dry checks cover separate aspects of the solution. [Conservative Saint-Venant formulation](https://hess.copernicus.org/articles/23/1281/2019/hess-23-1281-2019.html) · [Hydrostatic reconstruction](https://publications.imp.fu-berlin.de/478/1/file_2004_siam.pdf)
 
 ## M3 Max results
 

@@ -1,19 +1,42 @@
-#include "hydro/model.hpp"
-#include "hydro/muscl.hpp"
-#include "hydro/physics.hpp"
+#include "venant/model.hpp"
+#include "venant/muscl.hpp"
+#include "venant/physics.hpp"
 
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#else
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
-namespace hydro {
+namespace venant {
 namespace {
+
+unsigned default_cpu_threads() {
+    for (const char* var : {"VENANT_CPU_THREADS", "SLURM_CPUS_PER_TASK"}) {
+        if (const char* raw = std::getenv(var); raw != nullptr && *raw != '\0') {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(raw, &end, 10);
+            if (end != raw && parsed > 0 && parsed <= 4096) {
+                return static_cast<unsigned>(parsed);
+            }
+        }
+    }
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+#ifdef __APPLE__
 
 template<class Function>
 void run_tiles(std::size_t count, Function function) {
@@ -26,6 +49,124 @@ void run_tiles(std::size_t count, Function function) {
                          (*static_cast<Function*>(context))(tile);
                      });
 }
+
+#else
+
+class WorkerPool {
+public:
+    static WorkerPool& instance() {
+        static WorkerPool pool;
+        return pool;
+    }
+
+    template<class Function>
+    void dispatch(std::size_t count, Function& function) {
+        std::lock_guard<std::mutex> serial(dispatch_mutex_);
+        ensure_workers(count - 1);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            context_ = &function;
+            call_ = [](void* ctx, std::size_t tile) {
+                (*static_cast<Function*>(ctx))(tile);
+            };
+            active_workers_ = count - 1;
+            remaining_.store(count - 1, std::memory_order_relaxed);
+            ++generation_;
+        }
+        start_cv_.notify_all();
+        function(0);
+        if (remaining_.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            done_cv_.wait(lock, [&]() {
+                return remaining_.load(std::memory_order_acquire) == 0;
+            });
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+            ++generation_;
+        }
+        start_cv_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    }
+
+private:
+    WorkerPool() = default;
+
+    void ensure_workers(std::size_t needed) {
+        if (workers_.size() >= needed) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::uint64_t init_gen = generation_;
+        while (workers_.size() < needed) {
+            const std::size_t worker_id = workers_.size();
+            workers_.emplace_back([this, worker_id, init_gen]() {
+                worker_loop(worker_id, init_gen);
+            });
+        }
+    }
+
+    void worker_loop(std::size_t worker_id, std::uint64_t seen_gen) {
+        while (true) {
+            void (*fn)(void*, std::size_t) = nullptr;
+            void* ctx = nullptr;
+            bool active = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                start_cv_.wait(lock, [&]() {
+                    return stop_ || generation_ != seen_gen;
+                });
+                if (stop_) {
+                    return;
+                }
+                seen_gen = generation_;
+                if (worker_id < active_workers_) {
+                    fn = call_;
+                    ctx = context_;
+                    active = true;
+                }
+            }
+            if (active) {
+                fn(ctx, worker_id + 1);
+                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex dispatch_mutex_;
+    std::mutex mutex_;
+    std::condition_variable start_cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::thread> workers_;
+    void (*call_)(void*, std::size_t) = nullptr;
+    void* context_ = nullptr;
+    std::size_t active_workers_ = 0;
+    std::atomic<std::size_t> remaining_{0};
+    std::uint64_t generation_ = 0;
+    bool stop_ = false;
+};
+
+template<class Function>
+void run_tiles(std::size_t count, Function function) {
+    if (count == 1) {
+        function(0);
+        return;
+    }
+    WorkerPool::instance().dispatch(count, function);
+}
+
+#endif
 
 bool is_port(Index link) { return (link & port_bit) != 0; }
 
@@ -66,7 +207,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     const auto count = cells.size();
     const bool second_order = scheme == Scheme::second_order;
     const double effective_cfl = second_order ? std::min(options.cfl, 0.40) : options.cfl;
-    const auto requested = options.cpu_threads == 0 ? std::thread::hardware_concurrency() :
+    const auto requested = options.cpu_threads == 0 ? default_cpu_threads() :
                                                       options.cpu_threads;
     // Small networks run inline to keep dispatch overhead out of the time loop.
     const std::size_t tiles = std::min<std::size_t>(std::max(1u, requested),
@@ -593,4 +734,4 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     return solve(input, options, scheme, cells, std::move(initial), boundaries, samples, sources);
 }
 
-} // namespace hydro
+} // namespace venant
