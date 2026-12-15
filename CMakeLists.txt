@@ -47,6 +47,7 @@ find_package(Threads REQUIRED)
 set(venant_runtime_sources
     src/model.cpp
     src/cases.cpp
+    src/adjoint.cpp
     src/cpu.cpp
 )
 if(VENANT_HAS_METAL)

@@ -1,4 +1,4 @@
-#include "venant/model.hpp"
+#include "venant/adjoint.hpp"
 #include "venant/muscl.hpp"
 #include "venant/physics.hpp"
 
@@ -649,6 +649,14 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 accumulate_volumes(state_dt);
             }
 
+            if (auto* trace = options.trace) {
+                if (trace->steps.size() % Trajectory::window == 0) {
+                    auto& checkpoint = trace->checkpoints.emplace_back();
+                    checkpoint.reserve(count);
+                    for (auto u : current) checkpoint.push_back({u.area, u.discharge});
+                }
+                trace->steps.push_back({time, dt, dt == remaining ? frame : 0});
+            }
             time = dt == remaining ? target : time + dt;
             ++output.steps;
             current.swap(next);

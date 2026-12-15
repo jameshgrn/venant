@@ -141,6 +141,19 @@ int venant_warm_start(const VenantCell* cells, size_t count, int from_end,
                       double stage, double q_left, double q_right, const double* q,
                       double* stages, double* far_stage, char* err_buf, size_t err_cap);
 
+// The caller owns the retained trajectory until venant_release_trajectory.
+// All output gradients use the input table order.
+int venant_record(void** trajectory, const VenantCaseView* case_view,
+                  const VenantSolveOptions* options,
+                  VenantSample* out_samples, size_t out_sample_capacity,
+                  VenantState* out_final, size_t out_final_capacity,
+                  VenantStats* out_stats, char* err_buf, size_t err_cap);
+void venant_release_trajectory(void* trajectory);
+int venant_pullback(const void* trajectory, const double* stage, const double* discharge,
+                    const double* final_area, const double* final_discharge,
+                    VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
+                    double* source_bases, double* source_scales, char* err_buf, size_t err_cap);
+
 int venant_solve(const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,

@@ -20,6 +20,8 @@ struct Case {
     std::vector<LateralSource<double>> sources;
 };
 
+struct Trajectory;
+
 struct Options {
     double duration = 72.0 * 3600.0;
     double sample_interval = 900.0;
@@ -27,6 +29,7 @@ struct Options {
     double cfl = 0.45;
     unsigned cpu_threads = 0;
     unsigned batch_steps = 0;
+    Trajectory* trace = nullptr;
 };
 
 struct Sample {

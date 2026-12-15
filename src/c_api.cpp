@@ -1,5 +1,6 @@
 #include "venant/c_api.h"
-#include "venant/model.hpp"
+#include "venant/adjoint.hpp"
+#include <memory>
 
 #include <algorithm>
 #include <cstring>
@@ -176,7 +177,7 @@ int venant_cuda_device_count() {
 #endif
 }
 
-int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
+static int dispatch_solve(void** retained, size_t members, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
@@ -231,6 +232,15 @@ int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
         opts.cpu_threads = options->cpu_threads;
         opts.batch_steps = options->batch_steps;
 
+        std::unique_ptr<venant::Trajectory> trajectory;
+        if (retained) {
+            if (options->backend != VENANT_BACKEND_CPU_FP64 && options->backend != VENANT_BACKEND_CPU_FP32)
+                throw std::invalid_argument("trajectory recording unavailable on this device");
+            trajectory = std::make_unique<venant::Trajectory>();
+            trajectory->options = opts;
+            trajectory->scheme = scheme;
+            opts.trace = trajectory.get();
+        }
         venant::validate(input, opts);
         const auto times = venant::sample_times(opts);
         if (!input.gauges.empty() &&
@@ -295,6 +305,10 @@ int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
             std::memcpy(out_stats->device, result.device.data(), dev_len);
         }
         out_stats->device[dev_len] = '\0';
+        if (trajectory) {
+            trajectory->input = std::move(input);
+            *retained = trajectory.release();
+        }
     });
 }
 
@@ -308,5 +322,54 @@ int venant_warm_start(const VenantCell* cells, size_t count, int from_end,
         std::vector<venant::Cell<double>> reach;
         copy_array(reach, cells, count, "cells");
         *far_stage = venant::integrate_gvf(reach, from_end == 1, stage, q_left, q_right, q, stages);
+    });
+}
+
+int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
+                const VenantSolveOptions* options,
+                VenantSample* out_samples, size_t out_sample_capacity,
+                VenantState* out_final, size_t out_final_capacity,
+                VenantStats* out_stats,
+                char* err_buf, size_t err_cap) {
+    return dispatch_solve(nullptr, members, case_view, options, out_samples, out_sample_capacity,
+                          out_final, out_final_capacity, out_stats, err_buf, err_cap);
+}
+
+int venant_record(void** trajectory, const VenantCaseView* case_view,
+                const VenantSolveOptions* options,
+                VenantSample* out_samples, size_t out_sample_capacity,
+                VenantState* out_final, size_t out_final_capacity,
+                VenantStats* out_stats,
+                char* err_buf, size_t err_cap) {
+    if (!trajectory) {
+        write_error(err_buf, err_cap, "missing trajectory output");
+        return 1;
+    }
+    *trajectory = nullptr;
+    return dispatch_solve(trajectory, 1, case_view, options, out_samples, out_sample_capacity,
+                          out_final, out_final_capacity, out_stats, err_buf, err_cap);
+}
+
+void venant_release_trajectory(void* trajectory) {
+    delete static_cast<venant::Trajectory*>(trajectory);
+}
+
+int venant_pullback(const void* trajectory, const double* stage, const double* discharge,
+                    const double* final_area, const double* final_discharge,
+                    VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
+                    double* source_bases, double* source_scales, char* err_buf, size_t err_cap) {
+    return guarded_call(err_buf, err_cap, [&] {
+        if (!trajectory || !cells || !initial) throw std::invalid_argument("missing adjoint buffers");
+        const auto& tape = *static_cast<const venant::Trajectory*>(trajectory);
+        if ((!tape.input.boundaries.empty() && !boundaries) || (!tape.input.boundary_samples.empty() && !samples)
+            || (!tape.input.sources.empty() && (!source_bases || !source_scales)))
+            throw std::invalid_argument("missing forcing gradient buffers");
+        const auto g = venant::pullback(tape, stage, discharge, final_area, final_discharge);
+        std::memcpy(cells, g.cells.data(), g.cells.size() * sizeof(VenantCell));
+        std::memcpy(initial, g.initial.data(), g.initial.size() * sizeof(VenantState));
+        std::copy(g.boundaries.begin(), g.boundaries.end(), boundaries);
+        std::copy(g.samples.begin(), g.samples.end(), samples);
+        std::copy(g.bases.begin(), g.bases.end(), source_bases);
+        std::copy(g.scales.begin(), g.scales.end(), source_scales);
     });
 }

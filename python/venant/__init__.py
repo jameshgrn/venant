@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from ._adjoint import VJPResult, case_value_and_grad, case_vjp, value_and_grad, network_vjp
 from ._bundle import load_network, save_network, schema_spec
 from ._core import (
     AUTO_METAL_MIN_CELLS,
@@ -49,6 +50,10 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 __all__ = [
+    "VJPResult",
+    "case_value_and_grad",
+    "case_vjp",
+    "value_and_grad",
     "AUTO_METAL_MIN_CELLS",
     "BOUNDARY_DTYPE",
     "BOUNDARY_SAMPLE_DTYPE",
@@ -917,6 +922,13 @@ class Network:
             batch_steps=batch_steps,
             metallib=metallib,
         )
+        return self._interpolate_result(case, raw)
+
+    def vjp(self, **options: Any) -> VJPResult:
+        """Pull gauge and final-state cotangents back to the assembled case."""
+        return network_vjp(self, **options)
+
+    def _interpolate_result(self, case: Case, raw: Result) -> Result:
         stations = tuple(
             GaugeStation(
                 name=g.name,

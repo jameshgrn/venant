@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -304,6 +304,12 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     lib.venant_sweep_ensemble.restype = ctypes.c_int
     lib.venant_cuda_device_count.argtypes = []
     lib.venant_cuda_device_count.restype = ctypes.c_int
+    lib.venant_record.argtypes = [ctypes.POINTER(ctypes.c_void_p), *lib.venant_solve.argtypes]
+    lib.venant_record.restype = ctypes.c_int
+    lib.venant_pullback.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_char_p, ctypes.c_size_t]
+    lib.venant_pullback.restype = ctypes.c_int
+    lib.venant_release_trajectory.argtypes = [ctypes.c_void_p]
+    lib.venant_release_trajectory.restype = None
     return lib
 
 
@@ -659,9 +665,21 @@ def solve(
     batch_steps: int = 0,
     metallib: str | Path | None = None,
     _members: int = 0,
+    _trajectory: ctypes.c_void_p | None = None,
 ) -> Result:
     """Solve a prepared `Case` in memory via `libvenant_c`."""
     global _METAL_DEVICE_UNAVAILABLE
+    # Project small signed perturbations about an exactly dry state before
+    # validation and volume accounting. Never modify the caller's case.
+    if len(case.initial) == len(case.cells) and np.any(case.initial["area"] < 0):
+        c = case.cells
+        dry = total_area_from_depth(
+            np.full(len(c), DRY_DEPTH), c["width"], c["side_slope"], c["storage_depth"], c["storage_slope"]
+        )
+        initial = case.initial.copy()
+        mask = (initial["area"] < 0) & (initial["area"] >= -dry) & (initial["discharge"] == 0)
+        initial["area"][mask] = 0.0
+        case = replace(case, initial=initial)
     cell_count = len(case.cells)
     effective_backend = resolve_backend(
         backend,
@@ -699,8 +717,12 @@ def solve(
     err_buf = ctypes.create_string_buffer(_ERR_BUF_CAP)
 
     dispatch = lib.venant_sweep_ensemble if _members else lib.venant_solve
+    extra: list[Any] = [_members] if _members else []
+    if _trajectory is not None:
+        dispatch = lib.venant_record
+        extra = [ctypes.byref(_trajectory)]
     status = dispatch(
-        *([_members] if _members else []),
+        *extra,
         ctypes.byref(case_view),
         ctypes.byref(options),
         _data_ptr(samples_buf),
@@ -720,7 +742,8 @@ def solve(
     ):
         _METAL_DEVICE_UNAVAILABLE = True
         options.backend = BACKENDS["cpu"]
-        status = lib.venant_solve(
+        status = dispatch(
+            *extra,
             ctypes.byref(case_view),
             ctypes.byref(options),
             _data_ptr(samples_buf),
