@@ -10,7 +10,9 @@ import pytest
 
 def test_decompose_macro_edges_polymorphic_tables_loops_and_cycles() -> None:
     assert venant.decompose_macro_edges({"reach": [], "from_node": [], "to_node": []}) == []
-    assert venant.decompose_macro_edges(pd.DataFrame(columns=["comid", "from_node", "to_node"]), reach_col="comid") == []
+    assert (
+        venant.decompose_macro_edges(pd.DataFrame(columns=["comid", "from_node", "to_node"]), reach_col="comid") == []
+    )
 
     # Source 1 -> 2 -> split 3 -> upper branch (3->4->6) & lower branch (3->5->6) -> sink 7
     rows_dict = {

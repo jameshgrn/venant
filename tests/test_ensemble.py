@@ -411,7 +411,7 @@ def test_cuda_shard_order_and_mass() -> None:
             net, {"inflow_scale": scales}, duration=120, max_step=0.7, sample_interval=60, backend="cuda-fp64"
         )
     except RuntimeError as exc:
-        if "no CUDA device" in str(exc) or "CUDA backend is unavailable" in str(exc):
+        if "no CUDA device" in str(exc) or "unavailable" in str(exc):
             cast(Any, pytest.skip)("no CUDA device available")
         raise
     from venant._core import _get_library

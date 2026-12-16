@@ -349,8 +349,17 @@ def _integrate_reach(
     far = ctypes.c_double()
     err = ctypes.create_string_buffer(512)
     status = _get_library().venant_warm_start(
-        _data_ptr(cells), len(cells), from_end, z_port, q_left, q_left + float(np.sum(r_qlat)),
-        _data_ptr(q), _data_ptr(stages), ctypes.byref(far), err, len(err),
+        _data_ptr(cells),
+        len(cells),
+        from_end,
+        z_port,
+        q_left,
+        q_left + float(np.sum(r_qlat)),
+        _data_ptr(q),
+        _data_ptr(stages),
+        ctypes.byref(far),
+        err,
+        len(err),
     )
     _check_status(status, err)
     return stages, far.value

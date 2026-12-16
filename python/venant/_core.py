@@ -307,7 +307,11 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     lib.venant_select_cuda_device.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
     lib.venant_select_cuda_device.restype = ctypes.c_int
     lib.venant_partition_trace.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
     ]
     lib.venant_partition_trace.restype = ctypes.c_int
     lib.venant_record.argtypes = [ctypes.POINTER(ctypes.c_void_p), *lib.venant_solve.argtypes]
