@@ -141,7 +141,12 @@ def schema_spec() -> dict[str, Any]:
             "open_port_rules": {
                 "wet_depth_min_m": DRY_DEPTH,
                 "froude_limit": 1.0,
-                "rule": f"Open stage/discharge ports must stay wet (depth > {DRY_DEPTH} m) and subcritical (Fr < 1).",
+                "rule": (
+                    f"Wet, subcritical ports (depth > {DRY_DEPTH} m and Fr < 1) use outgoing characteristics "
+                    "when admissible. Supercritical outflow uses the interior state. Dry and transcritical "
+                    "ports use bounded inflow or a Riemann flux. Inspection flags dry and supercritical "
+                    "initial states as warnings."
+                ),
             },
             "topology": (
                 "Every reach 'left' and 'right' endpoint must be assigned to a boundary, "

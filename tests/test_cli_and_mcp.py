@@ -251,7 +251,8 @@ def test_cli_json_errors(
     assert err_args["ok"] is False
     assert err_args["error_type"] == "ValueError"
 
-    # Supercritical port condition should emit structured JSON error and non-zero exit code.
+
+def test_cli_supercritical_ports(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     supercritical = venant.Network()
     supercritical.add_reach(
         "steep",
@@ -269,18 +270,19 @@ def test_cli_json_errors(
     save_network(supercritical, super_dir)
 
     code_super = cli_main(["solve", str(super_dir), "--duration", "60", "--sample-interval", "30", "--backend", "cpu"])
-    assert code_super in (1, 2)
-    err_super = json.loads(capsys.readouterr().out)
-    assert err_super["ok"] is False
-    assert err_super["error_type"] in ("ValueError", "RuntimeError")
+    assert code_super == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is True
+    assert result["steps"] > 0
+    assert result["volume_residual"] < 1e-10
 
-    # Supercritical open-port inspection should return exit code 1 with structured diagnostics.
-    code_inspect_err = cli_main(["inspect", str(super_dir)])
-    inspect_err_out = json.loads(capsys.readouterr().out)
-    assert code_inspect_err == 1
-    assert inspect_err_out["ok"] is False
-    assert inspect_err_out["error_count"] >= 1
-    assert len(inspect_err_out["diagnostics"]) >= 1
+    assert cli_main(["inspect", str(super_dir)]) == 0
+    inspection = json.loads(capsys.readouterr().out)
+    assert inspection["ok"] is True
+    assert inspection["error_count"] == 0
+    assert inspection["warning_count"] == 2
+    assert all(d["code"] == "supercritical_open_port" for d in inspection["diagnostics"])
+    assert "supercritical outflow" in schema_spec()["conventions"]["open_port_rules"]["rule"].lower()
 
 
 def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
