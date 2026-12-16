@@ -611,6 +611,9 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         id<MTLCommandQueue> queue = [device newCommandQueue];
         NSError* error = nil;
         auto path = [NSString stringWithUTF8String:tr.library.c_str()];
+        if (!path || [path length] == 0) {
+            throw std::runtime_error("Metal pullback setup failed: invalid metallib path");
+        }
         auto library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
         if (!library || !queue) throw std::runtime_error("Metal pullback setup failed: "+error_text(error));
         id<MTLComputePipelineState> pipes[] = {

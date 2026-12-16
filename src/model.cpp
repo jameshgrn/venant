@@ -258,8 +258,8 @@ std::string describe_adjacent_failure(Cell<T> cell, State<T> st, Port port) {
                " m)";
     }
     const T a_conv = conveyance_area(cell, w.h);
-    const T top_width = cell.width + T(2) * cell.side_slope * w.h;
-    const T c = detail::sqrt(detail::gravity<T>() * a_conv / top_width);
+    const T c = detail::wave_speed(a_conv, cell.width, cell.side_slope,
+                                   cell.storage_depth, cell.storage_slope, w.h, w.u);
     const T absu = detail::fabs(w.u);
     if (!std::isfinite(c) || !std::isfinite(w.u) || !(absu < c)) {
         const double fr = c > T(0) ? static_cast<double>(absu / c) :
@@ -442,17 +442,20 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
             const T base1 = sig1 * s1.discharge;
             const T base2 = sig2 * s2.discharge;
             const T base3 = sig3 * s3.discharge;
-            const T shift1 = (base1 + base2 + base3 - k2 * diff2 - k3 * diff3) / (k1 + k2 + k3);
-            const T h_ports[3]{w1.h + shift1, w2.h + shift1 + diff2, w3.h + shift1 + diff3};
-            for (int k = 0; k < 3; ++k) {
-                if (!(h_ports[k] > detail::dry_depth<T>())) {
-                    if (!details.empty()) {
-                        details += "; ";
+            const T k_sum = k1 + k2 + k3;
+            if (k_sum > T(0)) {
+                const T shift1 = (base1 + base2 + base3 - k2 * diff2 - k3 * diff3) / k_sum;
+                const T h_ports[3]{w1.h + shift1, w2.h + shift1 + diff2, w3.h + shift1 + diff3};
+                for (int k = 0; k < 3; ++k) {
+                    if (!(h_ports[k] > detail::dry_depth<T>())) {
+                        if (!details.empty()) {
+                            details += "; ";
+                        }
+                        details += "port " + std::to_string(junction.ports[k]) + " (cell " +
+                                   std::to_string(ports_arr[k].cell) + " " + end_label(ports_arr[k].end) +
+                                   ") common-stage depth=" + fmt6(static_cast<double>(h_ports[k])) +
+                                   " m <= 1e-5 m (bed=" + fmt6(static_cast<double>(cells_arr[k].bed)) + " m)";
                     }
-                    details += "port " + std::to_string(junction.ports[k]) + " (cell " +
-                               std::to_string(ports_arr[k].cell) + " " + end_label(ports_arr[k].end) +
-                               ") common-stage depth=" + fmt6(static_cast<double>(h_ports[k])) +
-                               " m <= 1e-5 m (bed=" + fmt6(static_cast<double>(cells_arr[k].bed)) + " m)";
                 }
             }
         }
@@ -528,7 +531,10 @@ struct Section {
 
     Section(const Cell<double>& cell, double flow)
         : c(cell), q(std::abs(flow)), perimeter_slope(2 * std::hypot(1., c.side_slope)) {
-        if (!(c.width > 0 && c.side_slope >= 0 && c.dx > 0 && c.manning >= 0 && std::isfinite(q))) {
+        if (!(std::isfinite(c.bed) && std::isfinite(c.width) && c.width > 0 &&
+              std::isfinite(c.side_slope) && c.side_slope >= 0 &&
+              std::isfinite(c.dx) && c.dx > 0 &&
+              std::isfinite(c.manning) && c.manning >= 0 && std::isfinite(q))) {
             throw std::invalid_argument("invalid section or discharge in warm start");
         }
         // Rectangular critical depth is an upper bound for a trapezoid.
@@ -603,6 +609,9 @@ double gvf_step(const Section& prev, const Section& next, double z, double ds, b
 
 double integrate_gvf(const std::vector<Cell<double>>& cells, bool from_right, double stage,
                      double q_left, double q_right, const double* q, double* stages) {
+    if (!std::isfinite(stage) || !std::isfinite(q_left) || !std::isfinite(q_right)) {
+        throw std::invalid_argument("nonfinite stage or endpoint discharge in warm start");
+    }
     const auto n = cells.size();
     const auto index = [&](size_t k) { return from_right ? n - 1 - k : k; };
     const auto flow = [&](size_t k) { return k == n ? (from_right ? q_left : q_right) : q[index(k)]; };

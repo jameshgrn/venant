@@ -37,6 +37,7 @@ VENANT_HD inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq
     T d0 = T(0);
     T c_stage1 = T(0);
     if (u0.area > dry_a) {
+        theta = T(0.5);
         const T h0 = depth(cell, u0.area);
         c_stage1 = detail::manning_coeff(cell, h0);
         if (u0.discharge != T(0)) {
@@ -97,29 +98,47 @@ VENANT_HD inline T limited_slope(T from_left, T to_right, T left_dx, T right_dx)
     return T(0);
 }
 
-// Bias stationary-variable slopes toward the smaller adjacent change.
-// Unlike the geometric limiter these slopes transport the departures
-// from a constant total head and discharge through a throat.
+// At a plateau-to-slope kink use the Clarke midpoint subgradient, matching CPU ad::Var.
 template<class T>
-VENANT_HD inline T equilibrium_slope(T a, T b, T dl, T dr) {
-    if (dl == T(0) || dr == T(0)) return limited_slope(a,b,dl,dr);
-    const T l = a / dl, r = b / dr;
-    if (l * r <= T(0)) return T(0);
-    return (l*r)*(l+r)/(l*l+r*r);
+VENANT_HD inline tangent::Dual<T> limited_slope(
+        tangent::Dual<T> a, tangent::Dual<T> b, tangent::Dual<T> dxl, tangent::Dual<T> dxr) {
+    using D = tangent::Dual<T>;
+    if (dxl.v == T(0)) return dxr.v == T(0) ? D{} : b / dxr;
+    if (dxr.v == T(0)) return a / dxl;
+    const T tol = sizeof(T) == 4 ? T(5e-7) : T(1e-13);
+    const T scale = detail::larger(detail::fabs(a.v), detail::fabs(b.v));
+    const bool flat_l = detail::fabs(a.v) <= tol * scale;
+    const bool flat_r = detail::fabs(b.v) <= tol * scale;
+    if (flat_l != flat_r) {
+        const T val = limited_slope(a.v, b.v, dxl.v, dxr.v);
+        return flat_l ? D{val, a.d / dxl.v} : D{val, b.d / dxr.v};
+    }
+    if (flat_l || a.v * b.v <= T(0)) return D{limited_slope(a.v, b.v, dxl.v, dxr.v)};
+    const D centered = (a + b) / (dxl + dxr);
+    return a.v > T(0) ? detail::smaller(centered, D(T(2)) * detail::smaller(a / dxl, b / dxr))
+                      : detail::larger(centered, D(T(2)) * detail::larger(a / dxl, b / dxr));
 }
 
-// A C1-smooth Sweby-TVD slope limiter for rough channels: clips opposite-sign
-// extrema to zero (preventing bore/crest overshoots) with quadratic tangency
-// across l = 0 and r = 0 while preserving 2nd-order smooth accuracy.
+// Globally C1-smooth Sweby-TVD slope limiter: clips opposite-sign extrema to
+// zero with quadratic tangency across l = 0 and r = 0 while preserving 2nd-order
+// smooth accuracy. A precision-scaled floor suppresses roundoff-noise tangents
+// on flat states, and rescaling by s avoids FP32 4th/5th-power underflow/overflow.
 template<class T>
-VENANT_HD inline T hydraulic_slope(T a, T b, T dl, T dr, T scale, T manning) {
-    if (dl == T(0) || dr == T(0) || manning == T(0)) return limited_slope(a,b,dl,dr);
-    const T l = a/dl, r = b/dr;
-    const T lr = l * r;
-    if (lr <= T(0)) return T(0);
-    const T eps = T(1e-4)*scale/(dl+dr);
-    const T denom = l*l + r*r + eps*eps;
-    return (T(2) * (lr * lr) * (l + r)) / (denom * denom);
+VENANT_HD inline T hydraulic_slope(T a, T b, T dl, T dr, T scale) {
+    if (dl == T(0) || dr == T(0)) return limited_slope(a, b, dl, dr);
+    const T l = a / dl, r = b / dr;
+    if (l * r <= T(0)) return T(0);
+    using S = typename detail::AdTraits<T>::scalar;
+    const T eps = T(1e-6) * scale / (dl + dr);
+    const S s = detail::larger(
+        detail::larger(detail::fabs(detail::AdTraits<T>::value(l)),
+                       detail::fabs(detail::AdTraits<T>::value(r))),
+        detail::AdTraits<T>::value(eps));
+    if (!(s > S(0))) return T(0);
+    const T inv_s = T(1) / T(s);
+    const T ln = l * inv_s, rn = r * inv_s, en = eps * inv_s;
+    const T t = (ln * rn) / (ln * ln + rn * rn + en * en);
+    return T(2) * (t * t) * (l + r);
 }
 
 template<class T> struct Slopes {
@@ -171,8 +190,8 @@ template<class T> VENANT_HD inline State<T> face_state(ReconstructedFace<T> face
 
 template<class T>
 VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> state,
-                                              bool has_left, Cell<T> left, State<T> left_state,
-                                              bool has_right, Cell<T> right, State<T> right_state,
+                                              bool has_left, Cell<T> left, State<T>,
+                                              bool has_right, Cell<T> right, State<T>,
                                               detail::Water<T> water, detail::Water<T> wl, detail::Water<T> wr) {
     const ReconstructedFace<T> center{cell.bed, cell.width, cell.side_slope,
                                       water.h, water.u, T(0),
@@ -185,66 +204,18 @@ VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> 
     const T dxr = has_right ? T(0.5) * (right.dx + cell.dx) : T(0);
     const T bed_left = cell.bed - left.bed;
     const T bed_right = right.bed - cell.bed;
-    Slopes<T> slopes{
+    const Slopes<T> slopes{
         limited_slope(bed_left, bed_right, dxl, dxr),
         limited_slope(cell.width - left.width, right.width - cell.width, dxl, dxr),
         limited_slope(cell.side_slope - left.side_slope,
                       right.side_slope - cell.side_slope, dxl, dxr),
         hydraulic_slope(bed_left + (water.h - wl.h), bed_right + (wr.h - water.h),
-                        dxl, dxr, water.h, cell.manning),
+                        dxl, dxr, water.h),
         hydraulic_slope(water.u - wl.u, wr.u - water.u, dxl, dxr,
-                        detail::sqrt(detail::gravity<T>()*water.h), cell.manning),
+                        detail::sqrt(detail::gravity<T>() * water.h)),
     };
-    // In an inviscid channel the stationary variables are total head and
-    // discharge. Limit their slopes, then use the local subcritical inverse
-    // Jacobian to recover depth and velocity at fixed section geometry.
-    const T a = conveyance_area(cell, water.h);
-    const T b = cell.width + T(2) * cell.side_slope * water.h;
-    const T ga = detail::gravity<T>() * a;
-    Slopes<T> right_slopes;
-    if (cell.manning == T(0) && cell.storage_slope == T(0) &&
-        water.u * water.u * b < T(0.81) * ga &&
-        (bed_left != T(0) || bed_right != T(0) || cell.width != left.width ||
-         cell.width != right.width || cell.side_slope != left.side_slope || cell.side_slope != right.side_slope)) {
-        const T dhl = bed_left + (water.h - wl.h) +
-                      (water.u - wl.u) * (water.u + wl.u) / (T(2) * detail::gravity<T>());
-        const T dhr = bed_right + (wr.h - water.h) +
-                      (wr.u - water.u) * (wr.u + water.u) / (T(2) * detail::gravity<T>());
-        const T dhead = equilibrium_slope(dhl, dhr, dxl, dxr);
-        const T dq = equilibrium_slope(state.discharge - left_state.discharge,
-                                   right_state.discharge - state.discharge, dxl, dxr);
-        const T dh = (ga * dhead - water.u * dq) / (ga - water.u * water.u * b);
-        slopes = {T(0), T(0), T(0), dh, (dq - water.u * b * dh) / a};
-        right_slopes = slopes;
-    } else if (dxl == cell.dx && dxr == cell.dx &&
-               cell.side_slope == T(0) && cell.storage_slope == T(0) &&
-               left.side_slope == T(0) && right.side_slope == T(0) &&
-               left.storage_slope == T(0) && right.storage_slope == T(0) &&
-               left.width == cell.width && right.width == cell.width) {
-        // Only a rectangular prism has depth linear in area throughout
-        // the stencil. A quadratic through its means gives kappa=1/3 MUSCL
-        // faces, including at smooth extrema where minmod flattens a crest.
-        // Fade back to the bounded slopes as the second difference grows
-        // beyond two percent of the local depth or gravity wave speed.
-        const T hl = bed_left + (water.h - wl.h);
-        const T hr = bed_right + (wr.h - water.h);
-        const T ul = water.u - wl.u;
-        const T ur = wr.u - water.u;
-        const T d2h = hr - hl;
-        const T d2u = ur - ul;
-        const T r = T(2500) * (d2h * d2h / water.h + d2u * d2u / detail::gravity<T>()) / water.h;
-        const T weight = T(1) / (T(1) + r * r);
-        const T factor = weight / (T(3) * cell.dx);
-        slopes.stage = (T(1) - weight) * slopes.stage + factor * (T(2) * hl + hr);
-        slopes.velocity = (T(1) - weight) * slopes.velocity + factor * (T(2) * ul + ur);
-        right_slopes = slopes;
-        right_slopes.stage += factor * d2h;
-        right_slopes.velocity += factor * d2u;
-    } else {
-        right_slopes = slopes;
-    }
     const auto fl = extrapolate(cell, water, slopes, -T(0.5) * cell.dx);
-    const auto fr = extrapolate(cell, water, right_slopes, T(0.5) * cell.dx);
+    const auto fr = extrapolate(cell, water, slopes, T(0.5) * cell.dx);
     // Bound the area available for Rusanov transport and the reconstructed wave
     // speed relative to the cell-center CFL estimate. Use a robust low-order
     // state for abrupt sections, wetting fronts and under-resolved end slopes.

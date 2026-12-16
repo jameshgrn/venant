@@ -766,13 +766,40 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     initial.reserve(input.initial.size());
     boundaries.reserve(input.boundaries.size());
     sources.reserve(input.sources.size());
+    auto as_float = [](double value, const char* label) {
+        const float out = static_cast<float>(value);
+        if (!std::isfinite(out)) {
+            throw std::invalid_argument(std::string(label) + " exceeds FP32 range");
+        }
+        return out;
+    };
+    auto positive_float = [&](double value, const char* label) {
+        const float out = as_float(value, label);
+        if (!(out > 0.0f)) {
+            throw std::invalid_argument(std::string(label) + " is too small for FP32");
+        }
+        return out;
+    };
     for (const auto cell : input.cells) {
-        cells.emplace_back(cell.bed, cell.width, cell.side_slope, cell.dx, cell.manning, cell.cfl_dx,
-                           cell.storage_depth, cell.storage_slope);
+        cells.emplace_back(as_float(cell.bed, "cell bed"),
+                           positive_float(cell.width, "cell width"),
+                           as_float(cell.side_slope, "cell side_slope"),
+                           positive_float(cell.dx, "cell dx"),
+                           as_float(cell.manning, "cell manning"),
+                           positive_float(cell.cfl_dx, "cell cfl_dx"),
+                           as_float(cell.storage_depth, "cell storage_depth"),
+                           as_float(cell.storage_slope, "cell storage_slope"));
     }
-    for (const auto state : input.initial) initial.emplace_back(state.area, state.discharge);
+    for (const auto state : input.initial) {
+        initial.emplace_back(as_float(state.area, "initial area"),
+                             as_float(state.discharge, "initial discharge"));
+    }
     for (const auto bc : input.boundaries) {
-        boundaries.emplace_back(bc.port, bc.kind, bc.base, bc.amplitude, bc.start, bc.duration,
+        boundaries.emplace_back(bc.port, bc.kind,
+                                as_float(bc.base, "boundary base"),
+                                as_float(bc.amplitude, "boundary amplitude"),
+                                as_float(bc.start, "boundary start"),
+                                as_float(bc.duration, "boundary duration"),
                                 bc.first_sample, bc.sample_count);
     }
     for (const auto src : input.sources) {

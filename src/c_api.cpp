@@ -282,6 +282,10 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
 
         std::unique_ptr<venant::Trajectory> trajectory;
         if (retained) {
+            if (options->backend == VENANT_BACKEND_CPU_FP32) {
+                throw std::invalid_argument(
+                    "adjoint recording is not supported for backend 'cpu-fp32'; use 'cpu', 'metal', 'cuda', or 'cuda-fp64'");
+            }
             trajectory = std::make_unique<venant::Trajectory>();
             using Backend = venant::Trajectory::Backend;
             if (options->backend == VENANT_BACKEND_METAL) trajectory->backend = Backend::metal;
@@ -416,11 +420,11 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
             || (!tape.input.sources.empty() && (!source_bases || !source_scales)))
             throw std::invalid_argument("missing forcing gradient buffers");
         const auto g = venant::pullback(tape, stage, discharge, final_area, final_discharge);
-        std::memcpy(cells, g.cells.data(), g.cells.size() * sizeof(VenantCell));
-        std::memcpy(initial, g.initial.data(), g.initial.size() * sizeof(VenantState));
-        std::copy(g.boundaries.begin(), g.boundaries.end(), boundaries);
-        std::copy(g.samples.begin(), g.samples.end(), samples);
-        std::copy(g.bases.begin(), g.bases.end(), source_bases);
-        std::copy(g.scales.begin(), g.scales.end(), source_scales);
+        if (!g.cells.empty()) std::memcpy(cells, g.cells.data(), g.cells.size() * sizeof(VenantCell));
+        if (!g.initial.empty()) std::memcpy(initial, g.initial.data(), g.initial.size() * sizeof(VenantState));
+        if (!g.boundaries.empty()) std::copy(g.boundaries.begin(), g.boundaries.end(), boundaries);
+        if (!g.samples.empty()) std::copy(g.samples.begin(), g.samples.end(), samples);
+        if (!g.bases.empty()) std::copy(g.bases.begin(), g.bases.end(), source_bases);
+        if (!g.scales.empty()) std::copy(g.scales.begin(), g.scales.end(), source_scales);
     });
 }

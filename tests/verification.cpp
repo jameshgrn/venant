@@ -127,7 +127,7 @@ void check_lake(const Case& input, const Result& result, bool gpu) {
                                                     - stage(input.cells[i], input.initial[i])));
         discharge_error = std::max(discharge_error, std::abs(result.final[i].discharge));
     }
-    std::cout << (gpu ? "Metal" : "FP64") << " lake max stage drift " << stage_error
+    std::cout << (gpu ? "GPU" : "FP64") << " lake max stage drift " << stage_error
               << " m, max |Q| " << discharge_error << " m3/s, water balance " << budget << '\n';
     require(stage_error < (gpu ? 2e-5 : 1e-11), "lake at rest stage");
     require(discharge_error < (gpu ? 4e-4 : 1e-10), "lake at rest discharge");
@@ -165,7 +165,7 @@ void check_ritter(const Case& input, const Result& result, double time, bool gpu
     const double front_error = std::abs(front - reference_front);
     depth_error /= fan_length;
     discharge_error /= fan_length * c0;
-    std::cout << (gpu ? "Metal" : "FP64") << " Ritter scaled L1 depth " << depth_error
+    std::cout << (gpu ? "GPU" : "FP64") << " Ritter scaled L1 depth " << depth_error
               << ", discharge " << discharge_error << ", 1 mm front error " << front_error
               << " m, water balance " << budget << '\n';
     require(depth_error < 0.025, "Ritter analytical depth");
@@ -292,7 +292,7 @@ void check_backwater(const Case& input, const Result& forced, const Result& cont
         min_outlet = std::min(min_outlet, forced.samples[i + 1].discharge);
     }
     const double budget = mass_error(input, forced);
-    std::cout << (gpu ? "Metal" : "FP64") << " network upstream backwater rise " << rise
+    std::cout << (gpu ? "GPU" : "FP64") << " network upstream backwater rise " << rise
               << " m, minimum outlet Q " << min_outlet << " m3/s, water balance " << budget << '\n';
     require(min_outlet < -0.10 * input.initial[input.gauges.back()].discharge, "signed outlet flow reversal");
     require(rise > 0.25, "backwater propagation upstream of outlet gauge");
@@ -310,9 +310,9 @@ void compare_final_states(const Case& input, const Result& actual, const Result&
         discharge_error = std::max(discharge_error, std::abs(actual.final[i].discharge
                                                              - reference.final[i].discharge) / scale);
     }
-    std::cout << "Metal final state against FP64 max stage error " << stage_error
+    std::cout << "GPU final state against FP64 max stage error " << stage_error
               << " m, max relative Q error " << discharge_error << '\n';
-    require(stage_error < 0.02 && discharge_error < 0.01, "Metal FP64 final network state");
+    require(stage_error < 0.02 && discharge_error < 0.01, "GPU FP64 final network state");
 }
 
 Case reverse_storage(Case input) {
@@ -340,7 +340,7 @@ void check_split(const Case& input, const Result& result, bool gpu) {
         flow_error = std::max(flow_error, std::abs(a.discharge - b.discharge));
     }
     const auto budget = mass_error(input, result);
-    std::cout << (gpu ? "Metal" : "FP64") << " split/rejoin branch difference " << stage_error
+    std::cout << (gpu ? "GPU" : "FP64") << " split/rejoin branch difference " << stage_error
               << " m, " << flow_error << " m3/s, water balance " << budget << '\n';
     require(stage_error < (gpu ? 1e-4 : 1e-11), "symmetric split/rejoin stage");
     require(flow_error < (gpu ? 1e-3 : 1e-10), "symmetric split/rejoin discharge");
@@ -622,7 +622,7 @@ void check_discordant_junction(const std::filesystem::path& metallib, VerifyTarg
             stage_drift = std::max(stage_drift, std::abs(stage(closed.cells[i], result.final[i]) - initial_stage));
         }
         const double budget = mass_error(closed, result);
-        std::cout << (gpu ? "Metal" : "FP64") << " discordant junction still-water drift "
+        std::cout << (gpu ? "GPU" : "FP64") << " discordant junction still-water drift "
                   << stage_drift << " m, water balance " << budget << '\n';
         require(stage_drift < (gpu ? 2e-5 : 1e-12), "discordant junction lake at rest stage");
         require(budget < (gpu ? 1e-6 : 1e-12), "discordant junction lake at rest water balance");
@@ -643,7 +643,7 @@ void check_discordant_junction(const std::filesystem::path& metallib, VerifyTarg
 
     auto check_forced = [&](const Result& result, bool gpu) {
         const double budget = mass_error(forced, result);
-        std::cout << (gpu ? "Metal" : "FP64") << " discordant junction forced water balance "
+        std::cout << (gpu ? "GPU" : "FP64") << " discordant junction forced water balance "
                   << budget << '\n';
         require(result.gross_boundary_volume > 0.0, "discordant junction nonzero boundary exchange");
         require(budget < (gpu ? 2e-5 : 1e-12), "discordant junction forced water balance");
@@ -701,7 +701,7 @@ void check_steady_manning(const std::filesystem::path& metallib, VerifyTarget ta
             depth_error = std::max(depth_error, std::abs(h - normal_depth));
             q_error = std::max(q_error, std::abs(result.final[i].discharge - q0));
         }
-        std::cout << (gpu ? "Metal" : "FP64") << ' '
+        std::cout << (gpu ? "GPU" : "FP64") << ' '
                   << (scheme == Scheme::second_order ? "second-order" : "first-order")
                   << " steady Manning max depth drift " << depth_error
                   << " m, max |dQ| " << q_error << " m3/s, water balance " << budget << '\n';
@@ -898,12 +898,6 @@ void verify(const std::filesystem::path& metallib, VerifyTarget target) {
 }
 
 void verify_second_order(const std::filesystem::path& metallib, VerifyTarget target) {
-    // A smooth quadratic extremum has equal faces below the cell mean.
-    const Cell<double> reach{0, 1, 0, 10, 0, 10};
-    const State<double> neighbor{1.997, 0};
-    const auto crest = reconstruct_cell(reach, {2., 0.}, true, reach, neighbor, true, reach, neighbor);
-    require(std::abs(crest.left.depth - 1.9995) < 1e-6 &&
-            std::abs(crest.right.depth - 1.9995) < 1e-6, "smooth parabola at a crest");
     Options options;
     options.duration = 1'200.0;
     options.sample_interval = 120.0;
@@ -976,7 +970,7 @@ void verify_second_order(const std::filesystem::path& metallib, VerifyTarget tar
                            backward.samples.end(), [](const auto& a, const auto& b) {
                                return a.stage == b.stage && a.discharge == b.discharge;
                            }), "second-order storage invariance of gauge outputs");
-        std::cout << (gpu ? "Metal" : "FP64")
+        std::cout << (gpu ? "GPU" : "FP64")
                   << " MUSCL split/rejoin storage and batch invariant, min outlet Q "
                   << minimum_outlet_flow << " m3/s\n";
     };

@@ -7,6 +7,7 @@ endif()
 
 option(VENANT_ENABLE_METAL "Build Apple Metal GPU backend on macOS" ON)
 option(VENANT_ENABLE_CUDA "Build NVIDIA CUDA GPU backend when available" ON)
+option(VENANT_NATIVE_ARCH "Optimize CPU Release builds for the local host CPU ISA" ON)
 
 set(VENANT_HAS_METAL 0)
 set(VENANT_HAS_CUDA 0)
@@ -68,17 +69,20 @@ set_target_properties(venant_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(venant_runtime PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
 )
-# Respect the build host for native Release solves. Cross-builds retain
-# their toolchain target. Keep IEEE arithmetic and finite-state checks.
+# Respect the build host for native Release solves unless disabled for portable
+# packaging. Cross-builds retain their toolchain target. Keep IEEE arithmetic
+# and finite-state checks.
 if(NOT CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(venant_runtime PRIVATE
-        $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-fno-math-errno>)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-        target_compile_options(venant_runtime PRIVATE
-            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-march=native -mprefer-vector-width=512 -ffp-contract=off>)
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-        target_compile_options(venant_runtime PRIVATE
-            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-mcpu=native>)
+        $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-fno-math-errno -ffp-contract=off>)
+    if(VENANT_NATIVE_ARCH)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+            target_compile_options(venant_runtime PRIVATE
+                $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-march=native -mprefer-vector-width=512>)
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+            target_compile_options(venant_runtime PRIVATE
+                $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-mcpu=native>)
+        endif()
     endif()
 endif()
 
@@ -110,9 +114,6 @@ add_library(venant_c SHARED src/c_api.cpp)
 target_compile_options(venant_c PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(venant_c PRIVATE VENANT_DEFAULT_METALLIB="${VENANT_METALLIB}")
 target_link_libraries(venant_c PRIVATE venant_runtime)
-if(VENANT_HAS_CUDA)
-    target_link_libraries(venant_c PRIVATE CUDA::cudart)
-endif()
 if(VENANT_HAS_METAL)
     add_dependencies(venant_c venant_shaders)
 endif()
@@ -133,7 +134,8 @@ if(VENANT_HAS_METAL)
 endif()
 
 set(reference_sources benchmarks/accuracy/race.cpp src/cpu.cpp src/model.cpp
-    include/venant/model.hpp include/venant/muscl.hpp include/venant/physics.hpp include/venant/types.hpp)
+    include/venant/model.hpp include/venant/muscl.hpp include/venant/physics.hpp
+    include/venant/tangent.hpp include/venant/types.hpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${reference_sources})
 set(reference_fingerprint "${CMAKE_CXX_COMPILER_VERSION}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_BUILD_TYPE}")
 foreach(source IN LISTS reference_sources)
@@ -192,12 +194,14 @@ if(VENANT_HAS_CUDA)
     add_test(NAME venant_cuda_fp64_verification COMMAND venant verify --backend cuda-fp64)
     add_test(NAME venant_cuda_fp64_second_order_verification COMMAND venant verify --backend cuda-fp64 --scheme second)
     add_test(NAME venant_cuda_order_convergence COMMAND venant_accuracy convergence --cuda)
+    add_test(NAME venant_cuda_fp64_order_convergence COMMAND venant_accuracy convergence --cuda-fp64)
     set_tests_properties(
         venant_cuda_verification
         venant_cuda_second_order_verification
         venant_cuda_fp64_verification
         venant_cuda_fp64_second_order_verification
         venant_cuda_order_convergence
+        venant_cuda_fp64_order_convergence
         PROPERTIES LABELS "cuda"
     )
 endif()

@@ -71,6 +71,14 @@ using ad::fabs;
 
 namespace venant::detail {
 using ad::Var;
+template<> struct AdTraits<Var> {
+    using scalar = double;
+    enum { active = 1 };
+    static inline double value(Var x) { return x.v; }
+    static inline Var implicit_root(double z, Var res, double dz) {
+        return dz != 0.0 ? ad::op(z, res, -1.0 / dz) : Var(z);
+    }
+};
 template<> inline bool isfinite_val(Var a) { return std::isfinite(a.v); }
 template<> inline Var positive_cbrt(Var a) {
     const double r = std::cbrt(a.v);
@@ -78,13 +86,18 @@ template<> inline Var positive_cbrt(Var a) {
 }
 template<> inline Var smaller(Var a, Var b) {
     const Var x = a.v < b.v ? a : b;
-    return std::abs(a.v - b.v) <= 1e-13 ? ad::op(x.v,a,0.5,b,0.5) : x;
+    const double scale = std::max(std::abs(a.v), std::abs(b.v));
+    return std::abs(a.v - b.v) <= 1e-13 * scale ? ad::op(x.v, a, 0.5, b, 0.5) : x;
 }
 template<> inline Var larger(Var a, Var b) {
     const Var x = a.v > b.v ? a : b;
-    return std::abs(a.v - b.v) <= 1e-13 ? ad::op(x.v,a,0.5,b,0.5) : x;
+    const double scale = std::max(std::abs(a.v), std::abs(b.v));
+    return std::abs(a.v - b.v) <= 1e-13 * scale ? ad::op(x.v, a, 0.5, b, 0.5) : x;
 }
 template<> inline Var solve_quadratic_drag(Var rhs, Var alpha) {
+    if (rhs.v == 0.0 || alpha.v <= 0.0) {
+        return rhs;
+    }
     const double q = solve_quadratic_drag(rhs.v, alpha.v);
     const double r = 1 / (1 + 2 * alpha.v * std::abs(q));
     return ad::op(q, rhs, r, alpha, -r * std::abs(q) * q);
@@ -92,12 +105,13 @@ template<> inline Var solve_quadratic_drag(Var rhs, Var alpha) {
 } // namespace venant::detail
 
 namespace venant {
-// At a limiter kink use the mean of the two one-sided derivatives.
+// At a plateau-to-slope kink use the Clarke midpoint subgradient, matching Dual<T>.
 template<> inline ad::Var limited_slope(ad::Var a, ad::Var b, ad::Var dxl, ad::Var dxr) {
     const double value = limited_slope(a.v,b.v,dxl.v,dxr.v);
     if (dxl.v == 0) return dxr.v == 0 ? ad::Var{} : b/dxr;
     if (dxr.v == 0) return a/dxl;
-    const bool flat_l = std::abs(a.v) < 1e-13, flat_r = std::abs(b.v) < 1e-13;
+    const double scale = std::max(std::abs(a.v), std::abs(b.v));
+    const bool flat_l = std::abs(a.v) <= 1e-13 * scale, flat_r = std::abs(b.v) <= 1e-13 * scale;
     if (flat_l != flat_r) return flat_l ? ad::op(value,a,1/dxl.v) : ad::op(value,b,1/dxr.v);
     if (flat_l || a.v*b.v <= 0) return ad::Var(value);
     const auto centered = (a+b)/(dxl+dxr);
@@ -293,13 +307,20 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
         g.initial[i] = {area_end ? area_end[i] : 0., discharge_end ? discharge_end[i] : 0.};
 
     if (trace.backend != Trajectory::Backend::cpu) {
+        if (trace.backend == Trajectory::Backend::metal) {
 #if VENANT_HAS_METAL
-        if (trace.backend == Trajectory::Backend::metal) reverse_metal(trace,g,stage,discharge);
+            reverse_metal(trace, g, stage, discharge);
+#else
+            throw std::runtime_error("Metal adjoint backend is unavailable in this build");
 #endif
+        } else {
 #if VENANT_HAS_CUDA
-        if (trace.backend != Trajectory::Backend::metal) reverse_cuda(trace,g,stage,discharge);
+            reverse_cuda(trace, g, stage, discharge);
+#else
+            throw std::runtime_error("CUDA adjoint backend is unavailable in this build");
 #endif
-        inject(c,c.initial,g,0,stage,discharge);
+        }
+        inject(c, c.initial, g, 0, stage, discharge);
         return g;
     }
     ad::Tape tape;

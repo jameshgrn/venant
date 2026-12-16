@@ -318,7 +318,16 @@ void benchmark(const Arguments& args, const std::vector<double>& times) {
         validate(input, args.options);
         std::vector<double> cpu_times;
         std::vector<double> cpu_fp32_times;
-        std::vector<double> metal_times;
+        std::vector<double> gpu_times;
+        std::vector<double> cuda_fp64_times;
+        const Backend active_gpu =
+            (args.backend == Backend::metal || args.backend == Backend::cuda ||
+             args.backend == Backend::cuda_fp64)
+                ? args.backend
+                : (venant::cuda_available() ? Backend::cuda : Backend::metal);
+        const std::string_view gpu_label =
+            active_gpu == Backend::cuda ? "CUDA" :
+            active_gpu == Backend::cuda_fp64 ? "CUDA FP64" : "Metal";
         for (unsigned i = 1; i <= args.repeats; ++i) {
             const auto prefix = std::to_string(size) + '-' + std::to_string(args.seed) + '-' +
                                 std::to_string(i);
@@ -335,18 +344,21 @@ void benchmark(const Arguments& args, const std::vector<double>& times) {
                         << '\n' << std::flush;
                 return result;
             };
-            const Backend gpu_backend = venant::cuda_available() ? Backend::cuda : Backend::metal;
             if (args.backend == Backend::both || args.backend == Backend::all) {
-                const auto gpu = run(gpu_backend, metal_times);
+                const auto gpu = run(active_gpu, gpu_times);
                 const auto cpu = run(Backend::cpu, cpu_times);
                 compare(cpu, gpu, times, input.gauges.size(), args.options.sample_interval);
                 if (args.backend == Backend::all) {
                     const auto fp32 = run(Backend::cpu_fp32, cpu_fp32_times);
                     compare(cpu, fp32, times, input.gauges.size(), args.options.sample_interval);
+                    if (active_gpu == Backend::cuda) {
+                        const auto fp64_gpu = run(Backend::cuda_fp64, cuda_fp64_times);
+                        compare(cpu, fp64_gpu, times, input.gauges.size(), args.options.sample_interval);
+                    }
                 }
             } else if (args.backend == Backend::metal || args.backend == Backend::cuda ||
                        args.backend == Backend::cuda_fp64) {
-                run(args.backend, metal_times);
+                run(args.backend, gpu_times);
             } else if (args.backend == Backend::cpu_fp32) {
                 run(Backend::cpu_fp32, cpu_fp32_times);
             } else {
@@ -354,14 +366,15 @@ void benchmark(const Arguments& args, const std::vector<double>& times) {
             }
         }
         std::cout << "  " << args.repeats << " run(s), median";
-        if (!metal_times.empty()) std::cout << " Metal " << median(metal_times) << " s";
+        if (!gpu_times.empty()) std::cout << ' ' << gpu_label << ' ' << median(gpu_times) << " s";
+        if (!cuda_fp64_times.empty()) std::cout << " CUDA FP64 " << median(cuda_fp64_times) << " s";
         if (!cpu_times.empty()) std::cout << " CPU FP64 " << median(cpu_times) << " s";
         if (!cpu_fp32_times.empty()) std::cout << " CPU FP32 " << median(cpu_fp32_times) << " s";
-        if (!metal_times.empty() && !cpu_times.empty()) {
-            std::cout << " | " << median(cpu_times) / median(metal_times) << "x FP64 CPU/Metal wall";
+        if (!gpu_times.empty() && !cpu_times.empty()) {
+            std::cout << " | " << median(cpu_times) / median(gpu_times) << "x FP64 CPU/" << gpu_label << " wall";
         }
-        if (!metal_times.empty() && !cpu_fp32_times.empty()) {
-            std::cout << " | " << median(cpu_fp32_times) / median(metal_times) << "x FP32 CPU/Metal wall";
+        if (!gpu_times.empty() && !cpu_fp32_times.empty()) {
+            std::cout << " | " << median(cpu_fp32_times) / median(gpu_times) << "x FP32 CPU/" << gpu_label << " wall";
         }
         std::cout << std::endl;
     }
