@@ -164,6 +164,10 @@ int venant_solve(const VenantCaseView* case_view,
 // Each packed member has the same table lengths. Independent CUDA shards
 // can choose different time steps while retaining time-major gauge order.
 int venant_cuda_device_count(void);
+int venant_select_cuda_device(int device, char* err_buf, size_t err_cap);
+// Exclusive cell ends of disjoint events in a packed GPU trajectory.
+int venant_partition_trace(void* trajectory, const uint32_t* ends, size_t count,
+                           char* err_buf, size_t err_cap);
 int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,

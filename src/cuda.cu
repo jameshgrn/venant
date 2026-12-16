@@ -1729,7 +1729,7 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     const auto ls = reserve(r.loads.size(),sizeof(reverse::Load<T>));
     const auto ts = reserve(r.ticks.size(),sizeof(reverse::Tick<T>));
     const auto os = reserve(r.obs.size(),sizeof(State<T>));
-    const auto cs = reserve(1,sizeof(T));
+    const auto cs = reserve(r.events.size(),sizeof(reverse::Event<T>));
     auto& ws = CudaWorkspace::thread_local_instance();
     int device = 0;
     VENANT_CUDA_CHECK(cudaGetDevice(&device));
@@ -1741,7 +1741,7 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
                        reinterpret_cast<reverse::End*>(base+es),
                        reinterpret_cast<reverse::Load<T>*>(base+ls),
                        reinterpret_cast<reverse::Tick<T>*>(base+ts),
-                       reinterpret_cast<State<T>*>(base+os),reinterpret_cast<T*>(base+cs)};
+                       reinterpret_cast<State<T>*>(base+os),reinterpret_cast<reverse::Event<T>*>(base+cs)};
     auto upload = [&](std::size_t start,const auto& values) {
         if (!values.empty())
             VENANT_CUDA_CHECK(cudaMemcpyAsync(base+start,values.data(),values.size()*sizeof(values[0]),
@@ -1752,7 +1752,7 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     upload(ls,r.loads);
     upload(ts,r.ticks);
     upload(os,r.obs);
-    VENANT_CUDA_CHECK(cudaMemsetAsync(w.clock,0,sizeof(T),stream));
+    upload(cs,r.events);
     r.execute([&] { upload(fs,r.initial); }, [&](reverse::Pass pass, Index count) {
         w.p = r.p;
         const auto groups = groups_for(count,reverse::group);

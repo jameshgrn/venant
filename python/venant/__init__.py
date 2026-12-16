@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from ._adjoint import VJPResult, case_value_and_grad, case_vjp, value_and_grad, network_vjp
+from ._adjoint import VJPResult, case_value_and_grad, case_vjp, ensemble_vjp, network_vjp, value_and_grad
 from ._bundle import load_network, save_network, schema_spec
 from ._core import (
     AUTO_METAL_MIN_CELLS,
@@ -53,6 +53,7 @@ __all__ = [
     "VJPResult",
     "case_value_and_grad",
     "case_vjp",
+    "ensemble_vjp",
     "value_and_grad",
     "AUTO_METAL_MIN_CELLS",
     "BOUNDARY_DTYPE",

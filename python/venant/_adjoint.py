@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 import ctypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,8 @@ from ._core import (
     _check_status,
     _data_ptr,
     _get_library,
+    resolve_backend,
+    sample_times,
     solve,
 )
 from ._time import coerce_duration_seconds
@@ -210,3 +213,180 @@ def network_vjp(
         lambda _: (0.0, cotangent_stage, cotangent_discharge, cotangent_final_area, cotangent_final_discharge),
         **options,
     )[1]
+
+
+# One persistent thread per device keeps the native thread-local CUDA workspace
+# on its owning GPU and leaves the calling thread's device selection alone.
+_cuda_workers = tuple(ThreadPoolExecutor(max_workers=1) for _ in range(2))
+Cotangents = Sequence[np.ndarray | None] | np.ndarray | None
+
+
+def ensemble_vjp(
+    networks: Sequence[Network],
+    *,
+    duration: Any,
+    sample_interval: Any,
+    cotangent_stage: Cotangents = None,
+    cotangent_discharge: Cotangents = None,
+    cotangent_final_area: Cotangents = None,
+    cotangent_final_discharge: Cotangents = None,
+    max_step: float = 180.0,
+    cfl: float = 0.45,
+    backend: Backend = "auto",
+    scheme: Scheme = "second",
+    cpu_threads: int = 0,
+    batch_steps: int = 0,
+    metallib: str | Path | None = None,
+) -> tuple[VJPResult, ...]:
+    """Differentiate disjoint events, returning gradients in input table order.
+
+    GPU events on each device share the most restrictive step, as in
+    solve_ensemble. Clock adjoints are local to each event. Timing and
+    integrated volume statistics describe the whole device batch.
+    """
+    from ._ensemble import _pack_cases, _unpack_member_result
+
+    count = len(networks)
+    if not count:
+        return ()
+    duration = coerce_duration_seconds(duration, name="duration")
+    sample_interval = coerce_duration_seconds(sample_interval, name="sample_interval")
+    frames = len(sample_times(duration, sample_interval))
+    # A repeated network is immutable for the duration of a VJP. Assemble
+    # its tables once even when many observations have different weights.
+    assembled: dict[int, Case] = {}
+    for net in networks:
+        if id(net) not in assembled:
+            assembled[id(net)] = net.to_case()
+    cases = [assembled[id(net)] for net in networks]
+    resolved = resolve_backend(backend, cell_count=sum(len(c.cells) for c in cases), scheme=scheme, metallib=metallib)
+    options: dict[str, Any] = dict(
+        duration=duration,
+        sample_interval=sample_interval,
+        max_step=max_step,
+        cfl=cfl,
+        backend=backend,
+        scheme=scheme,
+        cpu_threads=cpu_threads,
+        batch_steps=batch_steps,
+        metallib=metallib,
+    )
+
+    def validate(xs: Cotangents, label: str, gauge: bool) -> list[np.ndarray | None]:
+        if xs is None:
+            return [None] * count
+        if (isinstance(xs, np.ndarray) and not xs.ndim) or len(xs) != count:
+            raise ValueError(f"{label} requires {count} entries")
+        return [
+            _cotangent(x, (frames, len(net._gauges)) if gauge else (len(c.cells),), f"{label}[{i}]")
+            for i, (x, net, c) in enumerate(zip(xs, networks, cases))
+        ]
+
+    stages = validate(cotangent_stage, "cotangent_stage", True)
+    flows = validate(cotangent_discharge, "cotangent_discharge", True)
+    areas = validate(cotangent_final_area, "cotangent_final_area", False)
+    finals = validate(cotangent_final_discharge, "cotangent_final_discharge", False)
+    if resolved in ("cpu", "cpu-fp32") or count == 1:
+        return tuple(
+            _value_and_grad(c, net, lambda _: (0.0, stages[i], flows[i], areas[i], finals[i]), **options)[1]
+            for i, (c, net) in enumerate(zip(cases, networks))
+        )
+
+    def shard(start: int, stop: int, device: int | None = None) -> tuple[VJPResult, ...]:
+        lib = _get_library()
+        err = ctypes.create_string_buffer(1024)
+        if device is not None:
+            _check_status(lib.venant_select_cuda_device(device, err, len(err)), err)
+        packed, cells, gauges = _pack_cases(cases[start:stop])
+        recording = _Recording(packed, None, **options)
+        try:
+            ends = np.asarray(cells[1:], dtype=np.uint32)
+            _check_status(lib.venant_partition_trace(recording.handle, _data_ptr(ends), len(ends), err, len(err)), err)
+
+            def stack(xs: list[np.ndarray | None], gauge: bool) -> np.ndarray | None:
+                if all(x is None for x in xs[start:stop]):
+                    return None
+                # Transpose the interpolated observations once in packed
+                # order. Each raw gauge belongs to exactly one event.
+                if not gauge:
+                    return np.concatenate(
+                        [
+                            x if x is not None else np.zeros(len(c.initial))
+                            for x, c in zip(xs[start:stop], cases[start:stop])
+                        ]
+                    )
+                data = np.concatenate(
+                    [
+                        x if x is not None else np.zeros((frames, len(net._gauges)))
+                        for x, net in zip(xs[start:stop], networks[start:stop])
+                    ],
+                    axis=1,
+                )
+                specs = tuple(g for net in networks[start:stop] for g in net._gauges)
+                return _transpose(specs, data, gauges[-1])
+
+            v = recording.backward(stack(stages, True), stack(flows, True), stack(areas, False), stack(finals, False))
+        finally:
+            recording.close()
+        out = []
+        b = t = s = 0
+        raw = v.forward
+        for j, c in enumerate(cases[start:stop]):
+            cc, gg = slice(cells[j], cells[j + 1]), slice(gauges[j], gauges[j + 1])
+            bb = slice(b, b + len(c.boundaries))
+            tt = slice(t, t + len(c.boundary_samples))
+            ss = slice(s, s + len(c.sources))
+            forward = _unpack_member_result(
+                networks[start + j],
+                c.cells,
+                raw,
+                raw.stage[:, gg],
+                raw.discharge[:, gg],
+                raw.final_area[cc],
+                raw.final_discharge[cc],
+            )
+            out.append(
+                VJPResult(
+                    forward,
+                    v.d_bed[cc],
+                    v.d_width[cc],
+                    v.d_side_slope[cc],
+                    v.d_manning[cc],
+                    v.d_storage_depth[cc],
+                    v.d_storage_slope[cc],
+                    v.d_initial_area[cc],
+                    v.d_initial_discharge[cc],
+                    v.d_boundary_base[bb],
+                    v.d_boundary_samples[tt],
+                    v.d_source_base[ss],
+                    v.d_source_scale[ss],
+                )
+            )
+            b, t, s = bb.stop, tt.stop, ss.stop
+        return tuple(out)
+
+    if resolved in ("cuda", "cuda-fp64") and count >= 4 and _get_library().venant_cuda_device_count() >= 2:
+        options["backend"] = resolved
+        # Place the largest events first on the less loaded device.
+        # Reorder all four seeds together and restore caller order on return.
+        sizes = [len(c.cells) for c in cases]
+        groups: tuple[list[int], list[int]] = ([], [])
+        load = [0, 0]
+        for i in sorted(range(count), key=sizes.__getitem__, reverse=True):
+            target = int(load[1] < load[0])
+            groups[target].append(i)
+            load[target] += sizes[i]
+        cut = len(groups[0])
+        order = groups[0] + groups[1]
+        networks = [networks[i] for i in order]
+        cases = [cases[i] for i in order]
+        stages = [stages[i] for i in order]
+        flows = [flows[i] for i in order]
+        areas = [areas[i] for i in order]
+        finals = [finals[i] for i in order]
+        left = _cuda_workers[0].submit(shard, 0, cut, 0)
+        right = _cuda_workers[1].submit(shard, cut, count, 1)
+        wait((left, right))
+        joined = left.result() + right.result()
+        return tuple(joined[i] for i in np.argsort(order))
+    return shard(0, count)

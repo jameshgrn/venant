@@ -1,5 +1,7 @@
 """Discrete adjoints on raw and interpolated observations."""
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -129,3 +131,63 @@ def test_recording_uses_original_inputs_across_loss_callback() -> None:
     _, got = venant.case_value_and_grad(case, loss, duration=15, sample_interval=5, backend="cpu")
     np.testing.assert_allclose(got.d_initial_area, ref.d_initial_area)
     np.testing.assert_allclose(got.d_source_scale, ref.d_source_scale)
+
+
+@pytest.mark.parametrize("backend", ["cpu", "metal", "cuda", "cuda-fp64"])
+def test_ensemble_vjp(backend: venant.Backend) -> None:
+    short = venant.Network()
+    short.add_reach("s", dx=80, cells=4, bed=0, width=9, initial_stage=2)
+    short.add_wall("s", "left")
+    short.add_wall("s", "right")
+    short.add_lateral_series("s", times=[0, 8], values=[0.1, 0.2], distance_m=80)
+    short.add_gauge("a", "s", 40)
+    short.add_gauge("b", "s", 155)
+    nets = [_net(), short, _net(), short, _net()]
+    rng = np.random.default_rng(21)
+    stage = [rng.normal(size=(3, len(n._gauges))) for n in nets]
+    flow = [None, np.ones((3, 2)), None, None, -stage[-1]]
+    area = [rng.normal(size=len(n.to_case().cells)) for n in nets]
+    end = [None, None, area[2], None, None]
+    opts: dict[str, Any] = dict(duration=8, sample_interval=4, backend=backend, max_step=0.25)
+    try:
+        got = venant.ensemble_vjp(
+            nets,
+            **opts,
+            cotangent_stage=stage,
+            cotangent_discharge=flow,
+            cotangent_final_area=area,
+            cotangent_final_discharge=end,
+        )
+    except RuntimeError as exc:
+        if "unavailable" in str(exc) or "no Metal device" in str(exc) or "no CUDA device" in str(exc):
+            pytest.skip(str(exc))
+        raise
+    assert len(got) == len(nets)
+    for k, (net, member) in enumerate(zip(nets, got)):
+        ref = net.vjp(
+            **opts,
+            cotangent_stage=stage[k],
+            cotangent_discharge=flow[k],
+            cotangent_final_area=area[k],
+            cotangent_final_discharge=end[k],
+        )
+        np.testing.assert_allclose(member.forward.stage, ref.forward.stage, atol=2e-6)
+        assert member.forward.stations == ref.forward.stations
+        for key in ref.__dataclass_fields__:
+            if key != "forward":
+                np.testing.assert_allclose(getattr(member, key), getattr(ref, key), rtol=3e-5, atol=2e-5, err_msg=key)
+    # Adaptive steps tied across replicas must have independent clock derivatives.
+    stacked = np.stack((np.zeros_like(stage[0]), stage[0]))
+    b, a = venant.ensemble_vjp(
+        [nets[0], nets[0]], backend=backend, duration=60, sample_interval=30, cotangent_stage=stacked
+    )
+    ref = nets[0].vjp(backend=backend, duration=60, sample_interval=30, cotangent_stage=stacked[1])
+    np.testing.assert_allclose(a.d_bed, ref.d_bed, atol=1e-5)
+    np.testing.assert_array_equal(b.d_bed, 0)
+
+
+def test_ensemble_vjp_validation() -> None:
+    assert venant.ensemble_vjp([], duration=1, sample_interval=1) == ()
+    for bad in (np.ones((1, 2, 1)), np.ones((2, 2, 2)), np.full((2, 2, 1), np.nan)):
+        with pytest.raises(ValueError, match="cotangent_stage"):
+            venant.ensemble_vjp([_net(), _net()], duration=1, sample_interval=1, cotangent_stage=bad)

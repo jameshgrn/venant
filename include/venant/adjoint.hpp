@@ -19,6 +19,7 @@ struct Trajectory {
     std::filesystem::path library;
     bool compensated = false;
     std::vector<std::vector<double>> errors;
+    std::vector<Index> event_ends;
     Case input;
     Options options;
     Scheme scheme;

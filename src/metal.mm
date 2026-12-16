@@ -602,8 +602,7 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         auto nodes = upload(device,r.nodes,@"Pullback nodes");
         auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+1),@"Replay");
         auto loads = upload(device,r.loads,@"Forcing");
-        auto time = buffer<float>(device,1,@"Clock adjoint");
-        *contents<float>(time) = 0;
+        auto time = upload(device,r.events,@"Clock adjoints");
         id<MTLBuffer> buffers[] = {nodes,frames,upload(device,r.ends,@"Ports"),loads,
                                    upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),time};
         id<MTLCommandBuffer> commands;

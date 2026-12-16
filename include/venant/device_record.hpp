@@ -48,6 +48,7 @@ template<class T> struct Record {
     Launch p{};
     std::vector<Node<T>> nodes;
     std::vector<End> ends;
+    std::vector<Event<T>> events;
     std::vector<Tick<T>> ticks;
     std::vector<Load<T>> loads;
     std::vector<State<T>> obs;
@@ -89,12 +90,28 @@ template<class T> struct Record {
         }
         for (const auto& j : c.junctions)
             for (auto i : j.ports) std::copy(j.ports,j.ports+3,ends[i].ids);
-        for (const auto& b : c.boundaries) {
-            ends[b.port].force = p.count++;
-            ends[b.port].kind = b.kind;
-        }
-        for (const auto& s : c.sources)
-            if (nodes[s.cell].source == none) nodes[s.cell].source = p.count++;
+        // Allocate each event's loads contiguously, including distributed
+        // sources with multiple contributions in the same cell.
+        for (const auto& b : c.boundaries) ends[b.port].kind = b.kind;
+        for (const auto& s : c.sources) nodes[s.cell].source = 0;
+        const T cfl = T(p.second ? std::min(tr.options.cfl,second_order_cfl(c)) : tr.options.cfl);
+        Index begin = 0;
+        do {
+            const Index end = tr.event_ends.empty() ? p.n : tr.event_ends[events.size()];
+            const auto first = p.count;
+            for (Index i=begin; i<end; ++i) {
+                for (Index side=0; side<2; ++side) {
+                    const Index link = side ? nodes[i].links.right : nodes[i].links.left;
+                    if (!(link & port_bit)) continue;
+                    auto& e = ends[link & ~port_bit];
+                    if (e.kind != none) e.force = p.count++;
+                }
+                if (nodes[i].source != none) nodes[i].source = p.count++;
+            }
+            const T threshold = tr.event_ends.empty() ? T(0) : cfl*(1-64*std::numeric_limits<T>::epsilon());
+            events.push_back({begin,end,first,p.count,threshold,T(0)});
+            begin = end;
+        } while (begin < p.n);
         if (p.count && ticks.size() > none/2/p.count) throw std::invalid_argument("too many adjoint loads");
         loads.resize(2*ticks.size()*p.count);
         for (std::size_t i=0; i<ticks.size(); ++i) {
@@ -144,7 +161,7 @@ template<class T> struct Record {
                     run(face_bar,16*p.n);
                     run(recon_bar,8*p.n);
                 }
-                run(clock_bar,group);
+                run(clock_bar,Index(events.size())*group);
             }
             finish();
         }

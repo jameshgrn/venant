@@ -49,6 +49,10 @@ template<class T> struct Node {
     T mid[2], direct[2], flux[2], dt;
     T face[2][8];
 };
+template<class T> struct Event {
+    Index begin, end, load_begin, load_end;
+    T cfl, time_bar;
+};
 template<class T> struct Peak { T rate, time, dt; Index id; };
 
 template<class T> struct Grid {
@@ -59,7 +63,7 @@ template<class T> struct Grid {
     VA_GLOBAL Load<T>* loads;
     VA_GLOBAL const Tick<T>* ticks;
     VA_GLOBAL const State<T>* obs;
-    VA_GLOBAL T* clock;
+    VA_GLOBAL Event<T>* clock;
 
     VENANT_HD VA_GLOBAL Frame<T>& frame(Index i) const { return frames[p.slot*p.n+i]; }
     VENANT_HD VA_GLOBAL Load<T>& load(Index id, Index phase) const {
@@ -311,14 +315,16 @@ template<class T> VA_DEVICE inline void inject(Grid<T> w, Index i) {
 }
 
 template<class T> VA_DEVICE inline void transpose_time(Grid<T> w, Index lane, VA_LOCAL Peak<T>* partials) {
-    Peak<T> a{T(0),T(0),T(0),0};
+    VA_GLOBAL auto& event = w.clock[lane/group];
+    lane %= group;
+    Peak<T> a{T(0),T(0),T(0),event.begin};
     const auto step = w.ticks[w.p.step];
-    for (Index i=lane; i<w.p.n; i+=group) {
+    for (Index i=event.begin+lane; i<event.end; i+=group) {
         const auto rate = cfl_rate(w.nodes[i].cell,w.frame(i).u);
         if (rate > a.rate) { a.rate=rate; a.id=i; }
         a.dt += w.nodes[i].dt;
     }
-    for (Index i=lane; i<w.p.count; i+=group) {
+    for (Index i=event.load_begin+lane; i<event.load_end; i+=group) {
         const auto src = w.load(i,0);
         a.time += src.bar*src.slope;
         if (w.p.second) {
@@ -340,10 +346,12 @@ template<class T> VA_DEVICE inline void transpose_time(Grid<T> w, Index lane, VA
         VA_SYNC;
     }
     const auto sum = partials[0];
-    const T future = *w.clock;
+    const T future = event.time_bar;
     VA_SYNC;
-    if (lane == 0) *w.clock = sum.time + (step.sample ? -sum.dt : future);
-    if (lane < 8 && step.adaptive && sum.rate > T(0)) {
+    if (lane == 0) event.time_bar = sum.time + (step.sample ? -sum.dt : future);
+    // A time step imposed by another event is fixed for this partial.
+    // A tied CFL constraint retains the local derivative on each event.
+    if (lane < 8 && step.adaptive && sum.rate > T(0) && step.dt*sum.rate >= event.cfl) {
         VA_GLOBAL auto& n = w.nodes[sum.id];
         const auto rate = cfl_rate(active_cell(n.cell,lane),active_state(w.frame(sum.id).u,lane));
         n.bar[lane] -= (sum.dt + future)*step.dt*rate.d/sum.rate;

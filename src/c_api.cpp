@@ -1,10 +1,14 @@
 #include "venant/c_api.h"
 #include "venant/adjoint.hpp"
 #include <memory>
+#if VENANT_HAS_CUDA
+#include <cuda_runtime_api.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -175,6 +179,30 @@ int venant_cuda_device_count() {
 #else
     return 0;
 #endif
+}
+
+int venant_select_cuda_device(int device, char* err_buf, size_t err_cap) {
+    return guarded_call(err_buf, err_cap, [&] {
+#if VENANT_HAS_CUDA
+        const auto status = cudaSetDevice(device);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+#else
+        (void)device;
+        throw std::runtime_error("CUDA backend is unavailable in this build");
+#endif
+    });
+}
+
+int venant_partition_trace(void* trajectory, const uint32_t* ends, size_t count,
+                           char* err_buf, size_t err_cap) {
+    return guarded_call(err_buf, err_cap, [&] {
+        if (!trajectory || !ends || !count) throw std::invalid_argument("missing event ranges");
+        auto& tape = *static_cast<venant::Trajectory*>(trajectory);
+        if (ends[count-1] != tape.input.cells.size() || !ends[0] ||
+            std::adjacent_find(ends, ends+count, std::greater_equal<>()) != ends+count)
+            throw std::invalid_argument("invalid event ranges");
+        tape.event_ends.assign(ends,ends+count);
+    });
 }
 
 static int dispatch_solve(void** retained, size_t members, const VenantCaseView* case_view,

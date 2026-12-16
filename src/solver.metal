@@ -452,7 +452,7 @@ kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
               device reverse::Load<float>* loads [[buffer(4)]], \
               device const reverse::Tick<float>* ticks [[buffer(5)]], \
               device const State<float>* obs [[buffer(6)]], \
-              device float* time_bar [[buffer(7)]], uint i [[thread_position_in_grid]]) { \
+              device reverse::Event<float>* time_bar [[buffer(7)]], uint i [[thread_position_in_grid]]) { \
     reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar}; \
     BODY \
 }
