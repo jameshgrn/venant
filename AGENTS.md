@@ -1,13 +1,14 @@
 # Agent Guide (`venant`)
 
-Apple-silicon Metal + multicore CPU solver for unsteady 1D Saint-Venant open-channel flow on connected river networks.
+Apple-silicon Metal + NVIDIA CUDA (single- & multi-GPU sharded) + multicore CPU solver and checkpointed discrete adjoint engine for unsteady 1D Saint-Venant open-channel flow on connected river networks.
 
 ## Core Invariants & Units
 
 - **SI units everywhere**: length/elevation/stage/depth in `m`, area in `m²`, discharge in `m³/s`, velocity in `m/s`, time in `s`, Manning roughness $n$ in `s/m^(1/3)` (`g = 9.80665 m/s²`).
+- **32-byte GPU cell ABI**: `sizeof(venant::Cell<float>) == 32` bytes (`sizeof(venant::Cell<double>) == sizeof(VenantCell) == 64` bytes). Never bloat `Cell<T>`.
 - **Reach orientation**: each reach runs from `"left"` (index `0`, `distance_m = 0`) to `"right"` (index `count - 1`, `distance_m = length`). `discharge` is signed along the reach (**positive toward `"right"`**, negative on flow reversal).
-- **Open-port validity**: `stage` boundaries, `discharge` boundaries, and 3-way `junctions` use linearized outgoing characteristics and **require wet (`depth > 1e-5 m`) and subcritical (`Fr < 1`) adjacent states**. Interior cells support wetting and drying (`depth = 0`) and transcritical jumps; reflecting `"wall"` boundaries support dry/supercritical cells.
-- **Workflow rule for real rivers**: always run `net.warm_start()` (1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known.
+- **All-regime ports, junctions, & wet/dry interiors**: interior cells, `"wall"` boundaries, `stage` boundaries, `discharge` boundaries, and 3-way `junctions` handle dry (`depth = 0`, perched tributaries, draining mudflats) and transcritical/supercritical (`Fr >= 1`) states without `NaN` crashes while conserving mass (`net.inspect(...)` flags dry/supercritical open ports as warnings).
+- **Workflow rule for real rivers**: always run `net.warm_start()` (native C++ 1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known.
 
 ## Build & Selective Testing
 
@@ -17,10 +18,10 @@ cmake --build build --parallel
 
 # Fast targeted checks (do not run multi-minute accuracy sweeps routinely):
 ctest --test-dir build -L cpu --output-on-failure
-ctest --test-dir build -L metal --output-on-failure
-uv run pytest -q tests/test_python_api.py
-uv run ruff check python tests benchmarks
-uv run ty check python tests
+ctest --test-dir build -L metal --output-on-failure   # or -L cuda on Linux/NVIDIA
+uv run --no-sync pytest -q tests/test_python_api.py tests/test_adjoint.py tests/test_autodiff.py
+uv run --no-sync ruff check python tests benchmarks
+uv run --no-sync ty check python tests
 ```
 
 ## Python API (`python/venant`)
@@ -44,12 +45,12 @@ net.add_lateral_series("main", times=[0.0, 86400.0], values=[-120.0, -350.0], di
 net.add_lateral_pulse("main", base=25.0, start_m=500.0, end_m=2500.0, name="runoff")
 net.add_gauge("mid", "main", distance_m=5000.0)
 
-net.warm_start()  # Computes steady GVF initial_area & initial_discharge in-place
+net.warm_start()  # Native C++ steady GVF initial_area & initial_discharge in-place
 diags = net.inspect(duration=86400.0)
 assert not [d for d in diags if d.severity == "error"], diags
 
 res = net.solve(duration=86400.0, sample_interval=900.0, backend="auto", scheme="second")
-# backend="auto" (default) picks "cpu" below 640 cells (2nd-order) / 1,024 cells (1st-order) and "metal" above.
+# Backends: "auto", "cpu", "metal" (Apple Silicon), "cuda" (FP32+Kahan), "cuda-fp64".
 
 # Zero-copy SQL query directly over Result via Arrow PyCapsule:
 con = duckdb.connect()
@@ -73,9 +74,9 @@ Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relati
 
 Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `venant.Network.load("case_dir")`.
 
-### 3. Single-Dispatch GPU Ensembles (`sweep_ensemble` / `solve_ensemble`)
+### 3. Single- & Multi-GPU Ensembles (`sweep_ensemble` / `solve_ensemble`)
 
-Pack hundreds of parameter realizations into one GPU launch to saturate Apple Silicon:
+Pack hundreds of parameter realizations into a single native C++/GPU dispatch (automatically sharding across multiple visible CUDA GPUs when `M >= 4`):
 
 ```python
 params = {"run_id": ["low_n", "base", "high_n"], "manning_scale": [0.85, 1.0, 1.15]}
@@ -85,7 +86,30 @@ con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").sh
 ```
 Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`, `lateral_scale`, `source_scale:<name>`.
 
-### 4. Ensemble Kalman & SWOT Swath Inversion (`eki_update` / `project_swath_observations`)
+### 4. Checkpointed Discrete Adjoints, Batched `ensemble_vjp`, & PyTorch/JAX Bridges
+
+Compute exact discrete vector-Jacobian products (`VJPResult`: `forward`, `d_bed`, `d_width`, `d_side_slope`, `d_manning`, `d_storage_depth`, `d_storage_slope`, `d_initial_area`, `d_initial_discharge`, `d_boundary_base`, `d_boundary_samples`, `d_source_base`, `d_source_scale`) on `"cpu"`, `"metal"`, `"cuda"`, or `"cuda-fp64"`:
+
+```python
+# Single-pass checkpointed forward + reverse loss gradient (ideal for L-BFGS-B inversion):
+def loss_fn(res: venant.Result):
+    resid = res.stage[1:] - obs_stage
+    cot_stage = np.zeros_like(res.stage)
+    cot_stage[1:] = resid
+    return 0.5 * float(np.sum(resid * resid)), cot_stage, None, None, None
+
+loss_val, vjp = venant.value_and_grad(net, loss_fn, duration=86400.0, sample_interval=900.0, backend="auto")
+
+# Direct VJP on a Network or raw Case, or batched multi-event / multi-GPU VJP across M networks:
+vjp_single = net.vjp(duration=86400.0, sample_interval=900.0, cotangent_stage=cot_s, backend="auto")
+vjps_batch = venant.ensemble_vjp(event_nets, duration=86400.0, sample_interval=900.0,
+                                 cotangent_stage=event_cots, backend="auto")
+
+# Optional zero-hard-dependency PyTorch (torch.autograd.Function) & JAX (jax.custom_vjp) bridges:
+from venant.autodiff import jax_solve, torch_solve
+```
+
+### 5. Ensemble Kalman & SWOT Swath Inversion (`eki_update` / `project_swath_observations`)
 
 Assimilate gauge or satellite water-surface elevation (`WSE`) observations across batched `solve_ensemble` runs:
 

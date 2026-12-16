@@ -2,8 +2,8 @@
   "round": "v1",
   "platform": "cuda",
   "evaluator_sha256": "9284d0283f9038b460c60a0673b236738cfd1b5f7cd347f6af9210c1f663d583",
-  "timestamp_unix": 1797388157.819,
-  "eval_wall_s": 41.642,
+  "timestamp_unix": 1797390697.455,
+  "eval_wall_s": 41.701,
   "quick_mode": false,
   "hard_gates": {
     "readonly_zones": {
@@ -25,7 +25,7 @@
       "pytest_core": true,
       "ruff": true,
       "ty": true,
-      "seconds": 22.122,
+      "seconds": 22.079,
       "failure_tail": ""
     },
     "c_property_and_mass": {
@@ -49,20 +49,20 @@
     "all_passed": true
   },
   "speed": {
-    "w1_gpu_2nd_262k_s": 0.047548,
+    "w1_gpu_2nd_262k_s": 0.047565,
     "w1_steps": 705,
-    "w2_gpu_2nd_branched_4k_s": 0.075854,
+    "w2_gpu_2nd_branched_4k_s": 0.075626,
     "w2_steps": 1649,
-    "w3_cpu_2nd_branched_32k_s": 0.27842,
+    "w3_cpu_2nd_branched_32k_s": 0.106211,
     "w3_steps": 422,
-    "w4_ensemble_256_delta_wall_s": 0.053083,
-    "w4_gpu_s": 0.037944,
-    "w5_warm_start_4k_s": 0.005285,
-    "w8_gpu_vjp_4k_s": 0.078023,
-    "w6_cuda_2nd_2m_s": 0.214479,
+    "w4_ensemble_256_delta_wall_s": 0.052567,
+    "w4_gpu_s": 0.037926,
+    "w5_warm_start_4k_s": 0.005292,
+    "w8_gpu_vjp_4k_s": 0.077876,
+    "w6_cuda_2nd_2m_s": 0.215196,
     "w6_steps": 233,
-    "w7_dual_l40s_ensemble_512_wall_s": 0.079686,
-    "w7_gpu_s": 0.050291
+    "w7_dual_l40s_ensemble_512_wall_s": 0.079879,
+    "w7_gpu_s": 0.050307
   },
   "accuracy": {
     "a1_bernoulli_2nd_stage_err_m": 0.00471158,
@@ -106,7 +106,7 @@
   },
   "x_differentiable": {
     "implemented": true,
-    "score": 63.82,
+    "score": 63.782,
     "max_score": 85.0,
     "details": {
       "d1_first_order_fd": {
@@ -145,18 +145,18 @@
       "d4_gpu_4k_vjp_parity_and_speed": {
         "backend": "cuda",
         "gpu_vs_cpu_rel_l2": 0.00014962258516973867,
-        "forward_s": 0.02261,
-        "vjp_s": 0.07771,
-        "vjp_over_forward_ratio": 3.436,
-        "points": 14.925
+        "forward_s": 0.02252,
+        "vjp_s": 0.07774,
+        "vjp_over_forward_ratio": 3.452,
+        "points": 14.889
       },
       "d5_variational_bathymetry_inversion": {
         "prior_bed_rmse_m": 0.3586,
         "posterior_bed_rmse_m": 0.0475,
         "bed_rmse_reduction_frac": 0.8675,
         "manning_rmse_reduction_frac": 0.713,
-        "seconds": 1.218,
-        "points": 14.987
+        "seconds": 1.219,
+        "points": 14.986
       },
       "d6_api_and_bridge": {
         "pass": true,
@@ -164,9 +164,9 @@
       },
       "d7_batched_ensemble_vjp": {
         "max_member_rel_err": 0.0,
-        "sequential_16_s": 0.7211,
-        "batched_16_s": 0.0491,
-        "batch_speedup_x": 14.695,
+        "sequential_16_s": 0.7221,
+        "batched_16_s": 0.049,
+        "batch_speedup_x": 14.733,
         "points": 10.0
       }
     }
@@ -177,24 +177,24 @@
     "no_speed_regression": true,
     "no_accuracy_regression": true,
     "no_regime_regression": true,
-    "single_gpu_geomean_x": 1.0575,
-    "cpu_speed_x": 0.8206,
-    "speed_geomean_x": 1.0324,
+    "single_gpu_geomean_x": 1.0572,
+    "cpu_speed_x": 2.1512,
+    "speed_geomean_x": 1.2056,
     "accuracy_geomean_x": 1.0805,
-    "speed_points": 3.189,
+    "speed_points": 18.698,
     "accuracy_points": 7.74,
-    "x_points_delta": 9.467,
-    "x_raw_score": 103.82,
-    "total_hillclimb_score": 20.396,
+    "x_points_delta": 9.429,
+    "x_raw_score": 103.782,
+    "total_hillclimb_score": 35.867,
     "speed_ratios": {
-      "w1_gpu_2nd_262k_s": 1.0956,
-      "w2_gpu_2nd_branched_4k_s": 1.0418,
-      "w3_cpu_2nd_branched_32k_s": 0.8206,
-      "w4_ensemble_256_delta_wall_s": 1.0665,
-      "w5_warm_start_4k_s": 1.0023,
-      "w6_cuda_2nd_2m_s": 1.036,
-      "w7_dual_l40s_ensemble_512_wall_s": 1.0781,
-      "w8_gpu_vjp_4k_s": 1.1574
+      "w1_gpu_2nd_262k_s": 1.0952,
+      "w2_gpu_2nd_branched_4k_s": 1.045,
+      "w3_cpu_2nd_branched_32k_s": 2.1512,
+      "w4_ensemble_256_delta_wall_s": 1.0769,
+      "w5_warm_start_4k_s": 1.0009,
+      "w6_cuda_2nd_2m_s": 1.0325,
+      "w7_dual_l40s_ensemble_512_wall_s": 1.0755,
+      "w8_gpu_vjp_4k_s": 1.1595
     },
     "accuracy_ratios": {
       "a1_bernoulli_2nd_stage_err_m": 1.1452,
