@@ -479,3 +479,17 @@ def test_device_vjp_series_and_lateral(backend: venant.Backend, scheme: venant.S
     np.testing.assert_allclose(computed.forward.stage, ref.forward.stage, atol=2e-5)
     np.testing.assert_allclose(computed.d_boundary_samples, ref.d_boundary_samples, atol=3e-4, rtol=0.01)
     assert np.isfinite(computed.d_bed).all()
+
+
+def test_alternating_cpu_tile_counts() -> None:
+    x = np.arange(4127)
+    net = venant.Network()
+    net.add_reach("r", dx=30, bed=0.04 * np.sin(x * 0.13), width=11, initial_stage=2 + 0.02 * np.cos(x * 0.15))
+    net.add_wall("r", "left")
+    net.add_wall("r", "right")
+    case = net.to_case()
+    ref = venant.solve(case, duration=24, sample_interval=12, backend="cpu", scheme="second", cpu_threads=1)
+    for n in (2, 4, 2, 5, 3):
+        out = venant.solve(case, duration=24, sample_interval=12, backend="cpu", scheme="second", cpu_threads=n)
+        np.testing.assert_array_equal(out.final_area, ref.final_area)
+        np.testing.assert_array_equal(out.final_discharge, ref.final_discharge)

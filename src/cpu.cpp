@@ -4,9 +4,10 @@
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 #else
 #include <atomic>
-#include <condition_variable>
+#include <memory>
 #include <mutex>
 #endif
 
@@ -33,6 +34,12 @@ unsigned default_cpu_threads() {
             }
         }
     }
+#ifdef __APPLE__
+    unsigned fast = 0;
+    std::size_t bytes = sizeof(fast);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &fast, &bytes, nullptr, 0) == 0 && fast)
+        return fast;
+#endif
     return std::max(1u, std::thread::hardware_concurrency());
 }
 
@@ -52,7 +59,32 @@ void run_tiles(std::size_t count, Function function) {
 
 #else
 
+// One producer and one consumer per cache line. A worker cannot miss a
+// generation because the producer waits for its individual acknowledgement.
 class WorkerPool {
+    enum : unsigned { idle, running, stop };
+    struct alignas(64) Worker {
+        std::atomic<unsigned> phase{idle};
+        std::thread thread;
+
+        void signal(unsigned next) {
+            phase.store(next,std::memory_order_release);
+            phase.notify_one();
+        }
+
+        void await_change(unsigned old) {
+            for (unsigned spin=0; spin<2048; ++spin) {
+                if (phase.load(std::memory_order_acquire) != old) return;
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield");
+#endif
+            }
+            phase.wait(old,std::memory_order_acquire);
+        }
+    };
+
 public:
     static WorkerPool& instance() {
         static WorkerPool pool;
@@ -62,99 +94,41 @@ public:
     template<class Function>
     void dispatch(std::size_t count, Function& function) {
         std::lock_guard<std::mutex> serial(dispatch_mutex_);
-        ensure_workers(count - 1);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            context_ = &function;
-            call_ = [](void* ctx, std::size_t tile) {
-                (*static_cast<Function*>(ctx))(tile);
-            };
-            active_workers_ = count - 1;
-            remaining_.store(count - 1, std::memory_order_relaxed);
-            ++generation_;
+        while (workers_.size() < count-1) {
+            const auto index = workers_.size()+1;
+            workers_.push_back(std::make_unique<Worker>());
+            auto* w = workers_.back().get();
+            try {
+                w->thread = std::thread([this,w,index] {
+                    for (;;) {
+                        w->await_change(idle);
+                        if (w->phase.load(std::memory_order_relaxed) == stop) return;
+                        call_(context_,index);
+                        w->signal(idle);
+                    }
+                });
+            } catch (...) {
+                workers_.pop_back();
+                throw;
+            }
         }
-        start_cv_.notify_all();
+        context_ = &function;
+        call_ = [](void* ctx, std::size_t tile) { (*static_cast<Function*>(ctx))(tile); };
+        for (std::size_t i=0; i<count-1; ++i) workers_[i]->signal(running);
         function(0);
-        if (remaining_.load(std::memory_order_acquire) != 0) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            done_cv_.wait(lock, [&]() {
-                return remaining_.load(std::memory_order_acquire) == 0;
-            });
-        }
+        for (std::size_t i=0; i<count-1; ++i) workers_[i]->await_change(running);
     }
 
     ~WorkerPool() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-            ++generation_;
-        }
-        start_cv_.notify_all();
-        for (auto& worker : workers_) {
-            if (worker.joinable()) {
-                worker.join();
-            }
-        }
+        for (auto& w : workers_) w->signal(stop);
+        for (auto& w : workers_) w->thread.join();
     }
 
 private:
-    WorkerPool() = default;
-
-    void ensure_workers(std::size_t needed) {
-        if (workers_.size() >= needed) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        const std::uint64_t init_gen = generation_;
-        while (workers_.size() < needed) {
-            const std::size_t worker_id = workers_.size();
-            workers_.emplace_back([this, worker_id, init_gen]() {
-                worker_loop(worker_id, init_gen);
-            });
-        }
-    }
-
-    void worker_loop(std::size_t worker_id, std::uint64_t seen_gen) {
-        while (true) {
-            void (*fn)(void*, std::size_t) = nullptr;
-            void* ctx = nullptr;
-            bool active = false;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                start_cv_.wait(lock, [&]() {
-                    return stop_ || generation_ != seen_gen;
-                });
-                if (stop_) {
-                    return;
-                }
-                seen_gen = generation_;
-                if (worker_id < active_workers_) {
-                    fn = call_;
-                    ctx = context_;
-                    active = true;
-                }
-            }
-            if (active) {
-                fn(ctx, worker_id + 1);
-                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    done_cv_.notify_one();
-                }
-            }
-        }
-    }
-
     std::mutex dispatch_mutex_;
-    std::mutex mutex_;
-    std::condition_variable start_cv_;
-    std::condition_variable done_cv_;
-    std::vector<std::thread> workers_;
+    std::vector<std::unique_ptr<Worker>> workers_;
     void (*call_)(void*, std::size_t) = nullptr;
     void* context_ = nullptr;
-    std::size_t active_workers_ = 0;
-    std::atomic<std::size_t> remaining_{0};
-    std::uint64_t generation_ = 0;
-    bool stop_ = false;
 };
 
 template<class Function>
