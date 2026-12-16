@@ -291,9 +291,14 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         // Both reductions write one maximum per group. During the update, lane
         // zero in each SIMD group is a halo and does not advance a cell.
         const NSUInteger reduction_width = std::min(threadgroup_width(reduction), threadgroup_width(update));
-        const NSUInteger update_width = second_order
+        const NSUInteger max_update_width = second_order
             ? std::min({reduction_width, threadgroup_width(predict)})
             : reduction_width;
+        // Keep small grids distributed across the GPU. Larger groups
+        // amortize the shared face halo once enough groups are resident.
+        const NSUInteger update_width = second_order && input.cells.size() < 64 * max_update_width
+            ? std::min(max_update_width, 2 * [update threadExecutionWidth])
+            : max_update_width;
         const NSUInteger update_payload = update_width - update_width / [update threadExecutionWidth];
         const NSUInteger initial_width = threadgroup_width(initial);
         const NSUInteger sample_width = second_order ? threadgroup_width(sample) : initial_width;
