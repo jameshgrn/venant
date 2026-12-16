@@ -1,4 +1,5 @@
 #include "venant/model.hpp"
+#include "venant/muscl.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -897,6 +898,12 @@ void verify(const std::filesystem::path& metallib, VerifyTarget target) {
 }
 
 void verify_second_order(const std::filesystem::path& metallib, VerifyTarget target) {
+    // A smooth quadratic extremum has equal faces below the cell mean.
+    const Cell<double> reach{0, 1, 0, 10, 0, 10};
+    const State<double> neighbor{1.997, 0};
+    const auto crest = reconstruct_cell(reach, {2., 0.}, true, reach, neighbor, true, reach, neighbor);
+    require(std::abs(crest.left.depth - 1.9995) < 1e-6 &&
+            std::abs(crest.right.depth - 1.9995) < 1e-6, "smooth parabola at a crest");
     Options options;
     options.duration = 1'200.0;
     options.sample_interval = 120.0;

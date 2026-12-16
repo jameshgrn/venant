@@ -176,6 +176,7 @@ VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> s
     const T a = conveyance_area(cell, water.h);
     const T b = cell.width + T(2) * cell.side_slope * water.h;
     const T ga = detail::gravity<T>() * a;
+    Slopes<T> right_slopes;
     if (cell.manning == T(0) && cell.storage_slope == T(0) &&
         water.u * water.u * b < T(0.81) * ga &&
         (bed_left != T(0) || bed_right != T(0) || cell.width != left.width ||
@@ -189,9 +190,36 @@ VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> s
                                    right_state.discharge - state.discharge, dxl, dxr);
         const T dh = (ga * dhead - water.u * dq) / (ga - water.u * water.u * b);
         slopes = {T(0), T(0), T(0), dh, (dq - water.u * b * dh) / a};
+        right_slopes = slopes;
+    } else if (dxl == cell.dx && dxr == cell.dx &&
+               cell.side_slope == T(0) && cell.storage_slope == T(0) &&
+               left.side_slope == T(0) && right.side_slope == T(0) &&
+               left.storage_slope == T(0) && right.storage_slope == T(0) &&
+               left.width == cell.width && right.width == cell.width) {
+        // Only a rectangular prism has depth linear in area throughout
+        // the stencil. A quadratic through its means gives kappa=1/3 MUSCL
+        // faces, including at smooth extrema where minmod flattens a crest.
+        // Fade back to the bounded slopes as the second difference grows
+        // beyond two percent of the local depth or gravity wave speed.
+        const T hl = bed_left + (water.h - wl.h);
+        const T hr = bed_right + (wr.h - water.h);
+        const T ul = water.u - wl.u;
+        const T ur = wr.u - water.u;
+        const T d2h = hr - hl;
+        const T d2u = ur - ul;
+        const T r = T(2500) * (d2h * d2h / water.h + d2u * d2u / detail::gravity<T>()) / water.h;
+        const T weight = T(1) / (T(1) + r * r);
+        const T factor = weight / (T(3) * cell.dx);
+        slopes.stage = (T(1) - weight) * slopes.stage + factor * (T(2) * hl + hr);
+        slopes.velocity = (T(1) - weight) * slopes.velocity + factor * (T(2) * ul + ur);
+        right_slopes = slopes;
+        right_slopes.stage += factor * d2h;
+        right_slopes.velocity += factor * d2u;
+    } else {
+        right_slopes = slopes;
     }
     const auto fl = extrapolate(cell, water, slopes, -T(0.5) * cell.dx);
-    const auto fr = extrapolate(cell, water, slopes, T(0.5) * cell.dx);
+    const auto fr = extrapolate(cell, water, right_slopes, T(0.5) * cell.dx);
     // Bound the area available for Rusanov transport and the reconstructed wave
     // speed relative to the cell-center CFL estimate. Use a robust low-order
     // state for abrupt sections, wetting fronts and under-resolved end slopes.
