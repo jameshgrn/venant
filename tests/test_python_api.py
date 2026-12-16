@@ -372,11 +372,14 @@ def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tm
     import venant._core as core
 
     orig_cuda = core._cuda_available()
-    monkeypatch.setattr(core, "_METAL_DEVICE_UNAVAILABLE", False)
+    orig_metal = core._metal_available()
+    monkeypatch.setattr(core, "_METAL_DEVICE_AVAILABLE", True)
     monkeypatch.setattr(core, "_CUDA_DEVICE_AVAILABLE", False)
     fake_metallib = tmp_path / "dummy.metallib"
     fake_metallib.write_bytes(b"stub")
 
+    assert venant.AUTO_GPU_MIN_CELLS == {"first": 1024, "second": 640}
+    assert isinstance(venant.__version__, str) and len(venant.__version__) > 0
     assert venant.resolve_backend("auto", cell_count=639, scheme="second", metallib=fake_metallib) == "cpu"
     assert venant.resolve_backend("auto", cell_count=640, scheme="second", metallib=fake_metallib) == "metal"
     assert venant.resolve_backend("auto", cell_count=1023, scheme="first", metallib=fake_metallib) == "cpu"
@@ -386,10 +389,14 @@ def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tm
     assert venant.resolve_backend("cuda", cell_count=10, scheme="second") == "cuda"
     assert venant.resolve_backend("cuda-fp64", cell_count=10, scheme="second") == "cuda-fp64"
 
+    monkeypatch.setattr(core, "_METAL_DEVICE_AVAILABLE", False)
+    assert venant.resolve_backend("auto", cell_count=640, scheme="second", metallib=fake_metallib) == "cpu"
+
     monkeypatch.setattr(core, "_CUDA_DEVICE_AVAILABLE", True)
     assert venant.resolve_backend("auto", cell_count=639, scheme="second") == "cpu"
     assert venant.resolve_backend("auto", cell_count=640, scheme="second") == "cuda"
     monkeypatch.setattr(core, "_CUDA_DEVICE_AVAILABLE", orig_cuda)
+    monkeypatch.setattr(core, "_METAL_DEVICE_AVAILABLE", orig_metal)
 
     with pytest.raises(ValueError, match="unknown backend"):
         venant.resolve_backend(cast(Any, "vulkan"), cell_count=100)
@@ -448,10 +455,17 @@ def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tm
         assert not scaled_ens.device.startswith("CPU")
     else:
         assert auto_large.device.startswith("CPU FP64")
-        assert core._METAL_DEVICE_UNAVAILABLE is True
+        assert core._metal_available() is False
 
 
-@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("metal", marks=pytest.mark.metal),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("cuda-fp64", marks=pytest.mark.cuda),
+    ],
+)
 @pytest.mark.parametrize("scheme", ["first", "second"])
 def test_device_vjp_series_and_lateral(backend: venant.Backend, scheme: venant.Scheme) -> None:
     n = venant.Network()
@@ -537,7 +551,15 @@ def test_linux_fork_after_multitile_cpu_solve() -> None:
     recv_conn.close()
 
 
-@pytest.mark.parametrize("backend", ["cpu", "metal", "cuda", "cuda-fp64"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param("metal", marks=pytest.mark.metal),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("cuda-fp64", marks=pytest.mark.cuda),
+    ],
+)
 def test_stationary_second_order_courant_limit(backend: venant.Backend) -> None:
     net = venant.Network()
     net.add_reach("r", dx=20, cells=33, bed=0, width=5, initial_stage=2)

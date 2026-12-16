@@ -37,7 +37,7 @@ BACKENDS: dict[str, int] = {
     "cuda-fp64": 4,
 }
 VALID_BACKENDS: tuple[str, ...] = ("auto", "metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32")
-AUTO_METAL_MIN_CELLS: dict[str, int] = {
+AUTO_GPU_MIN_CELLS: dict[str, int] = {
     "first": 1024,
     "second": 640,
 }
@@ -50,7 +50,7 @@ Backend = Literal["auto", "metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32"]
 ConcreteBackend = Literal["metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32"]
 Scheme = Literal["first", "second"]
 
-_METAL_DEVICE_UNAVAILABLE = False
+_METAL_DEVICE_AVAILABLE: bool | None = None
 _CUDA_DEVICE_AVAILABLE: bool | None = None
 
 CELL_DTYPE = np.dtype(
@@ -154,7 +154,8 @@ assert _ACTUAL_ITEMSIZES == _EXPECTED_ITEMSIZES, (
     f"ABI struct size mismatch: {_ACTUAL_ITEMSIZES} != {_EXPECTED_ITEMSIZES}"
 )
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PKG_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PKG_DIR.parents[1]
 _ERR_BUF_CAP = 1024
 
 
@@ -220,10 +221,11 @@ def _resolve_library_path() -> Path:
         candidates = ("venant_c.dll", "libvenant_c.dll")
     else:
         candidates = ("libvenant_c.so", "libvenant_c.dylib")
-    for name in candidates:
-        candidate = _REPO_ROOT / "build" / name
-        if candidate.is_file():
-            return candidate
+    for directory in (_PKG_DIR, _REPO_ROOT / "build"):
+        for name in candidates:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
     expected = _REPO_ROOT / "build" / candidates[0]
     raise FileNotFoundError(
         f"C solver shared library not found at {expected}. Build it with `cmake --build build` or set VENANT_LIB."
@@ -237,9 +239,9 @@ def _resolve_metallib_path(metallib: str | Path | None) -> bytes | None:
     env_metallib = os.environ.get("VENANT_METALLIB")
     if env_metallib:
         return env_metallib.encode("utf-8")
-    default_path = _REPO_ROOT / "build" / "venant.metallib"
-    if default_path.is_file():
-        return os.fspath(default_path).encode("utf-8")
+    for candidate in (_PKG_DIR / "venant.metallib", _REPO_ROOT / "build" / "venant.metallib"):
+        if candidate.is_file():
+            return os.fspath(candidate).encode("utf-8")
     return None
 
 
@@ -574,6 +576,7 @@ class Result:
 
     @property
     def froude(self) -> np.ndarray:
+        """Active-channel Froude number `|u| / sqrt(g * A_conv / B_conv)`."""
         h = self.depth
         a_conv = self.conveyance_area
         width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
@@ -617,6 +620,18 @@ class Result:
         return result_to_xarray(self)
 
 
+def _metal_available() -> bool:
+    global _METAL_DEVICE_AVAILABLE
+    if _METAL_DEVICE_AVAILABLE is not None:
+        return _METAL_DEVICE_AVAILABLE
+    try:
+        lib = _get_library()
+        _METAL_DEVICE_AVAILABLE = bool(lib.venant_backend_available(BACKENDS["metal"]))
+    except Exception:
+        _METAL_DEVICE_AVAILABLE = False
+    return _METAL_DEVICE_AVAILABLE
+
+
 def _cuda_available() -> bool:
     global _CUDA_DEVICE_AVAILABLE
     if _CUDA_DEVICE_AVAILABLE is not None:
@@ -653,11 +668,13 @@ def resolve_backend(
         return "cpu"
     if backend == "cpu-fp32":
         return "cpu-fp32"
-    if cell_count < AUTO_METAL_MIN_CELLS[scheme]:
+    if cell_count < AUTO_GPU_MIN_CELLS[scheme]:
         return "cpu"
     if _cuda_available():
         return "cuda"
-    if _METAL_DEVICE_UNAVAILABLE or _resolve_metallib_path(metallib) is None:
+    if not _metal_available():
+        return "cpu"
+    if metallib is not None and not Path(metallib).is_file():
         return "cpu"
     return "metal"
 
@@ -678,7 +695,6 @@ def solve(
     _trajectory: ctypes.c_void_p | None = None,
 ) -> Result:
     """Solve a prepared `Case` in memory via `libvenant_c`."""
-    global _METAL_DEVICE_UNAVAILABLE
     # Project small signed perturbations about an exactly dry state before
     # validation and volume accounting. Never modify the caller's case.
     if len(case.initial) == len(case.cells) and np.any(case.initial["area"] < 0):
@@ -743,27 +759,6 @@ def solve(
         err_buf,
         _ERR_BUF_CAP,
     )
-    if (
-        status == 2
-        and backend == "auto"
-        and effective_backend == "metal"
-        and err_buf.value.decode("utf-8", errors="replace").strip()
-        in ("no Metal device available", "Metal backend is unavailable in this build")
-    ):
-        _METAL_DEVICE_UNAVAILABLE = True
-        options.backend = BACKENDS["cpu"]
-        status = dispatch(
-            *extra,
-            ctypes.byref(case_view),
-            ctypes.byref(options),
-            _data_ptr(samples_buf),
-            sample_cap,
-            _data_ptr(final_buf),
-            cell_count,
-            ctypes.byref(stats),
-            err_buf,
-            _ERR_BUF_CAP,
-        )
     _check_status(status, err_buf)
 
     samples_2d = samples_buf.reshape((time_count, gauge_count))

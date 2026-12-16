@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ._core import (
+    _ERR_BUF_CAP,
     CELL_DTYPE,
     DRY_DEPTH,
     GRAVITY,
@@ -83,6 +84,7 @@ def _transpose(gauges: tuple[_GaugeSpec, ...], a: np.ndarray | None, count: int)
 class _Recording:
     def __init__(self, case: Case, network: Network | None, **options: Any) -> None:
         self.handle = ctypes.c_void_p()
+        self._release = _get_library().venant_release_trajectory
         # The caller may reuse or mutate the tables inside a loss callback.
         # Native output capacities must always match the recorded trajectory.
         self.initial_area = case.initial["area"].copy()
@@ -103,7 +105,7 @@ class _Recording:
 
     def close(self) -> None:
         if self.handle.value:
-            _get_library().venant_release_trajectory(self.handle)
+            self._release(self.handle)
             self.handle.value = None
 
     def __del__(self) -> None:
@@ -124,7 +126,7 @@ class _Recording:
         initial = np.empty(len(self.initial_area), dtype=STATE_DTYPE)
         b, values, bases = (np.empty(n) for n in self.sizes)
         scales = np.empty_like(bases)
-        err = ctypes.create_string_buffer(1024)
+        err = ctypes.create_string_buffer(_ERR_BUF_CAP)
         arrays = (s, q, a, z, cells, initial, b, values, bases, scales)
         status = _get_library().venant_pullback(
             self.handle, *(None if x is None else _data_ptr(x) for x in arrays), err, len(err)
@@ -237,7 +239,9 @@ def _estimate_peak_cfl_rate(case: Case) -> float:
         return 0.0
     a_conv = h * (c["width"] + c["side_slope"] * h)
     u = np.where(wet & (a_conv > 0.0), np.abs(case.initial["discharge"]) / np.maximum(a_conv, 1e-12), 0.0)
-    rate = (u + np.sqrt(GRAVITY * h)) / np.maximum(c["cfl_dx"], 1e-6)
+    c_bound = np.sqrt(GRAVITY * h)
+    rate_speed = u + np.where(c["storage_slope"] > 0.0, np.maximum(c_bound, u), c_bound)
+    rate = rate_speed / np.maximum(c["cfl_dx"], 1e-6)
     return float(np.max(rate[wet]))
 
 
@@ -337,7 +341,11 @@ def ensemble_vjp(
     flows = validate(cotangent_discharge, "cotangent_discharge", True)
     areas = validate(cotangent_final_area, "cotangent_final_area", False)
     finals = validate(cotangent_final_discharge, "cotangent_final_discharge", False)
-    if resolved in ("cpu", "cpu-fp32") or count == 1:
+    if resolved == "cpu-fp32":
+        raise ValueError(
+            "adjoint recording is not supported for backend 'cpu-fp32'; use 'cpu', 'metal', 'cuda', or 'cuda-fp64'"
+        )
+    if resolved == "cpu" or count == 1:
         solo_opts = dict(options, backend=backend)
         return tuple(
             _value_and_grad(c, net, lambda _: (0.0, stages[i], flows[i], areas[i], finals[i]), **solo_opts)[1]
@@ -354,7 +362,7 @@ def ensemble_vjp(
         device: int | None = None,
     ) -> tuple[VJPResult, ...]:
         lib = _get_library()
-        err = ctypes.create_string_buffer(1024)
+        err = ctypes.create_string_buffer(_ERR_BUF_CAP)
         if device is not None:
             _check_status(lib.venant_select_cuda_device(device, err, len(err)), err)
         packed, cells, gauges = _pack_cases(s_cases)

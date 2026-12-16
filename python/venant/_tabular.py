@@ -151,6 +151,12 @@ def result_to_xarray(result: Result) -> xr.Dataset:
         "bed_m": ("gauge", np.array([s.bed_m for s in stations], dtype=np.float64), {"units": "m"}),
         "width_m": ("gauge", np.array([s.width_m for s in stations], dtype=np.float64), {"units": "m"}),
         "side_slope": ("gauge", np.array([s.side_slope for s in stations], dtype=np.float64)),
+        "storage_depth_m": (
+            "gauge",
+            np.array([s.storage_depth_m for s in stations], dtype=np.float64),
+            {"units": "m"},
+        ),
+        "storage_slope": ("gauge", np.array([s.storage_slope for s in stations], dtype=np.float64)),
     }
     ts = result.timestamps
     if ts is not None:
@@ -397,7 +403,7 @@ def _as_int_array(arr: np.ndarray, col: str, label: str) -> np.ndarray:
 
 
 def _endpoint_cell_props(net: Network, reach: str, end: ReachEnd) -> tuple[float, float, float, float, float, float]:
-    r_idx = list(net._reaches).index(reach)
+    r_idx = net._reach_indices[reach]
     info = net._reaches[reach]
     local_i = 0 if end == "left" else info.count - 1
     c = net._cells[r_idx][local_i]

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from ._bundle import load_network, save_network, schema_spec
+from ._core import VALID_BACKENDS
 
 if TYPE_CHECKING:
     from . import Network
@@ -161,7 +162,7 @@ def _build_parser() -> _JsonArgumentParser:
     solve_p.add_argument("--sample-interval", type=float, required=True, help="Output sampling interval in seconds.")
     solve_p.add_argument(
         "--backend",
-        choices=("auto", "metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32"),
+        choices=VALID_BACKENDS,
         default="auto",
         help="Execution backend (default: auto).",
     )

@@ -6,8 +6,6 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from shapely.geometry import LineString, MultiLineString, Point
-from shapely.ops import linemerge
 
 from ._tabular import (
     _apply_boundaries,
@@ -28,6 +26,8 @@ from ._tabular import (
 )
 
 if TYPE_CHECKING:
+    from shapely.geometry import LineString
+
     from . import Network, ReachEnd
 
 
@@ -42,6 +42,10 @@ def _extract_raw_geometries(table: Any) -> list[Any] | None:
             return None
         raw = table["geometry"]
         return list(raw) if not isinstance(raw, np.ndarray) else raw.tolist()
+    geom_col_name = getattr(table, "_geometry_column_name", None)
+    if isinstance(geom_col_name, str) and hasattr(table, "columns") and geom_col_name in table.columns:
+        col = table[geom_col_name]
+        return col.tolist() if hasattr(col, "tolist") else list(col)
     if hasattr(table, "columns") and "geometry" in table.columns:
         col = table["geometry"]
         return col.tolist() if hasattr(col, "tolist") else list(col)
@@ -55,6 +59,9 @@ def _extract_reach_linestrings(reaches: Any, reach_names: list[str]) -> tuple[di
         return {}, is_geo
     if len(raw_geoms) != len(reach_names):
         raise ValueError(f"reaches geometry length ({len(raw_geoms)}) does not match row count ({len(reach_names)})")
+
+    from shapely.geometry import LineString, MultiLineString
+    from shapely.ops import linemerge
 
     out: dict[str, LineString] = {}
     for i, (r_name, geom) in enumerate(zip(reach_names, raw_geoms)):
@@ -277,8 +284,10 @@ def _resolve_point_table(
             resolved_dists.append(None)
             continue
 
-        pt: Point | None = None
+        pt: Any = None
         if raw_geoms is not None and raw_geoms[i] is not None:
+            from shapely.geometry import Point
+
             g = raw_geoms[i]
             if not isinstance(g, Point) or g.is_empty:
                 raise ValueError(f"{label} row {i} geometry must be a non-empty Point, got {type(g).__name__}")
@@ -288,6 +297,8 @@ def _resolve_point_table(
             if (xv is None) != (yv is None):
                 raise ValueError(f"{label} row {i} must specify both 'x' and 'y' or neither")
             if xv is not None and yv is not None:
+                from shapely.geometry import Point
+
                 pt = Point(xv, yv)
 
         if pt is None:
@@ -913,6 +924,7 @@ def network_from_hydrography(
         else:
             stg_arr = bed_arr + default_h_f
 
+        q_arr = np.where(stg_arr > bed_arr, float(init_qs[i]), 0.0)
         net.add_reach(
             r_name,
             dx=dx_val,
@@ -923,7 +935,7 @@ def network_from_hydrography(
             storage_depth=float(storage_depths[i]),
             storage_slope=float(storage_slopes[i]),
             initial_stage=stg_arr,
-            initial_discharge=float(init_qs[i]) if (stg_arr > bed_arr).all() else 0.0,
+            initial_discharge=q_arr,
             cells=n_c,
         )
 

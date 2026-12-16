@@ -23,8 +23,6 @@ from ._core import (
     WALL_BOUNDARY,
     Backend,
     Case,
-    GaugeLocation,
-    GaugeStation,
     Result,
     Scheme,
     depth_from_total_area,
@@ -65,7 +63,12 @@ _COL_BOUNDS: dict[str, tuple[float | None, bool]] = {
 
 @dataclass(frozen=True, slots=True)
 class EnsembleResult:
-    """Combined output of a batched multi-network or parameter-sweep simulation."""
+    """Combined output of a batched multi-network or parameter-sweep simulation.
+
+    Each member `Result` in `results` carries its own interpolated gauge hydrographs
+    and final cell states, while `steps`, `gpu_seconds`, `boundary_volume`,
+    `gross_boundary_volume`, and `volume_residual` reflect the packed executing shard.
+    """
 
     run_ids: tuple[str, ...]
     results: tuple[Result, ...]
@@ -246,6 +249,8 @@ class EnsembleResult:
         beds = np.array([[s.bed_m for s in res.stations] for res in self.results], dtype=np.float64)
         widths = np.array([[s.width_m for s in res.stations] for res in self.results], dtype=np.float64)
         slopes = np.array([[s.side_slope for s in res.stations] for res in self.results], dtype=np.float64)
+        storage_depths = np.array([[s.storage_depth_m for s in res.stations] for res in self.results], dtype=np.float64)
+        storage_slopes = np.array([[s.storage_slope for s in res.stations] for res in self.results], dtype=np.float64)
 
         coords["bed_m"] = (
             ("gauge", beds[0], {"units": "m"}) if np.all(beds == beds[0]) else (("run", "gauge"), beds, {"units": "m"})
@@ -256,6 +261,16 @@ class EnsembleResult:
             else (("run", "gauge"), widths, {"units": "m"})
         )
         coords["side_slope"] = ("gauge", slopes[0]) if np.all(slopes == slopes[0]) else (("run", "gauge"), slopes)
+        coords["storage_depth_m"] = (
+            ("gauge", storage_depths[0], {"units": "m"})
+            if np.all(storage_depths == storage_depths[0])
+            else (("run", "gauge"), storage_depths, {"units": "m"})
+        )
+        coords["storage_slope"] = (
+            ("gauge", storage_slopes[0])
+            if np.all(storage_slopes == storage_slopes[0])
+            else (("run", "gauge"), storage_slopes)
+        )
 
         if any(s.location is not None for s in ref.stations):
             ref_locs = tuple(s.location for s in ref.stations)
@@ -399,81 +414,10 @@ def _unpack_member_result(
     final_area: np.ndarray,
     final_discharge: np.ndarray,
 ) -> Result:
-    from . import _lerp_gauge_series, _lerp_scalar
+    from . import _build_gauge_stations, _interpolate_gauge_outputs
 
-    stations = tuple(
-        GaugeStation(
-            name=g.name,
-            bed_m=(
-                float(cells["bed"][g.left_cell])
-                if g.right_cell is None
-                else _lerp_scalar(
-                    float(cells["bed"][g.left_cell]),
-                    float(cells["bed"][g.right_cell]),
-                    g.weight,
-                )
-            ),
-            width_m=(
-                float(cells["width"][g.left_cell])
-                if g.right_cell is None
-                else _lerp_scalar(
-                    float(cells["width"][g.left_cell]),
-                    float(cells["width"][g.right_cell]),
-                    g.weight,
-                )
-            ),
-            side_slope=(
-                float(cells["side_slope"][g.left_cell])
-                if g.right_cell is None
-                else _lerp_scalar(
-                    float(cells["side_slope"][g.left_cell]),
-                    float(cells["side_slope"][g.right_cell]),
-                    g.weight,
-                )
-            ),
-            location=GaugeLocation(reach=g.reach, distance_m=g.distance_m),
-            storage_depth_m=(
-                float(cells["storage_depth"][g.left_cell])
-                if g.right_cell is None
-                else _lerp_scalar(
-                    float(cells["storage_depth"][g.left_cell]),
-                    float(cells["storage_depth"][g.right_cell]),
-                    g.weight,
-                )
-            ),
-            storage_slope=(
-                float(cells["storage_slope"][g.left_cell])
-                if g.right_cell is None
-                else _lerp_scalar(
-                    float(cells["storage_slope"][g.left_cell]),
-                    float(cells["storage_slope"][g.right_cell]),
-                    g.weight,
-                )
-            ),
-        )
-        for g in net._gauges
-    )
-
-    stage = np.ascontiguousarray(raw_stage, dtype=np.float64)
-    discharge = np.ascontiguousarray(raw_discharge, dtype=np.float64)
-    if net._gauges and any(g.right_cell is not None for g in net._gauges):
-        left_idx = np.empty(len(net._gauges), dtype=np.intp)
-        right_idx = np.empty(len(net._gauges), dtype=np.intp)
-        weights = np.empty(len(net._gauges), dtype=np.float64)
-        cursor = 0
-        for i, g in enumerate(net._gauges):
-            left_idx[i] = cursor
-            if g.right_cell is None:
-                right_idx[i] = cursor
-                weights[i] = 0.0
-                cursor += 1
-            else:
-                right_idx[i] = cursor + 1
-                weights[i] = g.weight
-                cursor += 2
-        stage = _lerp_gauge_series(stage, left_idx, right_idx, weights)
-        discharge = _lerp_gauge_series(discharge, left_idx, right_idx, weights)
-
+    stations = _build_gauge_stations(net._gauges, cells)
+    stage, discharge = _interpolate_gauge_outputs(net._gauges, raw_stage, raw_discharge)
     return replace(
         raw,
         stage=stage,
