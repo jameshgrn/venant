@@ -8,7 +8,7 @@ from typing import Literal
 import numpy as np
 import pytest
 
-import hydro
+import venant
 
 
 def _excess_kurtosis(x: np.ndarray) -> float:
@@ -20,7 +20,7 @@ def _excess_kurtosis(x: np.ndarray) -> float:
 @pytest.mark.parametrize("scheme", ["first", "second"])
 def test_zero_storage_slope_matches_baseline_identically(scheme: Literal["first", "second"]) -> None:
     bed = np.linspace(4.0, 0.0, 40)
-    net_base = hydro.Network()
+    net_base = venant.Network()
     net_base.add_reach(
         "r",
         dx=100.0,
@@ -35,7 +35,7 @@ def test_zero_storage_slope_matches_baseline_identically(scheme: Literal["first"
     net_base.add_pulse_boundary("r", "right", "stage", base=2.0)
     net_base.add_gauge("mid", "r", distance_m=2000.0)
 
-    net_zero = hydro.Network()
+    net_zero = venant.Network()
     net_zero.add_reach(
         "r",
         dx=100.0,
@@ -77,7 +77,7 @@ def test_compound_lake_at_rest_and_wetting_drying(scheme: Literal["first", "seco
     water_level = 1.85
     initial_stage = np.maximum(water_level, bed)
 
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "lake",
         dx=30.0,
@@ -114,8 +114,8 @@ def test_compound_storage_attenuates_flood_peak_and_kurtosis(scheme: Literal["fi
     q_in = 120.0 + 780.0 * np.exp(-0.5 * tau * tau) ** 2
     assert _excess_kurtosis(q_in) > 5.0
 
-    def build_case(stor_slope: float) -> hydro.Network:
-        net = hydro.Network()
+    def build_case(stor_slope: float) -> venant.Network:
+        net = venant.Network()
         net.add_reach(
             "main",
             dx=dx,
@@ -164,7 +164,7 @@ def test_compound_storage_metal_matches_cpu(scheme: Literal["first", "second"]) 
     dx = 250.0
     slope = 3.5e-4
     bed = slope * (count - (np.arange(count, dtype=np.float64) + 0.5)) * dx
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "main",
         dx=dx,
@@ -219,7 +219,7 @@ def test_warm_start_steady_equilibrium_and_round_trip(tmp_path: Path) -> None:
         "distance_m": [150.0],
     }
 
-    net = hydro.Network.from_hydrography(
+    net = venant.Network.from_hydrography(
         reaches,
         max_dx=400.0,
         min_reach_length_m=600.0,
@@ -237,7 +237,7 @@ def test_warm_start_steady_equilibrium_and_round_trip(tmp_path: Path) -> None:
     assert not [d for d in diags if d.severity == "error"]
 
     reaches_no_stor = dict(reaches, storage_slope=[0.0, 0.0, 0.0])
-    net_no_stor = hydro.Network.from_hydrography(
+    net_no_stor = venant.Network.from_hydrography(
         reaches_no_stor,
         max_dx=400.0,
         min_reach_length_m=600.0,
@@ -259,14 +259,14 @@ def test_warm_start_steady_equilibrium_and_round_trip(tmp_path: Path) -> None:
     # Bundle save/load round-trip preserves compound storage identically
     bundle_dir = tmp_path / "compound_bundle"
     net.save(bundle_dir)
-    loaded = hydro.Network.load(bundle_dir)
+    loaded = venant.Network.load(bundle_dir)
     res_loaded = loaded.solve(duration=7200.0, sample_interval=360.0, backend="cpu", scheme="second")
     assert np.array_equal(res_loaded.stage, res.stage)
     assert np.array_equal(res_loaded.discharge, res.discharge)
     assert np.array_equal(res_loaded.final_area, res.final_area)
 
     # Ensemble width_scale preserves water depth in presence of overbank storage
-    ens = hydro.sweep_ensemble(
+    ens = venant.sweep_ensemble(
         net,
         {"run_id": ["narrow", "wide"], "width_scale": [0.85, 1.15]},
         duration=600.0,
@@ -291,7 +291,7 @@ def test_legacy_cells_table_without_storage_columns_defaults_to_zero() -> None:
         "end": ["left", "right"],
         "kind": ["wall", "wall"],
     }
-    net = hydro.Network.from_tables(cells, boundaries=boundaries)
+    net = venant.Network.from_tables(cells, boundaries=boundaries)
     assert np.all(net._cells[0]["storage_depth"] == 0.0)
     assert np.all(net._cells[0]["storage_slope"] == 0.0)
 
@@ -306,7 +306,7 @@ def test_legacy_cells_table_without_storage_columns_defaults_to_zero() -> None:
     ],
 )
 def test_invalid_compound_storage_parameters_rejected(kwargs: dict[str, float], match: str) -> None:
-    net = hydro.Network()
+    net = venant.Network()
     with pytest.raises(ValueError, match=match):
         net.add_reach(
             "bad",

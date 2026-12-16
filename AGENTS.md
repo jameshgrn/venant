@@ -1,13 +1,14 @@
-# Agent Guide (`hydro`)
+# Agent Guide (`venant`)
 
-Apple-silicon Metal + multicore CPU solver for unsteady 1D Saint-Venant open-channel flow on connected river networks.
+Apple-silicon Metal + NVIDIA CUDA (single- & multi-GPU sharded) + multicore CPU solver and checkpointed discrete adjoint engine for unsteady 1D Saint-Venant open-channel flow on connected river networks.
 
 ## Core Invariants & Units
 
 - **SI units everywhere**: length/elevation/stage/depth in `m`, area in `m²`, discharge in `m³/s`, velocity in `m/s`, time in `s`, Manning roughness $n$ in `s/m^(1/3)` (`g = 9.80665 m/s²`).
+- **32-byte GPU cell ABI**: `sizeof(venant::Cell<float>) == 32` bytes (`sizeof(venant::Cell<double>) == sizeof(VenantCell) == 64` bytes). Never bloat `Cell<T>`.
 - **Reach orientation**: each reach runs from `"left"` (index `0`, `distance_m = 0`) to `"right"` (index `count - 1`, `distance_m = length`). `discharge` is signed along the reach (**positive toward `"right"`**, negative on flow reversal).
-- **Open-port validity**: `stage` boundaries, `discharge` boundaries, and 3-way `junctions` use linearized outgoing characteristics and **require wet (`depth > 1e-5 m`) and subcritical (`Fr < 1`) adjacent states**. Interior cells support wetting and drying (`depth = 0`) and transcritical jumps; reflecting `"wall"` boundaries support dry/supercritical cells.
-- **Workflow rule for real rivers**: always run `net.warm_start()` (1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known.
+- **All-regime ports, junctions, & wet/dry interiors**: interior cells, `"wall"` boundaries, `stage` boundaries, `discharge` boundaries, and 3-way `junctions` handle dry (`depth = 0`, perched tributaries, draining mudflats) and transcritical/supercritical (`Fr >= 1`) states without `NaN` crashes while conserving mass (`net.inspect(...)` flags dry/supercritical open ports as warnings).
+- **Workflow rule for real rivers**: always run `net.warm_start()` (native C++ 1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known.
 
 ## Build & Selective Testing
 
@@ -17,24 +18,24 @@ cmake --build build --parallel
 
 # Fast targeted checks (do not run multi-minute accuracy sweeps routinely):
 ctest --test-dir build -L cpu --output-on-failure
-ctest --test-dir build -L metal --output-on-failure
-uv run pytest -q tests/test_python_api.py
-uv run ruff check python tests benchmarks
-uv run ty check python tests
+ctest --test-dir build -L metal --output-on-failure   # or -L cuda on Linux/NVIDIA
+uv run --no-sync pytest -q tests/test_python_api.py tests/test_adjoint.py tests/test_autodiff.py
+uv run --no-sync ruff check python tests benchmarks
+uv run --no-sync ty check python tests
 ```
 
-## Python API (`python/hydro`)
+## Python API (`python/venant`)
 
 ### 1. Fit bathymetry, warm-start, inspect, and solve
 
 ```python
 import duckdb
-import hydro
+import venant
 
 # Optional: fit surveyed (station_m, elevation_m) transect to trapezoid
-sec = hydro.fit_transect(stations_m, elevations_m, stage_range=(2.0, 12.0), manning=0.028)
+sec = venant.fit_transect(stations_m, elevations_m, stage_range=(2.0, 12.0), manning=0.028)
 
-net = hydro.Network()
+net = venant.Network()
 net.add_reach("main", dx=250.0, bed=bed_z, width=sec.width_m, side_slope=sec.side_slope,
               manning=sec.manning, storage_depth=4.5, storage_slope=20.0, initial_stage=bed_z + 2.0)
 net.add_series_boundary("main", "left", "discharge", times=[0.0, 86400.0], values=[800.0, 2400.0])
@@ -44,12 +45,12 @@ net.add_lateral_series("main", times=[0.0, 86400.0], values=[-120.0, -350.0], di
 net.add_lateral_pulse("main", base=25.0, start_m=500.0, end_m=2500.0, name="runoff")
 net.add_gauge("mid", "main", distance_m=5000.0)
 
-net.warm_start()  # Computes steady GVF initial_area & initial_discharge in-place
+net.warm_start()  # Native C++ steady GVF initial_area & initial_discharge in-place
 diags = net.inspect(duration=86400.0)
 assert not [d for d in diags if d.severity == "error"], diags
 
 res = net.solve(duration=86400.0, sample_interval=900.0, backend="auto", scheme="second")
-# backend="auto" (default) picks "cpu" below 640 cells (2nd-order) / 1,024 cells (1st-order) and "metal" above.
+# Backends: "auto", "cpu", "metal" (Apple Silicon), "cuda" (FP32+Kahan), "cuda-fp64".
 
 # Zero-copy SQL query directly over Result via Arrow PyCapsule:
 con = duckdb.connect()
@@ -71,48 +72,71 @@ Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relati
 - `source_series` (optional): `reach`, `time_s` (or `timestamp`), `value`, optional `name`, `distance_m`, `start_m`, `end_m`, `per_meter`.
 - `gauges`: `name` (or `gauge`), `reach`, `distance_m` (or `Point` `geometry` / `x`, `y` in `from_hydrography`).
 
-Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `hydro.Network.load("case_dir")`.
+Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `venant.Network.load("case_dir")`.
 
-### 3. Single-Dispatch GPU Ensembles (`sweep_ensemble` / `solve_ensemble`)
+### 3. Single- & Multi-GPU Ensembles (`sweep_ensemble` / `solve_ensemble`)
 
-Pack hundreds of parameter realizations into one GPU launch to saturate Apple Silicon:
+Pack hundreds of parameter realizations into a single native C++/GPU dispatch (automatically sharding across multiple visible CUDA GPUs when `M >= 4`):
 
 ```python
 params = {"run_id": ["low_n", "base", "high_n"], "manning_scale": [0.85, 1.0, 1.15]}
-ens = hydro.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0, backend="metal")
+ens = venant.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0, backend="metal")
 # Query all runs at once in DuckDB:
 con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").show()
 ```
 Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`, `lateral_scale`, `source_scale:<name>`.
 
-### 4. Ensemble Kalman & SWOT Swath Inversion (`eki_update` / `project_swath_observations`)
+### 4. Checkpointed Discrete Adjoints, Batched `ensemble_vjp`, & PyTorch/JAX Bridges
+
+Compute exact discrete vector-Jacobian products (`VJPResult`: `forward`, `d_bed`, `d_width`, `d_side_slope`, `d_manning`, `d_storage_depth`, `d_storage_slope`, `d_initial_area`, `d_initial_discharge`, `d_boundary_base`, `d_boundary_samples`, `d_source_base`, `d_source_scale`) on `"cpu"`, `"metal"`, `"cuda"`, or `"cuda-fp64"`:
+
+```python
+# Single-pass checkpointed forward + reverse loss gradient (ideal for L-BFGS-B inversion):
+def loss_fn(res: venant.Result):
+    resid = res.stage[1:] - obs_stage
+    cot_stage = np.zeros_like(res.stage)
+    cot_stage[1:] = resid
+    return 0.5 * float(np.sum(resid * resid)), cot_stage, None, None, None
+
+loss_val, vjp = venant.value_and_grad(net, loss_fn, duration=86400.0, sample_interval=900.0, backend="auto")
+
+# Direct VJP on a Network or raw Case, or batched multi-event / multi-GPU VJP across M networks:
+vjp_single = net.vjp(duration=86400.0, sample_interval=900.0, cotangent_stage=cot_s, backend="auto")
+vjps_batch = venant.ensemble_vjp(event_nets, duration=86400.0, sample_interval=900.0,
+                                 cotangent_stage=event_cots, backend="auto")
+
+# Optional zero-hard-dependency PyTorch (torch.autograd.Function) & JAX (jax.custom_vjp) bridges:
+from venant.autodiff import jax_solve, torch_solve
+```
+
+### 5. Ensemble Kalman & SWOT Swath Inversion (`eki_update` / `project_swath_observations`)
 
 Assimilate gauge or satellite water-surface elevation (`WSE`) observations across batched `solve_ensemble` runs:
 
 ```python
-macro_edges = hydro.decompose_macro_edges(reaches_df)  # Maximal degree-2 chains between junctions/ports
+macro_edges = venant.decompose_macro_edges(reaches_df)  # Maximal degree-2 chains between junctions/ports
 
 # Project single-pass SWOT WSE into (bias, xtrk_roll) nuisance modes + roll-free orthogonal WSE:
-g_proj, y_proj, sig_proj, orth_slice = hydro.project_swath_observations(
+g_proj, y_proj, sig_proj, orth_slice = venant.project_swath_observations(
     g_pass, y_pass, sigma_orth=0.05, xtrk_m=xtrk_dist_m, sigma_bias=0.16, sigma_roll_per_10km=0.14
 )
-alpha = hydro.morozov_inflation(g_proj, y_proj, sig_proj, target_rmse=0.06, eval_mask=orth_slice)
+alpha = venant.morozov_inflation(g_proj, y_proj, sig_proj, target_rmse=0.06, eval_mask=orth_slice)
 if alpha is not None:
-    u_ens = hydro.eki_update(u_ens, g_proj, y_proj, sig_proj, alpha=alpha, svd_tol=0.0, rng=42)
+    u_ens = venant.eki_update(u_ens, g_proj, y_proj, sig_proj, alpha=alpha, svd_tol=0.0, rng=42)
 ```
 
 ## JSON CLI & MCP Server
 
 ```sh
 # Machine-readable JSON CLI:
-uv run python -m hydro schema
-uv run python -m hydro inspect path/to/bundle --duration 86400
-uv run python -m hydro warm-start path/to/bundle
-uv run python -m hydro solve path/to/bundle --duration 86400 --sample-interval 900 \
+uv run python -m venant schema
+uv run python -m venant inspect path/to/bundle --duration 86400
+uv run python -m venant warm-start path/to/bundle
+uv run python -m venant solve path/to/bundle --duration 86400 --sample-interval 900 \
   --backend metal --scheme second --output out.parquet \
   --sql "SELECT gauge, MAX(stage_m) AS peak_stage_m FROM res GROUP BY gauge"
 
-# Zero-dependency stdio MCP server (exposes hydro_schema, hydro_inspect,
-# hydro_warm_start, hydro_solve, hydro_fit_transect):
-uv run python -m hydro.mcp
+# Zero-dependency stdio MCP server (exposes venant_schema, venant_inspect,
+# venant_warm_start, venant_solve, venant_fit_transect):
+uv run python -m venant.mcp
 ```

@@ -114,9 +114,9 @@ def run_lisflood(args, fixture, output):
             "simulated_s": terminal, "steps": steps, **analytic_error(h[NY // 2], q[NY // 2], terminal)}
 
 
-def run_hydro(args, fixture, output):
+def run_venant(args, fixture, output):
     profile = output / "profile.csv"
-    command = [args.hydro, args.metallib, profile]
+    command = [args.venant, args.metallib, profile]
     if args.adaptive:
         command.append(str(args.terminal))
     wall, log = timed_command(command, fixture, output / "run.log")
@@ -127,7 +127,7 @@ def run_hydro(args, fixture, output):
     require(len(data) == NX, (profile, len(data)))
     h = [float(row["depth_m"]) for row in data]
     q = [float(row["unit_discharge_m2_s"]) for row in data]
-    return {"backend": "hydro Metal 1D", "wall_s": wall, "solver_s": float(timings[1]),
+    return {"backend": "venant Metal 1D", "wall_s": wall, "solver_s": float(timings[1]),
             "gpu_s": float(timings[2]), "simulated_s": args.terminal,
             "steps": int(timings[3]), **analytic_error(h, q, args.terminal)}
 
@@ -135,7 +135,7 @@ def run_hydro(args, fixture, output):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lisflood", required=True, type=Path)
-    parser.add_argument("--hydro", required=True, type=Path)
+    parser.add_argument("--venant", required=True, type=Path)
     parser.add_argument("--metallib", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--repeats", type=int, default=5)
@@ -143,7 +143,7 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    for name in ("lisflood", "hydro", "metallib", "out"):
+    for name in ("lisflood", "venant", "metallib", "out"):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=False)
     fixture = args.out / "fixture"
@@ -151,7 +151,7 @@ def main():
     write_fixture(fixture, args.adaptive)
     rows = []
     for i in range(args.repeats):
-        methods = [("lisflood", run_lisflood), ("hydro", run_hydro)]
+        methods = [("lisflood", run_lisflood), ("venant", run_venant)]
         if i % 2 == 1:
             methods.reverse()
         for name, run in methods:

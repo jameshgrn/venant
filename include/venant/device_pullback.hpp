@@ -1,0 +1,376 @@
+#pragma once
+
+#include "venant/muscl.hpp"
+
+#ifdef __METAL_VERSION__
+#define VA_GLOBAL device
+#define VA_LOCAL threadgroup
+#define VA_DEVICE
+#define VA_SYNC threadgroup_barrier(metal::mem_flags::mem_threadgroup)
+#elif defined(__CUDACC__)
+#define VA_GLOBAL
+#define VA_LOCAL
+#define VA_DEVICE __device__
+#define VA_SYNC __syncthreads()
+#else
+#define VA_GLOBAL
+#endif
+
+namespace venant { namespace reverse {
+
+using tangent::Dual;
+enum : Index { none = 0xffffffffu, group = 128 };
+
+struct Launch {
+    Index n, count, obs_count, step, slot, phase, second, compensated;
+};
+
+struct End {
+    Port port;
+    Index ids[3];
+    Index kind, force;
+};
+
+template<class T> struct Load { T value, slope, bar; };
+template<class T> struct Tick { T dt; Index sample, adaptive; };
+template<class T> struct Change { T mass, momentum, lateral; };
+template<class T> struct Frame {
+    State<T> u, mid;
+    T error;
+    Change<T> change[2];
+    CellReconstruction<T> faces[2];
+};
+template<class T> struct Node {
+    Cell<T> cell;
+    Links links;
+    Index source, gauge;
+    // area, discharge, bed, width, side slope, Manning n, bench, storage slope
+    T bar[8];
+    T mid[2], direct[2], flux[2], dt;
+    T face[2][8];
+};
+template<class T> struct Event {
+    Index begin, end, load_begin, load_end;
+    T cfl, time_bar;
+};
+template<class T> struct Peak { T rate, time, dt; Index id; };
+
+template<class T> struct Grid {
+    Launch p;
+    VA_GLOBAL Node<T>* nodes;
+    VA_GLOBAL Frame<T>* frames;
+    VA_GLOBAL const End* ends;
+    VA_GLOBAL Load<T>* loads;
+    VA_GLOBAL const Tick<T>* ticks;
+    VA_GLOBAL const State<T>* obs;
+    VA_GLOBAL Event<T>* clock;
+
+    VENANT_HD VA_GLOBAL Frame<T>& frame(Index i) const { return frames[p.slot*p.n+i]; }
+    VENANT_HD VA_GLOBAL Load<T>& load(Index id, Index phase) const {
+        return loads[(2*p.step+phase)*p.count+id];
+    }
+    VENANT_HD State<T> state(Index i) const { return p.phase ? frame(i).mid : frame(i).u; }
+    VENANT_HD ReconstructedFace<T> face(Index i, Index side) const {
+        return side ? frame(i).faces[p.phase].right : frame(i).faces[p.phase].left;
+    }
+};
+
+#if defined(__METAL_VERSION__) || defined(__CUDACC__)
+template<class T> VA_DEVICE inline Cell<Dual<T>> active_cell(Cell<T> c, Index k) {
+    return {{c.bed,T(k==2)},{c.width,T(k==3)},{c.side_slope,T(k==4)},c.dx,
+            {c.manning,T(k==5)},c.cfl_dx,{c.storage_depth,T(k==6)},{c.storage_slope,T(k==7)}};
+}
+
+template<class T> VA_DEVICE inline State<Dual<T>> active_state(State<T> s, Index k) {
+    return {{s.area,T(k==0)},{s.discharge,T(k==1)}};
+}
+
+template<class T> VA_DEVICE inline ReconstructedFace<Dual<T>> active_face(ReconstructedFace<T> f, Index k) {
+    return {{f.bed,T(k==0)}, {f.width,T(k==1)}, {f.side_slope,T(k==2)}, {f.depth,T(k==3)},
+            {f.velocity,T(k==4)}, {f.pressure_correction,T(k==5)},
+            {f.storage_depth,T(k==6)}, {f.storage_slope,T(k==7)}};
+}
+
+template<class T> VA_DEVICE inline CellReconstruction<T> reconstruct(
+        bool second, Cell<T> c, State<T> u, bool hl, Cell<T> l, State<T> ul, bool hr, Cell<T> r, State<T> ur) {
+    if (second) return reconstruct_cell(c,u,hl,l,ul,hr,r,ur);
+    const auto w = detail::water(c,u);
+    const ReconstructedFace<T> f{c.bed,c.width,c.side_slope,w.h,w.u,T(0),c.storage_depth,c.storage_slope};
+    return {f,f};
+}
+
+template<class T> VA_DEVICE inline void prepare(Grid<T> w, Index i) {
+    if (i >= w.p.n) return;
+    const auto links = w.nodes[i].links;
+    const Index l = links.left & port_bit ? i : links.left;
+    const Index r = links.right & port_bit ? i : links.right;
+    w.frame(i).faces[w.p.phase] = reconstruct(w.p.second,w.nodes[i].cell,w.state(i),
+        l!=i,w.nodes[l].cell,w.state(l),r!=i,w.nodes[r].cell,w.state(r));
+}
+
+template<class T> VA_DEVICE inline PortFlux<T> boundary(ReconstructedFace<T> f, End e, T value) {
+    const Boundary<T> b{0,e.kind,value,T(0),T(0),T(0),0,0};
+    auto flux = boundary_flux<T>(face_geometry(f),face_state(f),e.port,b,T(0),nullptr);
+    flux.momentum += f.pressure_correction;
+    return flux;
+}
+
+template<class T> VA_DEVICE inline PortFlux<T> junction_part(JunctionFlux<T> f, Index k) {
+    return k == 0 ? f.first : (k == 1 ? f.second : f.third);
+}
+
+template<class T> VA_DEVICE inline JunctionFlux<T> junction(
+        ReconstructedFace<T> a, Port pa, ReconstructedFace<T> b, Port pb, ReconstructedFace<T> c, Port pc) {
+    auto flux = junction_flux(face_geometry(a),face_state(a),pa,face_geometry(b),face_state(b),pb,
+                              face_geometry(c),face_state(c),pc);
+    flux.first.momentum += a.pressure_correction;
+    flux.second.momentum += b.pressure_correction;
+    flux.third.momentum += c.pressure_correction;
+    return flux;
+}
+
+template<class T> VA_DEVICE inline PortFlux<T> value(Grid<T> w, Index i, Index side, Index other) {
+    const auto f = w.face(i,side);
+    if (!(other & port_bit)) {
+        const auto g = w.face(other,!side);
+        const auto flux = side ? muscl_flux(f,g) : muscl_flux(g,f);
+        return {flux.mass, side ? flux.left_momentum : flux.right_momentum};
+    }
+    const auto id = other & ~port_bit;
+    const auto e = w.ends[id];
+    if (e.kind != none) return boundary(f,e,w.load(e.force,w.p.phase).value);
+    const auto a = w.ends[e.ids[0]].port, b = w.ends[e.ids[1]].port, c = w.ends[e.ids[2]].port;
+    const auto j = junction(w.face(a.cell,a.end),a,w.face(b.cell,b.end),b,w.face(c.cell,c.end),c);
+    return junction_part(j,e.ids[0]==id ? 0 : (e.ids[1]==id ? 1 : 2));
+}
+
+template<class T> struct Update { State<T> u; T err; };
+
+template<class T> VA_DEVICE inline Update<T> local_update(Cell<T> c, State<T> u, T err,
+        Change<T> r, Change<T> s, T dt, bool second, bool predictor, bool compensated) {
+    const T ratio = dt/c.dx;
+    const T d1 = ratio*r.mass;
+    const T start = detail::larger(T(0),u.area-err);
+    const auto lat = detail::resolve_lateral(c, detail::water(c,u).u,
+                                             detail::larger(T(0),start+d1),r.lateral,dt);
+    const T da = lat.clamped_to_dry ? -start : d1 + lat.delta_area;
+    const T dq = ratio*r.momentum + lat.delta_discharge;
+    const T a = lat.clamped_to_dry ? T(0) : u.area + (da-err);
+    if (!second) {
+        T q = u.discharge + dq;
+        if (a <= area(c,detail::dry_depth<T>())) q = T(0);
+        else if (c.manning != T(0) && q != T(0)) q = detail::manning_discharge(c,q,depth(c,a),dt);
+        return {{a,q},compensated && !lat.clamped_to_dry ? (a-u.area)-(da-err) : T(0)};
+    }
+    const auto carry = imex_stage1(c,u,a,dq,dt);
+    const State<T> mid{a,carry.q1};
+    if (predictor) return {mid,T(0)};
+    const T d2 = ratio*s.mass;
+    const auto lat2 = detail::resolve_lateral(c,detail::water(c,mid).u,
+                                              detail::larger(T(0),a+d2),s.lateral,dt);
+    const T da2 = lat2.clamped_to_dry ? -a : d2+lat2.delta_area;
+    const T dq2 = ratio*s.momentum+lat2.delta_discharge;
+    const T ea = lat2.clamped_to_dry ? T(0) : a+da2;
+    const T y = T(0.5)*(da+da2)-err;
+    const T a2 = compensated ? u.area+y : T(0.5)*(u.area+ea);
+    return {imex_stage2<false>(c,u,carry.q_part,carry.theta,a2,ea,dq2,dt).state,
+            compensated ? (a2-u.area)-y : T(0)};
+}
+
+template<class T> VA_DEVICE inline void evolve(Grid<T> w, Index i) {
+    if (i >= w.p.n) return;
+    const auto link = w.nodes[i].links;
+    const auto l = value(w,i,0,link.left), r = value(w,i,1,link.right);
+    const auto source = w.nodes[i].source;
+    const T q = source != none ? w.load(source,w.p.phase).value : T(0);
+    VA_GLOBAL auto& f = w.frame(i);
+    f.change[w.p.phase] = Change<T>{l.mass-r.mass,l.momentum-r.momentum,q};
+    const bool predict = w.p.second && !w.p.phase;
+    const auto out = local_update(w.nodes[i].cell,f.u,f.error,f.change[0],
+                                  w.p.phase ? Change<T>(f.change[1]) : Change<T>{},w.ticks[w.p.step].dt,
+                                  w.p.second,predict,w.p.compensated);
+    if (predict) f.mid = out.u;
+    else {
+        w.frame(i+w.p.n).u = out.u;
+        w.frame(i+w.p.n).error = out.err;
+    }
+}
+
+// One lane per scalar, no atomic scatter. The correction pass needs the
+// flux cotangent before the predictor can absorb the intermediate adjoint.
+template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
+    // Keep each SIMD group on the same partial so inactive derivatives
+    // can exit together, including unused source terms and bed elevation.
+    const Index k = gid/w.p.n + (w.p.phase ? 11 : 0), i = gid%w.p.n;
+    if (k >= 15 || k == 2 || (w.p.phase && (k < 11 || k > 12))) return;
+    VA_GLOBAL auto& node = w.nodes[i];
+    if ((k == 10 || k == 13) && node.source == none) return;
+    VA_GLOBAL const auto& f = w.frame(i);
+    const auto x = active_state(f.u,k);
+    const auto c = active_cell(node.cell,k);
+    const auto d = f.change[0];
+    const auto e = w.p.second ? Change<T>(f.change[1]) : Change<T>{};
+    const Change<Dual<T>> a{{d.mass,T(k==8)}, {d.momentum,T(k==9)}, {d.lateral,T(k==10)}};
+    const Change<Dual<T>> b{{e.mass,T(k==11)}, {e.momentum,T(k==12)}, {e.lateral,T(k==13)}};
+    const Dual<T> dt{w.ticks[w.p.step].dt,T(k==14)};
+    const Dual<T> err{f.error};
+    const auto y = local_update(c,x,err,a,b,dt,w.p.second,false,w.p.compensated).u;
+    T bar = node.bar[0]*y.area.d + node.bar[1]*y.discharge.d;
+    if (w.p.phase) {
+        node.flux[k-11] = bar;
+        return;
+    }
+    if (w.p.second) {
+        const auto mid = local_update(c,x,err,a,b,dt,true,true,w.p.compensated).u;
+        bar += node.mid[0]*mid.area.d + node.mid[1]*mid.discharge.d;
+    }
+    if (k < 2) node.direct[k] = bar;
+    else if (k < 8) node.bar[k] += bar;
+    else if (k < 10) node.flux[k-8] = bar;
+    else if (k == 14) node.dt = bar;
+    else if ((k == 10 || k == 13) && node.source != none) w.load(node.source,k==13).bar = bar;
+}
+
+template<class T> VA_DEVICE inline T port_dot(Grid<T> w, Port p, PortFlux<Dual<T>> f) {
+    VA_GLOBAL const auto& n = w.nodes[p.cell];
+    return (p.end ? T(-1) : T(1))*(n.flux[0]*f.mass.d+n.flux[1]*f.momentum.d);
+}
+
+template<class T> VA_DEVICE inline void transpose_faces(Grid<T> w, Index gid) {
+    const Index i = gid%w.p.n, field = gid/w.p.n;
+    if (field >= 16) return;
+    const Index side = field/8, k = field%8;
+    VA_GLOBAL auto& n = w.nodes[i];
+    if (k == 5) {
+        n.face[side][k] = side ? -n.flux[1] : n.flux[1];
+        return;
+    }
+    const auto f = active_face(w.face(i,side),k);
+    const auto other = side ? n.links.right : n.links.left;
+    T bar = 0;
+    if (!(other & port_bit)) {
+        const auto g = active_face(w.face(other,!side),none);
+        const auto flux = side ? muscl_flux(f,g) : muscl_flux(g,f);
+        const auto l = side ? i : other;
+        const auto r = side ? other : i;
+        bar = (w.nodes[r].flux[0]-w.nodes[l].flux[0])*flux.mass.d +
+              w.nodes[r].flux[1]*flux.right_momentum.d - w.nodes[l].flux[1]*flux.left_momentum.d;
+    } else {
+        const Index id = other & ~port_bit;
+        const auto e = w.ends[id];
+        if (e.kind != none) {
+            VA_GLOBAL auto& src = w.load(e.force,w.p.phase);
+            bar = port_dot(w,e.port,boundary(f,e,Dual<T>(src.value)));
+            if (k == 0)
+                src.bar = port_dot(w,e.port,boundary(active_face(w.face(i,side),none),e,Dual<T>(src.value,1)));
+        } else {
+            const auto a = w.ends[e.ids[0]].port,b = w.ends[e.ids[1]].port,c = w.ends[e.ids[2]].port;
+            const auto j = junction(active_face(w.face(a.cell,a.end),e.ids[0]==id ? k : none),a,
+                                    active_face(w.face(b.cell,b.end),e.ids[1]==id ? k : none),b,
+                                    active_face(w.face(c.cell,c.end),e.ids[2]==id ? k : none),c);
+            bar = port_dot(w,a,j.first) + port_dot(w,b,j.second) + port_dot(w,c,j.third);
+        }
+    }
+    n.face[side][k] = bar;
+}
+
+template<class T> VA_DEVICE inline T dot_face(VA_GLOBAL const T* b, ReconstructedFace<Dual<T>> f) {
+    return b[0]*f.bed.d + b[1]*f.width.d + b[2]*f.side_slope.d + b[3]*f.depth.d +
+           b[4]*f.velocity.d + b[5]*f.pressure_correction.d + b[6]*f.storage_depth.d + b[7]*f.storage_slope.d;
+}
+
+template<class T> VA_DEVICE inline T from_stencil(Grid<T> w, Index i, Index j, Index k) {
+    VA_GLOBAL const auto& n = w.nodes[j];
+    const auto l = n.links.left & port_bit ? j : n.links.left;
+    const auto r = n.links.right & port_bit ? j : n.links.right;
+    const auto v = reconstruct(w.p.second,active_cell(n.cell,j==i?k:none),active_state(w.state(j),j==i?k:none),
+                  l!=j,active_cell(w.nodes[l].cell,l==i?k:none),active_state(w.state(l),l==i?k:none),
+                  r!=j,active_cell(w.nodes[r].cell,r==i?k:none),active_state(w.state(r),r==i?k:none));
+    return dot_face(n.face[0],v.left)+dot_face(n.face[1],v.right);
+}
+
+template<class T> VA_DEVICE inline void transpose_reconstruction(Grid<T> w, Index gid) {
+    const Index i = gid%w.p.n, k = gid/w.p.n;
+    if (k >= 8 || k == 5) return;
+    VA_GLOBAL auto& n = w.nodes[i];
+    // Below the storage bench, only the explicit face geometry depends
+    // on the two storage parameters. Neighbor depths have no such term.
+    if (k >= 6 && (n.cell.storage_slope == T(0) ||
+                   w.state(i).area <= conveyance_area(n.cell,n.cell.storage_depth))) {
+        n.bar[k] += n.face[0][k] + n.face[1][k];
+        return;
+    }
+    T bar = from_stencil(w,i,i,k);
+    if (w.p.second) {
+        const auto l = n.links.left,r = n.links.right;
+        if (!(l & port_bit)) bar += from_stencil(w,i,l,k);
+        if (!(r & port_bit) && r != l) bar += from_stencil(w,i,r,k);
+    }
+    if (k >= 2) n.bar[k] += bar;
+    else if (w.p.phase) n.mid[k] = bar;
+    else n.bar[k] = n.direct[k]+bar;
+}
+
+template<class T> VA_DEVICE inline void inject(Grid<T> w, Index i) {
+    if (i >= w.p.n) return;
+    VA_GLOBAL auto& n = w.nodes[i];
+    if (n.gauge == none) return;
+    const auto v = w.obs[w.ticks[w.p.step].sample*w.p.obs_count+n.gauge];
+    const auto c = n.cell;
+    const T h = depth(c,w.frame(i+w.p.n).u.area);
+    const T over = detail::larger(T(0),h-c.storage_depth);
+    const T da = v.area/(c.width+2*(c.side_slope*h+c.storage_slope*over));
+    n.bar[0] += da;
+    n.bar[1] += v.discharge;
+    n.bar[2] += v.area;
+    n.bar[3] -= h*da;
+    n.bar[4] -= h*h*da;
+    n.bar[6] += 2*c.storage_slope*over*da;
+    n.bar[7] -= over*over*da;
+}
+
+template<class T> VA_DEVICE inline void transpose_time(Grid<T> w, Index lane, VA_LOCAL Peak<T>* partials) {
+    VA_GLOBAL auto& event = w.clock[lane/group];
+    lane %= group;
+    Peak<T> a{T(0),T(0),T(0),event.begin};
+    const auto step = w.ticks[w.p.step];
+    for (Index i=event.begin+lane; i<event.end; i+=group) {
+        const auto rate = cfl_rate(w.nodes[i].cell,w.frame(i).u);
+        if (rate > a.rate) { a.rate=rate; a.id=i; }
+        a.dt += w.nodes[i].dt;
+    }
+    for (Index i=event.load_begin+lane; i<event.load_end; i+=group) {
+        const auto src = w.load(i,0);
+        a.time += src.bar*src.slope;
+        if (w.p.second) {
+            const auto src2 = w.load(i,1);
+            a.time += src2.bar*src2.slope;
+            a.dt += src2.bar*src2.slope;
+        }
+    }
+    partials[lane] = a;
+    VA_SYNC;
+    for (Index stride=group/2; stride>0; stride>>=1) {
+        if (lane < stride) {
+            const auto b = partials[lane+stride];
+            if (b.rate > a.rate || (b.rate == a.rate && b.id < a.id)) { a.rate=b.rate; a.id=b.id; }
+            a.time += b.time;
+            a.dt += b.dt;
+            partials[lane] = a;
+        }
+        VA_SYNC;
+    }
+    const auto sum = partials[0];
+    const T future = event.time_bar;
+    VA_SYNC;
+    if (lane == 0) event.time_bar = sum.time + (step.sample ? -sum.dt : future);
+    // A time step imposed by another event is fixed for this partial.
+    // A tied CFL constraint retains the local derivative on each event.
+    if (lane < 8 && step.adaptive && sum.rate > T(0) && step.dt*sum.rate >= event.cfl) {
+        VA_GLOBAL auto& n = w.nodes[sum.id];
+        const auto rate = cfl_rate(active_cell(n.cell,lane),active_state(w.frame(sum.id).u,lane));
+        n.bar[lane] -= (sum.dt + future)*step.dt*rate.d/sum.rate;
+    }
+}
+#endif
+}} // namespace venant::reverse

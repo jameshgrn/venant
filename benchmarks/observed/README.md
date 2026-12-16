@@ -44,7 +44,7 @@ cc -O2 -I "$dss/heclib/heclib_c/src/headers" benchmarks/observed/extract_dss.c \
 case_dir="$data/cairo-1985-500m"
 uv run python benchmarks/observed/cairo.py prepare "$inputs" "$case_dir" --dx 500
 for scheme in first second; do
-  build/hydro_observed "$case_dir/case.txt" build/hydro.metallib \
+  build/venant_observed "$case_dir/case.txt" build/venant.metallib \
     "$case_dir/${scheme}_hydrographs.csv" "$scheme"
   uv run python benchmarks/observed/cairo.py score "$case_dir" "$case_dir/${scheme}_hydrographs.csv" "$scheme"
 done

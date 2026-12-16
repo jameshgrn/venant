@@ -1,4 +1,4 @@
-#include "hydro/model.hpp"
+#include "venant/model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 
 namespace {
 
-using namespace hydro;
+using namespace venant;
 using Clock = std::chrono::steady_clock;
 using Path = std::filesystem::path;
 
@@ -153,11 +153,11 @@ void check_reference_id(const Path& directory, bool create) {
     std::ifstream input(path);
     std::string id;
     if (input >> id) {
-        if (id != HYDRO_REFERENCE_ID) throw std::runtime_error("reference source mismatch, use a fresh directory");
+        if (id != VENANT_REFERENCE_ID) throw std::runtime_error("reference source mismatch, use a fresh directory");
     } else if (create && std::filesystem::is_empty(directory)) {
         std::ofstream output(path);
         output.exceptions(std::ios::failbit | std::ios::badbit);
-        output << HYDRO_REFERENCE_ID << '\n';
+        output << VENANT_REFERENCE_ID << '\n';
         output.close();
     } else {
         throw std::runtime_error("missing reference source ID, generate the reference in a fresh directory");
@@ -381,7 +381,9 @@ SteadySection steady_section(double x) {
     return {stage - h, width, side, {area, discharge}};
 }
 
-void convergence(bool use_metal, const Path& metallib) {
+enum class AccBackend { cpu, metal, cuda, cuda_fp64 };
+
+void convergence(AccBackend backend, const Path& metallib) {
     Options options;
     options.duration = 240;
     options.sample_interval = options.duration;
@@ -405,8 +407,10 @@ void convergence(bool use_metal, const Path& metallib) {
                     input.links.push_back({(i + n - 1) % n, (i + 1) % n});
                 }
                 validate(input, options);
-                const auto result = use_metal ? solve_metal(input, options, metallib, scheme)
-                                              : solve_cpu(input, options, scheme);
+                const auto result = backend == AccBackend::metal ? solve_metal(input, options, metallib, scheme)
+                                  : backend == AccBackend::cuda ? solve_cuda(input, options, scheme)
+                                  : backend == AccBackend::cuda_fp64 ? solve_cuda_fp64(input, options, scheme)
+                                  : solve_cpu(input, options, scheme);
                 double area = 0;
                 double discharge = 0;
                 for (Index i = 0; i < n; ++i) {
@@ -447,20 +451,24 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("reference needs a twofold refinement of 8 to 8192 cells per reach");
             }
             std::filesystem::create_directories(argv[2]);
-            reference(argv[2], static_cast<hydro::Index>(coarse), static_cast<hydro::Index>(fine));
+            reference(argv[2], static_cast<venant::Index>(coarse), static_cast<venant::Index>(fine));
         } else if (command == "convergence" && argc == 3) {
             const std::string_view target = argv[2];
             if (target == "--cpu") {
-                convergence(false, {});
+                convergence(AccBackend::cpu, {});
+            } else if (target == "--cuda") {
+                convergence(AccBackend::cuda, {});
+            } else if (target == "--cuda-fp64") {
+                convergence(AccBackend::cuda_fp64, {});
             } else {
-                convergence(true, target);
+                convergence(AccBackend::metal, target);
             }
         } else if (command == "race" && argc == 4) {
             race(argv[2], argv[3]);
         } else {
-            std::cerr << "usage: hydro_accuracy reference OUT [COARSE FINE]\n"
-                      << "       hydro_accuracy convergence [--cpu|METALLIB]\n"
-                      << "       hydro_accuracy race METALLIB OUT\n";
+            std::cerr << "usage: venant_accuracy reference OUT [COARSE FINE]\n"
+                      << "       venant_accuracy convergence [--cpu|--cuda|--cuda-fp64|METALLIB]\n"
+                      << "       venant_accuracy race METALLIB OUT\n";
             return 2;
         }
     } catch (const std::exception& error) {

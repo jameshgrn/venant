@@ -1,5 +1,5 @@
-#include "hydro/model.hpp"
-#include "hydro/physics.hpp"
+#include "venant/model.hpp"
+#include "venant/physics.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +13,7 @@
 
 namespace {
 
-using namespace hydro;
+using namespace venant;
 using Path = std::filesystem::path;
 
 class CaseReader {
@@ -61,8 +61,9 @@ struct ObservedCase {
 
 ObservedCase load_case(const Path& file) {
     CaseReader read(file);
-    read.expect("hydro_case");
-    if (read.read<unsigned>("version") != 1) throw std::runtime_error("unsupported case version");
+    read.expect("venant_case");
+    const auto version = read.read<unsigned>("version");
+    if (version != 1 && version != 2) throw std::runtime_error("unsupported case version");
     ObservedCase model;
     auto& input = model.input;
     read.expect("time");
@@ -90,12 +91,14 @@ ObservedCase load_case(const Path& file) {
             const double width = read.read<double>("bottom width");
             const double side = read.read<double>("bank slope");
             const double manning = read.read<double>("Manning coefficient");
+            const double storage_depth = version == 2 ? read.read<double>("storage depth") : 0.0;
+            const double storage_slope = version == 2 ? read.read<double>("storage slope") : 0.0;
             const double stage = read.read<double>("initial elevation");
             const double q = read.read<double>("initial discharge");
-            if (!(stage >= bed) || !(dx > 0) || !std::isfinite(dx)) {
+            if (!(stage >= bed) || !(dx > 0) || !std::isfinite(dx) || !(storage_slope >= 0)) {
                 throw std::runtime_error("invalid initial elevation or cell length in " + name);
             }
-            const Cell<double> cell{bed, width, side, dx, manning, dx};
+            const Cell<double> cell{bed, width, side, dx, manning, dx, storage_depth, storage_slope};
             input.cells.push_back(cell);
             input.initial.push_back({area(cell, stage - bed), q});
             const Index i = first + j;
@@ -172,7 +175,7 @@ ObservedCase load_case(const Path& file) {
     return model;
 }
 
-enum class Backend { metal, cpu, cpu_fp32 };
+enum class Backend { metal, cuda, cuda_fp64, cpu, cpu_fp32 };
 
 void simulate(const ObservedCase& model, const Path& shader, const Path& output,
               Scheme scheme, Backend backend) {
@@ -181,6 +184,10 @@ void simulate(const ObservedCase& model, const Path& shader, const Path& output,
     Result result;
     if (backend == Backend::metal) {
         result = solve_metal(model.input, model.options, shader, scheme);
+    } else if (backend == Backend::cuda) {
+        result = solve_cuda(model.input, model.options, scheme);
+    } else if (backend == Backend::cuda_fp64) {
+        result = solve_cuda_fp64(model.input, model.options, scheme);
     } else if (backend == Backend::cpu_fp32) {
         result = solve_cpu_fp32(model.input, model.options, scheme);
     } else {
@@ -221,10 +228,11 @@ void simulate(const ObservedCase& model, const Path& shader, const Path& output,
 } // namespace
 
 int main(int argc, char** argv) {
-    Backend backend = Backend::metal;
+    Backend backend = venant::cuda_available() ? Backend::cuda
+                    : (venant::metal_available() ? Backend::metal : Backend::cpu);
     std::vector<std::string_view> positional;
     auto print_usage = []() {
-        std::cerr << "usage: hydro_observed CASE METALLIB HYDROGRAPHS [first|second] [--backend metal|cpu|cpu-fp32]\n";
+        std::cerr << "usage: venant_observed CASE METALLIB HYDROGRAPHS [first|second] [--backend metal|cuda|cuda-fp64|cpu|cpu-fp32]\n";
         return 2;
     };
     for (int i = 1; i < argc; ++i) {
@@ -233,6 +241,8 @@ int main(int argc, char** argv) {
             if (i + 1 == argc) return print_usage();
             const std::string_view value = argv[++i];
             if (value == "metal") backend = Backend::metal;
+            else if (value == "cuda") backend = Backend::cuda;
+            else if (value == "cuda-fp64") backend = Backend::cuda_fp64;
             else if (value == "cpu") backend = Backend::cpu;
             else if (value == "cpu-fp32") backend = Backend::cpu_fp32;
             else return print_usage();
@@ -252,7 +262,7 @@ int main(int argc, char** argv) {
         const auto scheme = order == "second" ? Scheme::second_order : Scheme::first_order;
         simulate(model, positional[1], positional[2], scheme, backend);
     } catch (const std::exception& error) {
-        std::cerr << "hydro_observed: " << error.what() << '\n';
+        std::cerr << "venant_observed: " << error.what() << '\n';
         return 1;
     }
 }

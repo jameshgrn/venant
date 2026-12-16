@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import geopandas as gpd
-import hydro
+import venant
 import numpy as np
 import pandas as pd
 import pytest
@@ -24,8 +24,8 @@ from benchmarks.sacramento_delta.real_swot_eki import (  # noqa: E402
 )
 
 
-def _mock_result(stage_arr: np.ndarray) -> hydro.Result:
-    return cast(hydro.Result, SimpleNamespace(stage=stage_arr))
+def _mock_result(stage_arr: np.ndarray) -> venant.Result:
+    return cast(venant.Result, SimpleNamespace(stage=stage_arr))
 
 
 def test_irregular_swot_swath_eki_cancels_partial_swath_bias_and_xtrk_roll_tilt() -> None:
@@ -41,7 +41,7 @@ def test_irregular_swot_swath_eki_cancels_partial_swath_bias_and_xtrk_roll_tilt(
     xtrk_vals = np.array([42.0, 45.0, 48.0, 51.0, 54.0, 57.0], dtype=np.float64)
 
     # Ensemble forward state: u[0] shifts scene level; u[1] controls non-planar backwater curvature
-    results: list[hydro.Result] = []
+    results: list[venant.Result] = []
     for j in range(n_j):
         st = np.zeros((len(grid), len(bin_names)), dtype=np.float64)
         for ti in range(len(grid)):

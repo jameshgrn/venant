@@ -1,15 +1,15 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "hydro/model.hpp"
-#include "hydro/muscl.hpp"
+#include "venant/adjoint.hpp"
+#include "venant/muscl.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
-namespace hydro {
+namespace venant {
 namespace {
 
 // Buffer indices and wire types match solver.metal.
@@ -183,6 +183,76 @@ void check_errors(Index errors) {
 
 } // namespace
 
+bool metal_available() {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        return device != nil;
+    }
+}
+
+double metal_stream_triad_gbps(std::size_t n_floats) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device || n_floats == 0) {
+            return 0.0;
+        }
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        NSString* src = @"#include <metal_stdlib>\n"
+                         "using namespace metal;\n"
+                         "kernel void triad(device float* a [[buffer(0)]],\n"
+                         "                  device const float* b [[buffer(1)]],\n"
+                         "                  device const float* c [[buffer(2)]],\n"
+                         "                  constant uint& n [[buffer(3)]],\n"
+                         "                  uint gid [[thread_position_in_grid]]) {\n"
+                         "    if (gid < n) a[gid] = b[gid] + 3.0f * c[gid];\n"
+                         "}\n";
+        NSError* err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        if (!lib) {
+            throw std::runtime_error("Metal triad compile failed: " + error_text(err));
+        }
+        id<MTLComputePipelineState> pso = pipeline(device, lib, @"triad");
+        id<MTLBuffer> buf_a = buffer<float>(device, n_floats, @"triad_a");
+        id<MTLBuffer> buf_b = buffer<float>(device, n_floats, @"triad_b");
+        id<MTLBuffer> buf_c = buffer<float>(device, n_floats, @"triad_c");
+        auto* pa = contents<float>(buf_a);
+        auto* pb = contents<float>(buf_b);
+        auto* pc = contents<float>(buf_c);
+        for (std::size_t i = 0; i < n_floats; ++i) {
+            pa[i] = 0.0f;
+            pb[i] = 1.0f;
+            pc[i] = 2.0f;
+        }
+        const Index n32 = as_index(n_floats);
+        const NSUInteger width = 256;
+        const NSUInteger groups = groups_for(n_floats, width);
+        std::vector<double> samples;
+        for (int iter = 0; iter < 11; ++iter) {
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:buf_a offset:0 atIndex:0];
+            [enc setBuffer:buf_b offset:0 atIndex:1];
+            [enc setBuffer:buf_c offset:0 atIndex:2];
+            [enc setBytes:&n32 length:sizeof(n32) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (iter >= 2) {
+                const double dt = [cmd GPUEndTime] - [cmd GPUStartTime];
+                if (dt > 0.0) {
+                    samples.push_back((3.0 * static_cast<double>(n_floats) * sizeof(float)) / (dt * 1e9));
+                }
+            }
+        }
+        if (samples.empty()) return 0.0;
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    }
+}
+
 Result solve_metal(const Case& input, const Options& options, const std::filesystem::path& metallib,
                    Scheme scheme) {
     @autoreleasepool {
@@ -221,9 +291,14 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         // Both reductions write one maximum per group. During the update, lane
         // zero in each SIMD group is a halo and does not advance a cell.
         const NSUInteger reduction_width = std::min(threadgroup_width(reduction), threadgroup_width(update));
-        const NSUInteger update_width = second_order
+        const NSUInteger max_update_width = second_order
             ? std::min({reduction_width, threadgroup_width(predict)})
             : reduction_width;
+        // Keep small grids distributed across the GPU. Larger groups
+        // amortize the shared face halo once enough groups are resident.
+        const NSUInteger update_width = second_order && input.cells.size() < 64 * max_update_width
+            ? std::min(max_update_width, 2 * [update threadExecutionWidth])
+            : max_update_width;
         const NSUInteger update_payload = update_width - update_width / [update threadExecutionWidth];
         const NSUInteger initial_width = threadgroup_width(initial);
         const NSUInteger sample_width = second_order ? threadgroup_width(sample) : initial_width;
@@ -347,7 +422,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         }
         const float cfl = positive_float(options.cfl);
         *contents<DeviceOptions>(buffers[options_slot]) = {
-            second_order ? std::min(cfl, 0.40f) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
+            second_order ? std::min(cfl, float(second_order_cfl(input))) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
             as_index(input.boundaries.size()), as_index(input.junctions.size()), as_index(input.gauges.size()),
             interval_count, as_index(update_groups), as_index(input.sources.size())
         };
@@ -361,7 +436,17 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         if (second_order) {
             result.device += " (MUSCL SSPRK2)";
         }
-        const unsigned batch_steps = options.batch_steps != 0
+        auto* trace = options.trace;
+        const auto save = trace ? pipeline(device, library, @"save_clock") : nil;
+        const auto snapshot = trace ? pipeline(device, library, @"save_state") : nil;
+        const auto bytes = 3 * input.cells.size() * sizeof(float);
+        const unsigned windows = bytes <= (8u << 20) ? 4 : 1;
+        id<MTLBuffer> clocks = nil;
+        if (trace) {
+            trace->compensated = true;
+            clocks = buffer<Clock>(device, windows * Trajectory::window, @"Step clocks");
+        }
+        const unsigned default_steps = trace ? Trajectory::window : options.batch_steps != 0
             ? options.batch_steps
             : static_cast<unsigned>(std::clamp<std::size_t>(
                   2'000'000 / std::max<std::size_t>(1, input.cells.size()), 64, 512));
@@ -378,6 +463,16 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     }
                 }
                 const auto previous_steps = clock->steps;
+                const bool resident = trace && trace->snapshots.size()+windows <= Trajectory::effective_budget()/bytes;
+                const auto batch_steps = resident ? windows*Trajectory::window : default_steps;
+                id<MTLBuffer> page = nil;
+                if (resident) {
+                    page = buffer<float>(device,windows*3*input.cells.size(),@"Checkpoints");
+                } else if (trace) {
+                    trace->checkpoints.emplace_back(read_states_as_double(buffers[state_in_slot], input.cells.size()));
+                    const auto* err = contents<float>(buffers[area_err_in_slot]);
+                    trace->errors.emplace_back(err, err + input.cells.size());
+                }
                 if (previous_steps == 0) {
                     dispatch(encoder, reduction, update_groups, update_width);
                     if (initial_groups != 0) {
@@ -394,8 +489,16 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                                 offset:0 atIndex:area_err_in_slot];
                     [encoder setBuffer:buffers[alternate ? area_err_in_slot : area_err_out_slot]
                                 offset:0 atIndex:area_err_out_slot];
+                    if (resident && step % Trajectory::window == 0) {
+                        [encoder setBuffer:page offset:(step/Trajectory::window)*bytes atIndex:rk_phase_slot];
+                        dispatch(encoder,snapshot,groups_for(input.cells.size(),128),128);
+                    }
                     // The previous update supplied the CFL partials for this step.
                     dispatch(encoder, choose, 1, choose_width);
+                    if (trace) {
+                        [encoder setBuffer:clocks offset:step * sizeof(Clock) atIndex:rk_phase_slot];
+                        dispatch(encoder, save, 1, 1);
+                    }
                     if (second_order) {
                         if (endpoint_groups != 0) {
                             const Index phase = 0;
@@ -445,6 +548,20 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                         detail + ")");
                 }
                 check_errors(*errors);
+                if (trace) {
+                    if (resident) {
+                        std::shared_ptr<void> owner((__bridge_retained void*)page, [](void* ptr) {
+                            CFRelease(ptr);
+                        });
+                        for (unsigned j=0; j<clock->steps-previous_steps; j+=Trajectory::window)
+                            trace->snapshots.push_back({owner,(j/Trajectory::window)*bytes});
+                    }
+                    const auto* recorded = contents<Clock>(clocks);
+                    for (unsigned j = 0; j < clock->steps - previous_steps; ++j) {
+                        const auto& q = recorded[j];
+                        trace->steps.push_back({q.forcing_time, q.dt, q.write_sample ? q.interval : 0});
+                    }
+                }
                 if (clock->interval < interval_count && clock->steps == previous_steps) {
                     throw std::runtime_error("Metal command batch did not advance the simulation");
                 }
@@ -482,4 +599,67 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
     }
 }
 
-} // namespace hydro
+} // namespace venant
+
+#include "venant/device_record.hpp"
+
+namespace venant {
+void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge) {
+    @autoreleasepool {
+        reverse::Record<float> r(tr,g,stage,discharge);
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        NSError* error = nil;
+        auto path = [NSString stringWithUTF8String:tr.library.c_str()];
+        auto library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+        if (!library || !queue) throw std::runtime_error("Metal pullback setup failed: "+error_text(error));
+        id<MTLComputePipelineState> pipes[] = {
+            pipeline(device,library,@"va_prepare"), pipeline(device,library,@"va_evolve"),
+            pipeline(device,library,@"va_inject"), pipeline(device,library,@"va_update"),
+            pipeline(device,library,@"va_faces"), pipeline(device,library,@"va_recon"),
+            pipeline(device,library,@"va_time")};
+        auto nodes = upload(device,r.nodes,@"Pullback nodes");
+        auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+1),@"Replay");
+        auto loads = upload(device,r.loads,@"Forcing");
+        auto time = upload(device,r.events,@"Clock adjoints");
+        id<MTLBuffer> buffers[] = {nodes,frames,upload(device,r.ends,@"Ports"),loads,
+                                   upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),time};
+        auto restore = pipeline(device,library,@"restore_state");
+        NSMutableArray<id<MTLCommandBuffer>>* pending = [NSMutableArray array];
+        auto drain = [&] {
+            [pending.lastObject waitUntilCompleted];
+            for (id<MTLCommandBuffer> batch in pending)
+                if ([batch status] != MTLCommandBufferStatusCompleted)
+                    throw std::runtime_error("Metal pullback failed: "+error_text([batch error]));
+            [pending removeAllObjects];
+        };
+        id<MTLCommandBuffer> commands;
+        id<MTLComputeCommandEncoder> enc;
+        r.execute([&](const Trajectory::Snapshot* checkpoint) {
+            if (!checkpoint)
+                std::copy(r.initial.begin(),r.initial.end(),contents<reverse::Frame<float>>(frames));
+            commands = [queue commandBuffer];
+            enc = [commands computeCommandEncoder];
+            if (!enc) throw std::runtime_error("failed to encode Metal reverse step");
+            for (unsigned i=0; i<7; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:1+i];
+            if (checkpoint) {
+                [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)checkpoint->page.get() offset:checkpoint->offset atIndex:8];
+                dispatch(enc,restore,groups_for(r.p.n,128),128);
+            }
+        }, [&](reverse::Pass pass, Index count) {
+            [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
+            dispatch(enc,pipes[pass],groups_for(count,reverse::group),reverse::group);
+        }, [&](bool paged) {
+            [enc endEncoding];
+            [commands commit];
+            [pending addObject:commands];
+            if (paged || pending.count >= 32) drain();
+        });
+        drain();
+        std::copy_n(contents<reverse::Node<float>>(nodes),r.nodes.size(),r.nodes.data());
+        std::copy_n(contents<reverse::Load<float>>(loads),r.loads.size(),r.loads.data());
+        r.collect(g);
+    }
+}
+} // namespace venant

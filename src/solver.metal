@@ -1,8 +1,8 @@
 #include <metal_stdlib>
-#include "hydro/physics.hpp"
+#include "venant/physics.hpp"
 
 using namespace metal;
-using namespace hydro;
+using namespace venant;
 
 // Buffer indices and wire types match metal.mm.
 enum BufferSlot : uint {
@@ -205,19 +205,19 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
     }
 }
 
-inline PortFlux<float> left_face(uint left, Cell<float> cell, hydro::detail::Water<float> water,
+inline PortFlux<float> left_face(uint left, Cell<float> cell, venant::detail::Water<float> water,
                                 device const Cell<float>* cells, device const State<float>* input,
                                 device const PortFlux<float>* fluxes) {
     if (left & port_bit) {
         return fluxes[left & ~port_bit];
     }
     const auto section = cells[left];
-    const auto neighbor = hydro::detail::water(section, input[left]);
-    const auto face = hydro::detail::reconstructed_flux(section, neighbor, cell, water);
+    const auto neighbor = venant::detail::water(section, input[left]);
+    const auto face = venant::detail::reconstructed_flux(section, neighbor, cell, water);
     return {face.mass, face.right_momentum};
 }
 
-inline InterfaceFlux<float> right_face(uint right, Cell<float> cell, hydro::detail::Water<float> water,
+inline InterfaceFlux<float> right_face(uint right, Cell<float> cell, venant::detail::Water<float> water,
                                        device const Cell<float>* cells, device const State<float>* input,
                                        device const PortFlux<float>* fluxes) {
     if (right & port_bit) {
@@ -225,8 +225,8 @@ inline InterfaceFlux<float> right_face(uint right, Cell<float> cell, hydro::deta
         return {flux.mass, flux.momentum, 0.0f};
     }
     const auto section = cells[right];
-    const auto neighbor = hydro::detail::water(section, input[right]);
-    return hydro::detail::reconstructed_flux(cell, water, section, neighbor);
+    const auto neighbor = venant::detail::water(section, input[right]);
+    return venant::detail::reconstructed_flux(cell, water, section, neighbor);
 }
 
 inline bool has_cell_source(uint cell_index, uint source_count, device const uint* source_bits) {
@@ -244,40 +244,40 @@ inline float cell_lateral_q(uint cell_index, float time, uint source_count,
     const auto span = source_spans[cell_index];
     float q_lat = 0.0f;
     for (uint k = 0; k < span.count; ++k) {
-        q_lat += hydro::detail::lateral_discharge(sources[span.first + k], time, samples);
+        q_lat += venant::detail::lateral_discharge(sources[span.first + k], time, samples);
     }
     return q_lat;
 }
 
 template<bool KeepDepth>
-inline hydro::detail::UpdatedCell<float> advance_compensated(
+inline venant::detail::UpdatedCell<float> advance_compensated(
     Cell<float> cell, State<float> state, thread float& area_err,
     PortFlux<float> left, PortFlux<float> right, float dt) {
     const float ratio = dt / cell.dx;
     float a = state.area;
     accumulate(ratio * (left.mass - right.mass), a, area_err);
     float q = state.discharge + ratio * (left.momentum - right.momentum);
-    if (a >= 0.0f && a <= area(cell, hydro::detail::dry_depth<float>())) {
+    if (a >= 0.0f && a <= area(cell, venant::detail::dry_depth<float>())) {
         return {{a, 0.0f}, KeepDepth ? depth(cell, a) : 0.0f};
     }
     const bool has_drag = cell.manning != 0.0f && q != 0.0f && a > 0.0f;
     const float h = KeepDepth || has_drag ? depth(cell, a) : 0.0f;
     if (has_drag) {
-        q = hydro::detail::manning_discharge(cell, q, h, dt);
+        q = venant::detail::manning_discharge(cell, q, h, dt);
     }
     return {{a, q}, h};
 }
 
 template<bool KeepDepth>
-inline hydro::detail::UpdatedCell<float> advance_compensated_lateral(
+inline venant::detail::UpdatedCell<float> advance_compensated_lateral(
     Cell<float> cell, State<float> state, float u_streamwise, thread float& area_err,
     PortFlux<float> left, PortFlux<float> right, float q_lat, float dt,
-    thread hydro::detail::LateralIncrement<float>& lat_out) {
+    thread venant::detail::LateralIncrement<float>& lat_out) {
     const float ratio = dt / cell.dx;
     const float delta_a_face = ratio * (left.mass - right.mass);
     const float true_start_a = max(0.0f, state.area - area_err);
     const float a_avail = max(0.0f, true_start_a + delta_a_face);
-    lat_out = hydro::detail::resolve_lateral(cell, u_streamwise, a_avail, q_lat, dt);
+    lat_out = venant::detail::resolve_lateral(cell, u_streamwise, a_avail, q_lat, dt);
     float a = state.area;
     if (lat_out.clamped_to_dry) {
         a = 0.0f;
@@ -287,13 +287,13 @@ inline hydro::detail::UpdatedCell<float> advance_compensated_lateral(
         accumulate(lat_out.delta_area, a, area_err);
     }
     float q = state.discharge + ratio * (left.momentum - right.momentum) + lat_out.delta_discharge;
-    if (a >= 0.0f && a <= area(cell, hydro::detail::dry_depth<float>())) {
+    if (a >= 0.0f && a <= area(cell, venant::detail::dry_depth<float>())) {
         return {{a, 0.0f}, KeepDepth ? depth(cell, a) : 0.0f};
     }
     const bool has_drag = cell.manning != 0.0f && q != 0.0f && a > 0.0f;
     const float h = KeepDepth || has_drag ? depth(cell, a) : 0.0f;
     if (has_drag) {
-        q = hydro::detail::manning_discharge(cell, q, h, dt);
+        q = venant::detail::manning_discharge(cell, q, h, dt);
     }
     return {{a, q}, h};
 }
@@ -306,7 +306,7 @@ inline State<float> step_cell(uint index, Cell<float> cell, float dt, float forc
                               device const LateralSource<float>* sources,
                               device const BoundarySample<float>* samples) {
     const auto state = input[index];
-    const auto water = hydro::detail::water(cell, state);
+    const auto water = venant::detail::water(cell, state);
     const auto link = links[index];
     const auto left = left_face(link.left, cell, water, cells, input, fluxes);
     const auto right = right_face(link.right, cell, water, cells, input, fluxes);
@@ -314,7 +314,7 @@ inline State<float> step_cell(uint index, Cell<float> cell, float dt, float forc
     if (source_count != 0 && has_cell_source(index, source_count, source_bits)) {
         const float q_lat = cell_lateral_q(index, forcing_time, source_count,
                                            source_bits, source_spans, sources, samples);
-        hydro::detail::LateralIncrement<float> lat{};
+        venant::detail::LateralIncrement<float> lat{};
         return advance_compensated_lateral<false>(
             cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat).state;
     }
@@ -361,13 +361,13 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
     Cell<float> cell{};
     State<float> state{};
     Links link{};
-    hydro::detail::Water<float> water{};
+    venant::detail::Water<float> water{};
     InterfaceFlux<float> right{};
     if (valid_cell) {
         cell = cells[cell_index];
         state = input[cell_index];
         link = links[cell_index];
-        water = hydro::detail::water(cell, state);
+        water = venant::detail::water(cell, state);
         right = right_face(link.right, cell, water, cells, input, fluxes);
     }
     const float2 preceding = simd_shuffle_up(float2(right.mass, right.right_momentum), 1);
@@ -380,11 +380,11 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                               ? PortFlux<float>{preceding.x, preceding.y}
                               : left_face(link.left, cell, water, cells, input, fluxes);
         float err = area_err_in[cell_index];
-        hydro::detail::UpdatedCell<float> update;
+        venant::detail::UpdatedCell<float> update;
         if (options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits)) {
             const float q_lat = cell_lateral_q(cell_index, clock.forcing_time, options.sources,
                                                source_bits, source_spans, sources, boundary_samples);
-            hydro::detail::LateralIncrement<float> lat{};
+            venant::detail::LateralIncrement<float> lat{};
             update = advance_compensated_lateral<true>(
                 cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat);
             const auto span = source_spans[cell_index];
@@ -398,7 +398,7 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                                                {right.mass, right.left_momentum}, dt);
         }
         const auto next = update.state;
-        rate = checked_rate(next, hydro::detail::rate(cell, hydro::detail::water(cell, update.h, next)), errors);
+        rate = checked_rate(next, venant::detail::rate(cell, venant::detail::water(cell, update.h, next)), errors);
         output[cell_index] = next;
         area_err_out[cell_index] = err;
         if (clock.write_sample) {
@@ -436,3 +436,53 @@ kernel void initial_samples(device const Cell<float>* cells [[buffer(cell_slot)]
 }
 
 #include "muscl.metal"
+
+kernel void save_clock(device const Clock& state [[buffer(clock_slot)]],
+                       device Clock& record [[buffer(rk_phase_slot)]]) {
+    record = state;
+}
+
+#include "venant/device_pullback.hpp"
+
+kernel void save_state(device const State<float>* u [[buffer(state_in_slot)]],
+                       device const float* err [[buffer(area_err_in_slot)]],
+                       constant DeviceOptions& options [[buffer(options_slot)]],
+                       device float* page [[buffer(rk_phase_slot)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i < options.cells) {
+        page[3*i] = u[i].area;
+        page[3*i+1] = u[i].discharge;
+        page[3*i+2] = err[i];
+    }
+}
+
+kernel void restore_state(constant reverse::Launch& p [[buffer(0)]],
+                          device reverse::Frame<float>* frames [[buffer(2)]],
+                          device const float* page [[buffer(8)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i < p.n) {
+        frames[i].u = State<float>{page[3*i],page[3*i+1]};
+        frames[i].error = page[3*i+2];
+    }
+}
+
+#define VA_KERNEL(NAME, BODY) \
+kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
+              device reverse::Node<float>* nodes [[buffer(1)]], \
+              device reverse::Frame<float>* frames [[buffer(2)]], \
+              device const reverse::End* ends [[buffer(3)]], \
+              device reverse::Load<float>* loads [[buffer(4)]], \
+              device const reverse::Tick<float>* ticks [[buffer(5)]], \
+              device const State<float>* obs [[buffer(6)]], \
+              device reverse::Event<float>* time_bar [[buffer(7)]], uint i [[thread_position_in_grid]]) { \
+    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar}; \
+    BODY \
+}
+
+VA_KERNEL(prepare, reverse::prepare(w,i);)
+VA_KERNEL(evolve, reverse::evolve(w,i);)
+VA_KERNEL(inject, reverse::inject(w,i);)
+VA_KERNEL(update, reverse::transpose_update(w,i);)
+VA_KERNEL(faces, reverse::transpose_faces(w,i);)
+VA_KERNEL(recon, reverse::transpose_reconstruction(w,i);)
+VA_KERNEL(time, threadgroup reverse::Peak<float> peaks[reverse::group]; reverse::transpose_time(w,i,peaks);)

@@ -13,17 +13,17 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
-import hydro
-from hydro._bundle import load_network, save_network, schema_spec
-from hydro.cli import main as cli_main
-from hydro.mcp import handle_mcp_message
+import venant
+from venant._bundle import load_network, save_network, schema_spec
+from venant.cli import main as cli_main
+from venant.mcp import handle_mcp_message
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PYTHON_DIR = _REPO_ROOT / "python"
 
 
-def _make_junction_network() -> hydro.Network:
-    net = hydro.Network()
+def _make_junction_network() -> venant.Network:
+    net = venant.Network()
     net.add_reach(
         "in1",
         dx=50.0,
@@ -72,8 +72,8 @@ def _make_junction_network() -> hydro.Network:
     return net
 
 
-def _make_simple_network() -> hydro.Network:
-    net = hydro.Network()
+def _make_simple_network() -> venant.Network:
+    net = venant.Network()
     net.add_reach(
         "reach_a",
         dx=50.0,
@@ -98,7 +98,7 @@ def test_bundle_roundtrip_and_duckdb_parquet_query(tmp_path: Path) -> None:
     assert saved == bundle_dir.resolve()
 
     manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["format"] == "hydro_network"
+    assert manifest["format"] == "venant_network"
     assert manifest["version"] == 1
     assert manifest["reaches"] == ["in1", "in2", "main"]
     assert manifest["row_counts"] == {
@@ -141,7 +141,7 @@ def test_bundle_empty_optional_tables_and_validation_errors(tmp_path: Path) -> N
     reloaded = load_network(simple_dir)
     assert list(reloaded._reaches.keys()) == ["reach_a"]
 
-    unassigned = hydro.Network()
+    unassigned = venant.Network()
     unassigned.add_reach("r", dx=10.0, bed=0.0, width=5.0, initial_stage=1.0, cells=4)
     with pytest.raises(ValueError, match="unassigned reach endpoints"):
         save_network(unassigned, tmp_path / "unassigned")
@@ -162,7 +162,7 @@ def test_bundle_empty_optional_tables_and_validation_errors(tmp_path: Path) -> N
 
     bad_ver = tmp_path / "bad_ver"
     bad_ver.mkdir()
-    (bad_ver / "manifest.json").write_text(json.dumps({"format": "hydro_network", "version": 99}), encoding="utf-8")
+    (bad_ver / "manifest.json").write_text(json.dumps({"format": "venant_network", "version": 99}), encoding="utf-8")
     with pytest.raises(ValueError, match="unsupported bundle version"):
         load_network(bad_ver)
 
@@ -251,8 +251,9 @@ def test_cli_json_errors(
     assert err_args["ok"] is False
     assert err_args["error_type"] == "ValueError"
 
-    # Supercritical port condition should emit structured JSON error and non-zero exit code.
-    supercritical = hydro.Network()
+
+def test_cli_supercritical_ports(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    supercritical = venant.Network()
     supercritical.add_reach(
         "steep",
         dx=50.0,
@@ -269,18 +270,19 @@ def test_cli_json_errors(
     save_network(supercritical, super_dir)
 
     code_super = cli_main(["solve", str(super_dir), "--duration", "60", "--sample-interval", "30", "--backend", "cpu"])
-    assert code_super in (1, 2)
-    err_super = json.loads(capsys.readouterr().out)
-    assert err_super["ok"] is False
-    assert err_super["error_type"] in ("ValueError", "RuntimeError")
+    assert code_super == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is True
+    assert result["steps"] > 0
+    assert result["volume_residual"] < 1e-10
 
-    # Supercritical open-port inspection should return exit code 1 with structured diagnostics.
-    code_inspect_err = cli_main(["inspect", str(super_dir)])
-    inspect_err_out = json.loads(capsys.readouterr().out)
-    assert code_inspect_err == 1
-    assert inspect_err_out["ok"] is False
-    assert inspect_err_out["error_count"] >= 1
-    assert len(inspect_err_out["diagnostics"]) >= 1
+    assert cli_main(["inspect", str(super_dir)]) == 0
+    inspection = json.loads(capsys.readouterr().out)
+    assert inspection["ok"] is True
+    assert inspection["error_count"] == 0
+    assert inspection["warning_count"] == 2
+    assert all(d["code"] == "supercritical_open_port" for d in inspection["diagnostics"])
+    assert "supercritical outflow" in schema_spec()["conventions"]["open_port_rules"]["rule"].lower()
 
 
 def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
@@ -289,7 +291,7 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
     assert init_resp["id"] == 1
     assert init_resp["result"]["protocolVersion"] == "2024-11-05"
     assert init_resp["result"]["capabilities"] == {"tools": {}}
-    assert init_resp["result"]["serverInfo"]["name"] == "hydro"
+    assert init_resp["result"]["serverInfo"]["name"] == "venant"
 
     assert handle_mcp_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
 
@@ -300,11 +302,11 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
     assert list_resp is not None
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
     assert tool_names == [
-        "hydro_schema",
-        "hydro_inspect",
-        "hydro_warm_start",
-        "hydro_solve",
-        "hydro_fit_transect",
+        "venant_schema",
+        "venant_inspect",
+        "venant_warm_start",
+        "venant_solve",
+        "venant_fit_transect",
     ]
     for tool in list_resp["result"]["tools"]:
         assert tool["inputSchema"]["type"] == "object"
@@ -314,12 +316,12 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
     assert unknown_resp["error"]["code"] == -32601
 
     schema_resp = handle_mcp_message(
-        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "hydro_schema", "arguments": {}}}
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "venant_schema", "arguments": {}}}
     )
     assert schema_resp is not None
     assert schema_resp["result"]["isError"] is False
     schema_payload = json.loads(schema_resp["result"]["content"][0]["text"])
-    assert schema_payload["format"] == "hydro_network"
+    assert schema_payload["format"] == "venant_network"
 
     inline_tables = {
         "cells": {
@@ -349,7 +351,7 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
             "jsonrpc": "2.0",
             "id": 6,
             "method": "tools/call",
-            "params": {"name": "hydro_inspect", "arguments": {"tables": inline_tables, "duration": 180.0}},
+            "params": {"name": "venant_inspect", "arguments": {"tables": inline_tables, "duration": 180.0}},
         }
     )
     assert inspect_resp is not None
@@ -363,7 +365,7 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
             "id": 7,
             "method": "tools/call",
             "params": {
-                "name": "hydro_solve",
+                "name": "venant_solve",
                 "arguments": {
                     "tables": inline_tables,
                     "duration": 180.0,
@@ -393,7 +395,7 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
             "id": 8,
             "method": "tools/call",
             "params": {
-                "name": "hydro_warm_start",
+                "name": "venant_warm_start",
                 "arguments": {"bundle_dir": str(bundle_dir), "out_dir": str(tmp_path / "mcp_warm")},
             },
         }
@@ -408,7 +410,7 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
             "id": 9,
             "method": "tools/call",
             "params": {
-                "name": "hydro_fit_transect",
+                "name": "venant_fit_transect",
                 "arguments": {
                     "stations_m": [0.0, 2.0, 4.0, 12.0, 14.0, 16.0],
                     "elevations_m": [5.0, 3.0, 0.0, 0.0, 3.0, 5.0],
@@ -428,7 +430,7 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": {"name": "hydro_inspect", "arguments": {"bundle_dir": str(tmp_path / "does_not_exist")}},
+            "params": {"name": "venant_inspect", "arguments": {"bundle_dir": str(tmp_path / "does_not_exist")}},
         }
     )
     assert err_resp is not None
@@ -444,25 +446,25 @@ def test_mcp_and_cli_subprocess_stdio() -> None:
     env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(_PYTHON_DIR)
 
     cli_proc = subprocess.run(
-        [sys.executable, "-m", "hydro", "schema"],
+        [sys.executable, "-m", "venant", "schema"],
         cwd=_REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
         check=True,
     )
-    assert json.loads(cli_proc.stdout)["format"] == "hydro_network"
+    assert json.loads(cli_proc.stdout)["format"] == "venant_network"
 
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "ping"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "hydro_schema", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "venant_schema", "arguments": {}}},
     ]
     stdin_payload = "\n".join(json.dumps(req) for req in requests) + "\n"
     mcp_proc = subprocess.run(
-        [sys.executable, "-m", "hydro.mcp"],
+        [sys.executable, "-m", "venant.mcp"],
         cwd=_REPO_ROOT,
         env=env,
         input=stdin_payload,

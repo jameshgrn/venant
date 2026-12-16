@@ -323,7 +323,7 @@ def prepare(root, out, target_dx):
         def line(*values):
             print(*values, file=case)
 
-        line("hydro_case", 1)
+        line("venant_case", 1)
         line("time", elapsed_days * DAY, 3600, 180)
         line("reaches", len(REACHES))
         for reach in REACHES:

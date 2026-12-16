@@ -32,14 +32,14 @@ cmake --build build --parallel
 uv run python benchmarks/sacramento_delta/sword_prior.py --fetch --stage-priors --backend metal
 
 # Inspect the exported Parquet+JSON bundle via the CLI:
-uv run python -m hydro inspect bench-results/sacramento_delta/bundle --duration 1382400
+uv run python -m venant inspect bench-results/sacramento_delta/bundle --duration 1382400
 ```
 
 ## Blind Distributary Holdout Results
 
 ### 1. Four-Branch Flow Partitioning (`%` of `Sutter + Steamboat + Georgiana + Lower Sacramento`)
 
-| Branch | USGS 15-min Observed | Steady `rivercircuits` Prior | Unsteady `hydro` (`0.85×`–`1.55×` range) |
+| Branch | USGS 15-min Observed | Steady `rivercircuits` Prior | Unsteady `venant` (`0.85×`–`1.55×` range) |
 | --- | ---: | ---: | ---: |
 | Sutter Slough (`USGS-11447830`) | 21.8% | 30.9% | 26.9%–29.1% (`28.3%` at `1.25×`) |
 | Steamboat Slough (`USGS-11447850`) | 21.8% | 27.4% | 26.7%–27.3% (`27.2%` at `1.25×`) |

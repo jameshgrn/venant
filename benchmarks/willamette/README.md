@@ -4,7 +4,7 @@ Blind unsteady 1D Saint-Venant validation across 154 unmodified NHDPlus V2 `COMI
 
 ## Experimental Design
 
-The entire network is assembled in one `hydro.Network.from_hydrography(...)` call directly from USGS GeoServer WFS `wmadata:nhdflowline_network` flowlines, USGS NLDI reach navigation, and USGS WaterData OGC API 15-minute `00060` (discharge) and `00065` (stage) series:
+The entire network is assembled in one `venant.Network.from_hydrography(...)` call directly from USGS GeoServer WFS `wmadata:nhdflowline_network` flowlines, USGS NLDI reach navigation, and USGS WaterData OGC API 15-minute `00060` (discharge) and `00065` (stage) series:
 
 | Role | Stations | Data used |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ cmake --build build --parallel
 uv run python benchmarks/willamette/replay.py --fetch --backend metal
 
 # Inspect or solve the exported Parquet+JSON bundle via the CLI:
-uv run python -m hydro inspect bench-results/willamette/bundle --duration 1382400
+uv run python -m venant inspect bench-results/willamette/bundle --duration 1382400
 ```
 
 ## Blind Holdout Results (`1.4×` boundary ADCP $n$)

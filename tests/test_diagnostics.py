@@ -8,12 +8,12 @@ from typing import Literal
 import numpy as np
 import pytest
 
-import hydro
-from hydro._diagnostics import Diagnostic, inspect_network
+import venant
+from venant._diagnostics import Diagnostic, inspect_network
 
 
-def _clean_junction_network() -> hydro.Network:
-    net = hydro.Network()
+def _clean_junction_network() -> venant.Network:
+    net = venant.Network()
     net.add_reach(
         "a",
         dx=40.0,
@@ -69,7 +69,7 @@ def test_clean_network_and_validation_errors() -> None:
     with pytest.raises(ValueError, match="duration"):
         inspect_network(net, duration=float("nan"))
 
-    incomplete = hydro.Network()
+    incomplete = venant.Network()
     incomplete.add_reach("r", dx=20.0, bed=0.0, width=5.0, initial_stage=1.0, cells=4)
     incomplete.add_wall("r", "left")
     with pytest.raises(ValueError, match="unassigned"):
@@ -77,7 +77,7 @@ def test_clean_network_and_validation_errors() -> None:
 
 
 def test_dry_open_port_and_wall_exemption() -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach("r", dx=50.0, bed=0.0, width=5.0, initial_area=[0.0, 5.0, 5.0, 0.0])
     net.add_pulse_boundary("r", "left", "stage", base=1.0)
     net.add_wall("r", "right")
@@ -86,7 +86,7 @@ def test_dry_open_port_and_wall_exemption() -> None:
     assert len(diags) == 1
     diag = diags[0]
     assert isinstance(diag, Diagnostic)
-    assert diag.severity == "error"
+    assert diag.severity == "warning"
     assert diag.code == "dry_open_port"
     assert diag.reach == "r"
     assert diag.cell_index == 0
@@ -96,7 +96,7 @@ def test_dry_open_port_and_wall_exemption() -> None:
 
     payload = diag.to_dict()
     assert payload == {
-        "severity": "error",
+        "severity": "warning",
         "code": "dry_open_port",
         "reach": "r",
         "message": diag.message,
@@ -111,19 +111,19 @@ def test_dry_open_port_and_wall_exemption() -> None:
 
 def test_supercritical_and_near_critical_open_ports() -> None:
     # For width=1, side_slope=0, depth=1 -> area=1, c = sqrt(9.80665) ~= 3.131557 m/s.
-    c = float(np.sqrt(hydro.GRAVITY * 1.0))
+    c = float(np.sqrt(venant.GRAVITY * 1.0))
 
-    sup = hydro.Network()
+    sup = venant.Network()
     sup.add_reach("r", dx=25.0, bed=0.0, width=1.0, initial_area=1.0, initial_discharge=1.2 * c, cells=4)
     sup.add_pulse_boundary("r", "left", "stage", base=1.0)
     sup.add_wall("r", "right")
 
     sup_diags = inspect_network(sup)
     assert [d.code for d in sup_diags] == ["supercritical_open_port"]
-    assert sup_diags[0].severity == "error"
+    assert sup_diags[0].severity == "warning"
     assert sup_diags[0].cell_index == 0
 
-    near = hydro.Network()
+    near = venant.Network()
     near.add_reach("r", dx=25.0, bed=0.0, width=1.0, initial_area=1.0, initial_discharge=0.90 * c, cells=4)
     near.add_pulse_boundary("r", "left", "discharge", base=0.90 * c)
     near.add_wall("r", "right")
@@ -135,17 +135,17 @@ def test_supercritical_and_near_critical_open_ports() -> None:
 
 
 def test_stage_below_invert_pulse_and_series() -> None:
-    pulse = hydro.Network()
+    pulse = venant.Network()
     pulse.add_reach("r", dx=20.0, bed=1.5, width=4.0, initial_stage=2.5, cells=4)
     pulse.add_pulse_boundary("r", "left", "stage", base=2.5, amplitude=-1.2, start=10.0, duration=40.0)
     pulse.add_wall("r", "right")
 
     diags = inspect_network(pulse)
     assert [d.code for d in diags] == ["stage_below_invert"]
-    assert diags[0].severity == "error"
+    assert diags[0].severity == "warning"
     assert diags[0].cell_index == 0
 
-    series = hydro.Network()
+    series = venant.Network()
     series.add_reach("r", dx=20.0, bed=1.5, width=4.0, initial_stage=2.5, cells=4)
     series.add_wall("r", "left")
     series.add_series_boundary("r", "right", "stage", times=[0.0, 50.0, 100.0], values=[2.5, 1.4, 2.5])
@@ -157,7 +157,7 @@ def test_stage_below_invert_pulse_and_series() -> None:
 
 
 def test_boundary_series_coverage() -> None:
-    late_start = hydro.Network()
+    late_start = venant.Network()
     late_start.add_reach("r", dx=20.0, bed=0.0, width=4.0, initial_stage=2.0, cells=4)
     late_start.add_series_boundary("r", "left", "discharge", times=[10.0, 100.0], values=[1.0, 1.0])
     late_start.add_wall("r", "right")
@@ -167,7 +167,7 @@ def test_boundary_series_coverage() -> None:
     assert [d.code for d in diags] == ["boundary_series_coverage"]
     assert diags[0].severity == "error"
 
-    short_end = hydro.Network()
+    short_end = venant.Network()
     short_end.add_reach("r", dx=20.0, bed=0.0, width=4.0, initial_stage=2.0, cells=4)
     short_end.add_series_boundary("r", "left", "discharge", times=[0.0, 80.0], values=[1.0, 1.0])
     short_end.add_wall("r", "right")
@@ -177,7 +177,7 @@ def test_boundary_series_coverage() -> None:
 
 
 def test_steep_bed_step() -> None:
-    net = hydro.Network()
+    net = venant.Network()
     net.add_reach(
         "stepped",
         dx=30.0,
@@ -197,7 +197,7 @@ def test_steep_bed_step() -> None:
 
 
 def test_junction_stage_mismatch_and_flow_imbalance() -> None:
-    bad = hydro.Network()
+    bad = venant.Network()
     bad.add_reach("a", dx=40.0, bed=0.0, width=10.0, initial_stage=2.5, initial_discharge=10.0, cells=4)
     bad.add_reach("b", dx=40.0, bed=0.0, width=10.0, initial_stage=2.8, initial_discharge=10.0, cells=4)
     bad.add_reach("c", dx=40.0, bed=0.0, width=15.0, initial_stage=2.5, initial_discharge=5.0, cells=4)
@@ -213,7 +213,7 @@ def test_junction_stage_mismatch_and_flow_imbalance() -> None:
 
 
 def test_junction_dry_open_port() -> None:
-    bad = hydro.Network()
+    bad = venant.Network()
     bad.add_reach("a", dx=40.0, bed=0.0, width=10.0, initial_stage=2.5, cells=4)
     bad.add_reach("b", dx=40.0, bed=0.0, width=10.0, initial_area=0.0, cells=4)
     bad.add_reach("c", dx=40.0, bed=0.0, width=15.0, initial_stage=2.5, cells=4)
@@ -230,63 +230,36 @@ def test_junction_dry_open_port() -> None:
 
 @pytest.mark.parametrize("backend", ["cpu", "cpu-fp32"])
 @pytest.mark.parametrize("scheme", ["first", "second"])
-def test_runtime_cpu_flux_failure_pinpointing(
+def test_runtime_cpu_open_ports(
     backend: Literal["cpu", "cpu-fp32"],
     scheme: Literal["first", "second"],
 ) -> None:
-    dry = hydro.Network()
+    dry = venant.Network()
     dry.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=[0.0, 2.0, 2.0, 2.0])
     dry.add_pulse_boundary("r", "left", "stage", base=2.0)
     dry.add_wall("r", "right")
 
-    with pytest.raises(RuntimeError) as dry_exc:
-        dry.solve(
-            duration=60.0,
-            sample_interval=30.0,
-            backend=backend,
-            scheme=scheme,
-        )
-    dry_msg = str(dry_exc.value)
-    assert "CPU solver found an unsupported or nonfinite boundary or junction flux" in dry_msg
-    assert "boundary 0" in dry_msg
-    assert "cell 0 left" in dry_msg
-    assert "depth=0.000000 m" in dry_msg
-
-    sup = hydro.Network()
+    sup = venant.Network()
     sup.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=1.0, initial_discharge=5.0, cells=4)
     sup.add_pulse_boundary("r", "left", "stage", base=1.0)
     sup.add_wall("r", "right")
 
-    with pytest.raises(RuntimeError) as sup_exc:
-        sup.solve(
-            duration=60.0,
-            sample_interval=30.0,
-            backend=backend,
-            scheme=scheme,
-        )
-    sup_msg = str(sup_exc.value)
-    assert "CPU solver found an unsupported or nonfinite boundary or junction flux" in sup_msg
-    assert "boundary 0" in sup_msg
-    assert "cell 0 left" in sup_msg
-    assert "Fr=" in sup_msg
-    assert "supercritical adjacent state" in sup_msg
+    for net in (dry, sup):
+        res = net.solve(duration=60.0, sample_interval=30.0, backend=backend, scheme=scheme)
+        assert np.min(res.final_area) >= 0 and np.isfinite(res.final_discharge).all()
+        assert res.volume_residual < (1e-11 if backend == "cpu" else 1e-5)
 
 
-def test_runtime_cpu_prescribed_stage_drop_and_junction_pinpointing() -> None:
-    drop = hydro.Network()
+def test_runtime_cpu_prescribed_stage_drop_and_junction() -> None:
+    drop = venant.Network()
     drop.add_reach("r", dx=40.0, bed=1.2, width=4.0, initial_stage=2.2, cells=4)
     drop.add_series_boundary("r", "left", "stage", times=[0.0, 10.0, 60.0], values=[2.2, 1.0, 1.0])
     drop.add_wall("r", "right")
 
-    with pytest.raises(RuntimeError) as drop_exc:
-        drop.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
-    drop_msg = str(drop_exc.value)
-    assert "boundary 0" in drop_msg
-    assert "cell 0 left" in drop_msg
-    assert "prescribed depth=" in drop_msg
-    assert "bed=1.200000 m" in drop_msg
+    drained = drop.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    assert drained.final_area[0] < 4 and drained.volume_residual < 1e-11
 
-    jnet = hydro.Network()
+    jnet = venant.Network()
     jnet.add_reach("a", dx=40.0, bed=0.0, width=10.0, initial_stage=2.0, cells=4)
     jnet.add_reach("b", dx=40.0, bed=0.0, width=10.0, initial_area=0.0, cells=4)
     jnet.add_reach("c", dx=40.0, bed=0.0, width=10.0, initial_stage=2.0, cells=4)
@@ -295,10 +268,5 @@ def test_runtime_cpu_prescribed_stage_drop_and_junction_pinpointing() -> None:
     jnet.add_wall("b", "left")
     jnet.add_wall("c", "right")
 
-    with pytest.raises(RuntimeError) as j_exc:
-        jnet.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
-    j_msg = str(j_exc.value)
-    assert "junction 0" in j_msg
-    assert "ports 1, 3, 4" in j_msg
-    assert "cells 3, 7, 8" in j_msg
-    assert "depth=0.000000 m" in j_msg
+    wet = jnet.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
+    assert wet.final_area[7] > 0 and wet.volume_residual < 1e-11

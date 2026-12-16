@@ -1,19 +1,61 @@
-#include "hydro/model.hpp"
-#include "hydro/muscl.hpp"
-#include "hydro/physics.hpp"
+#include "venant/adjoint.hpp"
+#include "venant/muscl.hpp"
+#include "venant/physics.hpp"
 
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
+#else
+#include <atomic>
+#include <memory>
+#include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
-namespace hydro {
+namespace venant {
 namespace {
+
+unsigned default_cpu_threads() {
+    for (const char* var : {"VENANT_CPU_THREADS", "SLURM_CPUS_PER_TASK"}) {
+        if (const char* raw = std::getenv(var); raw != nullptr && *raw != '\0') {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(raw, &end, 10);
+            if (end != raw && parsed > 0 && parsed <= 4096) {
+                return static_cast<unsigned>(parsed);
+            }
+        }
+    }
+#ifdef __APPLE__
+    unsigned fast = 0;
+    std::size_t bytes = sizeof(fast);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &fast, &bytes, nullptr, 0) == 0 && fast)
+        return fast;
+#elif defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const int active = CPU_COUNT(&mask);
+        if (active > 0) return static_cast<unsigned>(active);
+    }
+#endif
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+#ifdef __APPLE__
 
 template<class Function>
 void run_tiles(std::size_t count, Function function) {
@@ -21,11 +63,174 @@ void run_tiles(std::size_t count, Function function) {
         function(0);
         return;
     }
+    struct DispatchContext {
+        Function* fn;
+        std::mutex err_mutex;
+        std::exception_ptr first_error;
+    } ctx{&function, {}, nullptr};
     dispatch_apply_f(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                     &function, [](void* context, std::size_t tile) {
-                         (*static_cast<Function*>(context))(tile);
+                     &ctx, [](void* raw, std::size_t tile) {
+                         auto* c = static_cast<DispatchContext*>(raw);
+                         try {
+                             (*c->fn)(tile);
+                         } catch (...) {
+                             std::lock_guard<std::mutex> lock(c->err_mutex);
+                             if (!c->first_error) c->first_error = std::current_exception();
+                         }
                      });
+    if (ctx.first_error) {
+        std::rethrow_exception(ctx.first_error);
+    }
 }
+
+#else
+
+// One producer and one consumer per cache line. Separate parked flags for
+// worker and caller avoid unconditional atomic::notify_one() waiter-pool
+// contention while active solve steps spin in user space.
+class WorkerPool {
+    enum : unsigned { idle, running, stop };
+    static constexpr unsigned kSpinBeforePark = 262144;
+
+    struct alignas(64) Worker {
+        std::atomic<unsigned> phase{idle};
+        std::atomic<bool> worker_parked{false};
+        std::atomic<bool> main_parked{false};
+        std::exception_ptr error;
+        std::thread thread;
+
+        void signal_worker(unsigned next) {
+            phase.store(next, std::memory_order_seq_cst);
+            if (worker_parked.load(std::memory_order_seq_cst)) {
+                phase.notify_one();
+            }
+        }
+
+        unsigned await_work() {
+            for (unsigned spin = 0; spin < kSpinBeforePark; ++spin) {
+                const unsigned cur = phase.load(std::memory_order_acquire);
+                if (cur != idle) return cur;
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield");
+#endif
+            }
+            worker_parked.store(true, std::memory_order_seq_cst);
+            if (phase.load(std::memory_order_seq_cst) == idle) {
+                phase.wait(idle, std::memory_order_acquire);
+            }
+            worker_parked.store(false, std::memory_order_relaxed);
+            return phase.load(std::memory_order_acquire);
+        }
+
+        void signal_done() {
+            phase.store(idle, std::memory_order_seq_cst);
+            if (main_parked.load(std::memory_order_seq_cst)) {
+                phase.notify_one();
+            }
+        }
+
+        void await_done() {
+            for (unsigned spin = 0; spin < kSpinBeforePark; ++spin) {
+                if (phase.load(std::memory_order_acquire) != running) return;
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield");
+#endif
+            }
+            main_parked.store(true, std::memory_order_seq_cst);
+            if (phase.load(std::memory_order_seq_cst) == running) {
+                phase.wait(running, std::memory_order_acquire);
+            }
+            main_parked.store(false, std::memory_order_relaxed);
+        }
+    };
+
+public:
+    static WorkerPool& instance() {
+        // Intentionally leaked at process exit so daemon host threads never
+        // race ~WorkerPool() during interpreter shutdown.
+        static WorkerPool* pool = new WorkerPool();
+        return *pool;
+    }
+
+    template<class Function>
+    void dispatch(std::size_t count, Function& function) {
+        std::lock_guard<std::mutex> serial(dispatch_mutex_);
+        const pid_t current_pid = getpid();
+        if (current_pid != owner_pid_) {
+            // After fork(), inherited std::thread handles remain joinable()
+            // even though their OS threads do not exist in the child. Leak
+            // the dead shells without invoking ~std::thread() and respawn.
+            (void)new std::vector<std::unique_ptr<Worker>>(std::move(workers_));
+            workers_.clear();
+            owner_pid_ = current_pid;
+        }
+        while (workers_.size() < count - 1) {
+            const auto index = workers_.size() + 1;
+            workers_.push_back(std::make_unique<Worker>());
+            auto* w = workers_.back().get();
+            try {
+                w->thread = std::thread([this, w, index] {
+                    for (;;) {
+                        if (w->await_work() == stop) return;
+                        try {
+                            call_(context_, index);
+                        } catch (...) {
+                            w->error = std::current_exception();
+                        }
+                        w->signal_done();
+                    }
+                });
+            } catch (...) {
+                workers_.pop_back();
+                throw;
+            }
+        }
+        context_ = &function;
+        call_ = [](void* ctx, std::size_t tile) { (*static_cast<Function*>(ctx))(tile); };
+        for (std::size_t i = 0; i < count - 1; ++i) {
+            workers_[i]->error = nullptr;
+            workers_[i]->signal_worker(running);
+        }
+        std::exception_ptr first_error;
+        try {
+            function(0);
+        } catch (...) {
+            first_error = std::current_exception();
+        }
+        for (std::size_t i = 0; i < count - 1; ++i) {
+            workers_[i]->await_done();
+            if (!first_error && workers_[i]->error) {
+                first_error = workers_[i]->error;
+            }
+            workers_[i]->error = nullptr;
+        }
+        if (first_error) {
+            std::rethrow_exception(first_error);
+        }
+    }
+
+private:
+    std::mutex dispatch_mutex_;
+    pid_t owner_pid_ = getpid();
+    std::vector<std::unique_ptr<Worker>> workers_;
+    void (*call_)(void*, std::size_t) = nullptr;
+    void* context_ = nullptr;
+};
+
+template<class Function>
+void run_tiles(std::size_t count, Function function) {
+    if (count == 1) {
+        function(0);
+        return;
+    }
+    WorkerPool::instance().dispatch(count, function);
+}
+
+#endif
 
 bool is_port(Index link) { return (link & port_bit) != 0; }
 
@@ -65,8 +270,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     const auto times = sample_times(options);
     const auto count = cells.size();
     const bool second_order = scheme == Scheme::second_order;
-    const double effective_cfl = second_order ? std::min(options.cfl, 0.40) : options.cfl;
-    const auto requested = options.cpu_threads == 0 ? std::thread::hardware_concurrency() :
+    const double effective_cfl = second_order ? std::min(options.cfl, second_order_cfl(input)) : options.cfl;
+    const auto requested = options.cpu_threads == 0 ? default_cpu_threads() :
                                                       options.cpu_threads;
     // Small networks run inline to keep dispatch overhead out of the time loop.
     const std::size_t tiles = std::min<std::size_t>(std::max(1u, requested),
@@ -77,10 +282,12 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     std::vector<State<T>> stage;
     std::vector<RKCarry<T>> carries;
     std::vector<CellReconstruction<T>> reconstructions;
+    std::vector<detail::Water<T>> primitives;
     if (second_order) {
         stage.resize(count);
         carries.resize(count);
         reconstructions.resize(count);
+        primitives.resize(count);
     }
     std::vector<std::uint32_t> source_bits;
     std::vector<SourceSpan> source_spans;
@@ -204,18 +411,23 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         run_tiles(tiles, [&](std::size_t tile) {
             const auto begin = tile * count / tiles;
             const auto end = (tile + 1) * count / tiles;
+            // Each tile owns its primitive cache. Recompute cross-tile
+            // neighbors from the immutable stage instead of adding a barrier.
+            for (auto i = begin; i < end; ++i) {
+                primitives[i] = detail::water(cells[i], state_in[i]);
+            }
+            const auto primitive = [&](std::size_t j) {
+                return j >= begin && j < end ? primitives[j] : detail::water(cells[j], state_in[j]);
+            };
             for (auto i = begin; i < end; ++i) {
                 const auto link = input.links[i];
                 const bool has_left = !is_port(link.left);
                 const bool has_right = !is_port(link.right);
-                const auto& cell = cells[i];
-                const auto state = state_in[i];
-                reconstructions[i] = reconstruct_cell(
-                    cell, state,
-                    has_left, has_left ? cells[link.left] : cell,
-                    has_left ? state_in[link.left] : state,
-                    has_right, has_right ? cells[link.right] : cell,
-                    has_right ? state_in[link.right] : state);
+                const auto l = has_left ? link.left : i;
+                const auto r = has_right ? link.right : i;
+                reconstructions[i] = reconstruct_water(
+                    cells[i], state_in[i], has_left, cells[l], state_in[l],
+                    has_right, cells[r], state_in[r], primitives[i], primitive(l), primitive(r));
             }
         });
     };
@@ -508,6 +720,14 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 accumulate_volumes(state_dt);
             }
 
+            if (auto* trace = options.trace) {
+                if (trace->steps.size() % Trajectory::window == 0) {
+                    auto& checkpoint = trace->checkpoints.emplace_back();
+                    checkpoint.reserve(count);
+                    for (auto u : current) checkpoint.push_back({u.area, u.discharge});
+                }
+                trace->steps.push_back({time, dt, dt == remaining ? frame : 0});
+            }
             time = dt == remaining ? target : time + dt;
             ++output.steps;
             current.swap(next);
@@ -593,4 +813,4 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     return solve(input, options, scheme, cells, std::move(initial), boundaries, samples, sources);
 }
 
-} // namespace hydro
+} // namespace venant

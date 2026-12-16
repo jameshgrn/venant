@@ -52,4 +52,4 @@ jobs:
           uv run ty check python tests benchmarks/lower_mississippi/swot_inversion.py benchmarks/lower_mississippi/swot_real_inversion.py
 
       - name: Run Python test suite
-        run: uv run pytest -q -m "not metal"
+        run: uv run pytest -q -m "not metal and not cuda"
