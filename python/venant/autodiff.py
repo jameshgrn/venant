@@ -16,6 +16,7 @@ import numpy as np
 
 from ._adjoint import _Recording, case_vjp
 from ._core import Case, Result, sample_times, solve
+from ._time import coerce_duration_seconds
 
 _FIELDS = {
     **{k: ("cells", k) for k in ("bed", "width", "side_slope", "manning", "storage_depth", "storage_slope")},
@@ -48,6 +49,20 @@ def _apply(case: Case, names: tuple[str, ...], values: tuple[Any, ...]) -> Case:
     return replace(case, **copies)
 
 
+def _snapshot_case(case: Case) -> Case:
+    return Case(
+        cells=case.cells.copy(),
+        initial=case.initial.copy(),
+        links=case.links.copy(),
+        ports=case.ports.copy(),
+        junctions=case.junctions.copy(),
+        boundaries=case.boundaries.copy(),
+        gauges=case.gauges.copy(),
+        boundary_samples=case.boundary_samples.copy(),
+        sources=case.sources.copy(),
+    )
+
+
 def _outputs(f: Result) -> tuple[np.ndarray, ...]:
     return f.stage, f.discharge, f.final_area, f.final_discharge
 
@@ -73,6 +88,10 @@ def torch_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tu
 
         @staticmethod
         def backward(ctx, *cots):
+            if torch.is_grad_enabled():
+                raise RuntimeError(
+                    "torch_solve supports first-order gradients only (create_graph=True is not supported)"
+                )
             g = ctx.record.backward(*(x.detach().cpu().double().numpy() if x is not None else None for x in cots))
             return tuple(
                 torch.as_tensor(getattr(g, "d_" + k), device=device, dtype=dtype)
@@ -85,23 +104,31 @@ def torch_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tu
 def jax_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tuple[Any, ...]:
     """JIT-compatible custom VJP. Pure callbacks recompute the primal in backward."""
     jax = import_module("jax")
-    names = _inputs(case, parameters)
+    base_case = _snapshot_case(case)
+    names = _inputs(base_case, parameters)
     values = tuple(parameters.values())
+    options = dict(options)
     options.setdefault("scheme", "second")
+    for key in ("duration", "sample_interval"):
+        if key not in options:
+            raise ValueError(f"missing required option {key!r}")
+        options[key] = coerce_duration_seconds(options[key], name=key)
     dtype = values[0].dtype
     if not all(np.issubdtype(x.dtype, np.floating) and x.dtype == dtype for x in values):
         raise ValueError("provide JAX arrays of a common floating dtype")
-    shape = (len(sample_times(options["duration"], options["sample_interval"])), len(case.gauges))
-    outputs = tuple(jax.ShapeDtypeStruct(s, dtype) for s in (shape, shape, case.initial.shape, case.initial.shape))
+    shape = (len(sample_times(options["duration"], options["sample_interval"])), len(base_case.gauges))
+    outputs = tuple(
+        jax.ShapeDtypeStruct(s, dtype) for s in (shape, shape, base_case.initial.shape, base_case.initial.shape)
+    )
     gradients = tuple(jax.ShapeDtypeStruct(x.shape, dtype) for x in values)
 
     def primal(*xs):
-        result = solve(_apply(case, names, xs), **options)
+        result = solve(_apply(base_case, names, xs), **options)
         return tuple(x.astype(dtype, copy=False) for x in _outputs(result))
 
     def transpose(xs, cots):
         g = case_vjp(
-            _apply(case, names, xs),
+            _apply(base_case, names, xs),
             cotangent_stage=cots[0],
             cotangent_discharge=cots[1],
             cotangent_final_area=cots[2],

@@ -213,3 +213,113 @@ def test_nested_device_recording_retains_multiple_windows(backend: venant.Backen
     np.testing.assert_array_equal(got.forward.stage, ref.forward.stage)
     np.testing.assert_array_equal(got.d_bed, ref.d_bed)
     np.testing.assert_array_equal(got.d_boundary_samples, ref.d_boundary_samples)
+
+
+@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+def test_host_checkpoint_fallback_paging(backend: venant.Backend, monkeypatch: pytest.MonkeyPatch) -> None:
+    net = _net()
+    weights = np.ones((4, 1))
+    try:
+        ref = net.vjp(duration=99, sample_interval=33, max_step=1, backend=backend, cotangent_stage=weights)
+    except RuntimeError as exc:
+        if "unavailable" in str(exc) or "no Metal device" in str(exc) or "no CUDA device" in str(exc):
+            pytest.skip(str(exc))
+        raise
+    # Cap device budget to 1 snapshot (~144 B) so remaining 24-step windows page to host memory.
+    monkeypatch.setenv("VENANT_TRACE_BUDGET_BYTES", "160")
+    paged = net.vjp(duration=99, sample_interval=33, max_step=1, backend=backend, cotangent_stage=weights)
+    np.testing.assert_allclose(paged.forward.stage, ref.forward.stage, atol=1e-6)
+    np.testing.assert_allclose(paged.d_bed, ref.d_bed, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(paged.d_manning, ref.d_manning, rtol=1e-5, atol=1e-6)
+
+
+def test_cuda_cross_device_and_cross_thread_pullback() -> None:
+    import ctypes
+    import threading
+
+    from venant._adjoint import _Recording
+    from venant._core import _check_status, _get_library
+
+    lib = _get_library()
+    if lib.venant_cuda_device_count() < 2:
+        pytest.skip("requires >= 2 CUDA devices")
+    err = ctypes.create_string_buffer(1024)
+    net = _net()
+    case = net.to_case()
+    weights = np.ones((3, 1))
+
+    _check_status(lib.venant_select_cuda_device(1, err, len(err)), err)
+    rec = _Recording(case, net, duration=60, sample_interval=30, backend="cuda", scheme="second")
+    try:
+        # Switch active device on calling thread to 0, then pull back from another thread too.
+        _check_status(lib.venant_select_cuda_device(0, err, len(err)), err)
+        got_main = rec.backward(weights, None, None, None)
+        holder: list[venant.VJPResult] = []
+        thread = threading.Thread(target=lambda: holder.append(rec.backward(weights, None, None, None)))
+        thread.start()
+        thread.join()
+    finally:
+        rec.close()
+    ref = net.vjp(duration=60, sample_interval=30, backend="cuda", scheme="second", cotangent_stage=weights)
+    np.testing.assert_allclose(got_main.d_bed, ref.d_bed, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(holder[0].d_bed, ref.d_bed, rtol=1e-6, atol=1e-6)
+
+
+def test_partition_trace_rejects_cut_across_reach_or_junction() -> None:
+    import ctypes
+
+    from venant._adjoint import _Recording
+    from venant._core import _check_status, _data_ptr, _get_library
+
+    lib = _get_library()
+    err = ctypes.create_string_buffer(1024)
+    net = _net()
+    case = net.to_case()
+    rec = _Recording(case, None, duration=10, sample_interval=10, backend="cpu", scheme="first")
+    try:
+        bad_ends = np.array([3, len(case.cells)], dtype=np.uint32)
+        status = lib.venant_partition_trace(rec.handle, _data_ptr(bad_ends), len(bad_ends), err, len(err))
+        with pytest.raises(ValueError, match="cuts across connected cell link"):
+            _check_status(status, err)
+    finally:
+        rec.close()
+
+    jnet = venant.Network()
+    for r in ("a", "b", "c"):
+        jnet.add_reach(r, cells=4, dx=25, bed=0.0, width=10.0, initial_stage=2.0)
+    jnet.add_junction("a", "right", "b", "right", "c", "left")
+    jnet.add_wall("a", "left")
+    jnet.add_wall("b", "left")
+    jnet.add_wall("c", "right")
+    jcase = jnet.to_case()
+    jrec = _Recording(jcase, None, duration=10, sample_interval=10, backend="cpu", scheme="first")
+    try:
+        bad_j = np.array([4, 12], dtype=np.uint32)
+        status = lib.venant_partition_trace(jrec.handle, _data_ptr(bad_j), len(bad_j), err, len(err))
+        with pytest.raises(ValueError, match="cuts across 3-way junction"):
+            _check_status(status, err)
+    finally:
+        jrec.close()
+
+
+def test_dual_gpu_shard_bucketing_separates_divergent_courant_rates() -> None:
+    from venant._adjoint import _partition_dual_gpu_shards
+
+    def make_case(dx: float, depth: float, q: float) -> venant.Case:
+        n = venant.Network()
+        n.add_reach("r", cells=16, dx=dx, bed=0.0, width=20.0, initial_stage=depth, initial_discharge=q)
+        n.add_wall("r", "left")
+        n.add_wall("r", "right")
+        return n.to_case()
+
+    # Indices 0, 2 are slow-Courant; indices 1, 3 are fast-Courant.
+    cases = [
+        make_case(80.0, 0.8, 2.0),
+        make_case(10.0, 10.0, 400.0),
+        make_case(80.0, 0.9, 2.0),
+        make_case(10.0, 9.5, 380.0),
+    ]
+    order, cut = _partition_dual_gpu_shards(cases)
+    assert sorted(order) == [0, 1, 2, 3]
+    assert set(order[:cut]) == {1, 3}
+    assert set(order[cut:]) == {0, 2}

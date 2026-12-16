@@ -463,7 +463,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     }
                 }
                 const auto previous_steps = clock->steps;
-                const bool resident = trace && trace->snapshots.size()+windows <= Trajectory::budget/bytes;
+                const bool resident = trace && trace->snapshots.size()+windows <= Trajectory::effective_budget()/bytes;
                 const auto batch_steps = resident ? windows*Trajectory::window : default_steps;
                 id<MTLBuffer> page = nil;
                 if (resident) {

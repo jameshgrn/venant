@@ -3,6 +3,7 @@
 #include "venant/model.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <memory>
 
 namespace venant {
@@ -17,6 +18,7 @@ struct Trajectory {
     static constexpr unsigned window = 24;
     enum class Backend { cpu, metal, cuda, cuda64 };
     Backend backend = Backend::cpu;
+    int cuda_device = 0;
     std::filesystem::path library;
     bool compensated = false;
     // The adaptive step count is unknown up front. Grow in bounded pages
@@ -27,6 +29,15 @@ struct Trajectory {
     };
     std::vector<Snapshot> snapshots;
     static constexpr std::size_t budget = 512u * 1024u * 1024u;
+    static std::size_t effective_budget() {
+        if (const char* raw = std::getenv("VENANT_TRACE_BUDGET_BYTES");
+            raw != nullptr && *raw != '\0') {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(raw, &end, 10);
+            if (end != raw) return static_cast<std::size_t>(parsed);
+        }
+        return budget;
+    }
     std::vector<std::vector<double>> errors;
     std::vector<Index> event_ends;
     Case input;

@@ -8,13 +8,18 @@
 #else
 #include <atomic>
 #include <memory>
-#include <mutex>
+#include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -39,6 +44,13 @@ unsigned default_cpu_threads() {
     std::size_t bytes = sizeof(fast);
     if (sysctlbyname("hw.perflevel0.logicalcpu", &fast, &bytes, nullptr, 0) == 0 && fast)
         return fast;
+#elif defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const int active = CPU_COUNT(&mask);
+        if (active > 0) return static_cast<unsigned>(active);
+    }
 #endif
     return std::max(1u, std::thread::hardware_concurrency());
 }
@@ -51,10 +63,24 @@ void run_tiles(std::size_t count, Function function) {
         function(0);
         return;
     }
+    struct DispatchContext {
+        Function* fn;
+        std::mutex err_mutex;
+        std::exception_ptr first_error;
+    } ctx{&function, {}, nullptr};
     dispatch_apply_f(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                     &function, [](void* context, std::size_t tile) {
-                         (*static_cast<Function*>(context))(tile);
+                     &ctx, [](void* raw, std::size_t tile) {
+                         auto* c = static_cast<DispatchContext*>(raw);
+                         try {
+                             (*c->fn)(tile);
+                         } catch (...) {
+                             std::lock_guard<std::mutex> lock(c->err_mutex);
+                             if (!c->first_error) c->first_error = std::current_exception();
+                         }
                      });
+    if (ctx.first_error) {
+        std::rethrow_exception(ctx.first_error);
+    }
 }
 
 #else
@@ -70,6 +96,7 @@ class WorkerPool {
         std::atomic<unsigned> phase{idle};
         std::atomic<bool> worker_parked{false};
         std::atomic<bool> main_parked{false};
+        std::exception_ptr error;
         std::thread thread;
 
         void signal_worker(unsigned next) {
@@ -123,13 +150,24 @@ class WorkerPool {
 
 public:
     static WorkerPool& instance() {
-        static WorkerPool pool;
-        return pool;
+        // Intentionally leaked at process exit so daemon host threads never
+        // race ~WorkerPool() during interpreter shutdown.
+        static WorkerPool* pool = new WorkerPool();
+        return *pool;
     }
 
     template<class Function>
     void dispatch(std::size_t count, Function& function) {
         std::lock_guard<std::mutex> serial(dispatch_mutex_);
+        const pid_t current_pid = getpid();
+        if (current_pid != owner_pid_) {
+            // After fork(), inherited std::thread handles remain joinable()
+            // even though their OS threads do not exist in the child. Leak
+            // the dead shells without invoking ~std::thread() and respawn.
+            (void)new std::vector<std::unique_ptr<Worker>>(std::move(workers_));
+            workers_.clear();
+            owner_pid_ = current_pid;
+        }
         while (workers_.size() < count - 1) {
             const auto index = workers_.size() + 1;
             workers_.push_back(std::make_unique<Worker>());
@@ -138,7 +176,11 @@ public:
                 w->thread = std::thread([this, w, index] {
                     for (;;) {
                         if (w->await_work() == stop) return;
-                        call_(context_, index);
+                        try {
+                            call_(context_, index);
+                        } catch (...) {
+                            w->error = std::current_exception();
+                        }
                         w->signal_done();
                     }
                 });
@@ -149,18 +191,31 @@ public:
         }
         context_ = &function;
         call_ = [](void* ctx, std::size_t tile) { (*static_cast<Function*>(ctx))(tile); };
-        for (std::size_t i = 0; i < count - 1; ++i) workers_[i]->signal_worker(running);
-        function(0);
-        for (std::size_t i = 0; i < count - 1; ++i) workers_[i]->await_done();
-    }
-
-    ~WorkerPool() {
-        for (auto& w : workers_) w->signal_worker(stop);
-        for (auto& w : workers_) w->thread.join();
+        for (std::size_t i = 0; i < count - 1; ++i) {
+            workers_[i]->error = nullptr;
+            workers_[i]->signal_worker(running);
+        }
+        std::exception_ptr first_error;
+        try {
+            function(0);
+        } catch (...) {
+            first_error = std::current_exception();
+        }
+        for (std::size_t i = 0; i < count - 1; ++i) {
+            workers_[i]->await_done();
+            if (!first_error && workers_[i]->error) {
+                first_error = workers_[i]->error;
+            }
+            workers_[i]->error = nullptr;
+        }
+        if (first_error) {
+            std::rethrow_exception(first_error);
+        }
     }
 
 private:
     std::mutex dispatch_mutex_;
+    pid_t owner_pid_ = getpid();
     std::vector<std::unique_ptr<Worker>> workers_;
     void (*call_)(void*, std::size_t) = nullptr;
     void* context_ = nullptr;

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import sys
 import time
 from typing import Any, Literal, cast
 
@@ -496,6 +498,43 @@ def test_alternating_cpu_tile_counts() -> None:
         out = venant.solve(case, duration=24, sample_interval=12, backend="cpu", scheme="second", cpu_threads=n)
         np.testing.assert_array_equal(out.final_area, ref.final_area)
         np.testing.assert_array_equal(out.final_discharge, ref.final_discharge)
+
+
+def _fork_child_solve(conn: Any) -> None:
+    x = np.arange(4127)
+    net = venant.Network()
+    net.add_reach("r", dx=30, bed=0.04 * np.sin(x * 0.13), width=11, initial_stage=2 + 0.02 * np.cos(x * 0.15))
+    net.add_wall("r", "left")
+    net.add_wall("r", "right")
+    out = venant.solve(net.to_case(), duration=12, sample_interval=12, backend="cpu", scheme="second", cpu_threads=4)
+    conn.send(float(np.sum(out.final_area)))
+    conn.close()
+
+
+def test_linux_fork_after_multitile_cpu_solve() -> None:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("fork-after-threads WorkerPool check targets Linux")
+    x = np.arange(4127)
+    net = venant.Network()
+    net.add_reach("r", dx=30, bed=0.04 * np.sin(x * 0.13), width=11, initial_stage=2 + 0.02 * np.cos(x * 0.15))
+    net.add_wall("r", "left")
+    net.add_wall("r", "right")
+    parent_out = venant.solve(
+        net.to_case(), duration=12, sample_interval=12, backend="cpu", scheme="second", cpu_threads=4
+    )
+    ctx = multiprocessing.get_context("fork")
+    recv_conn, send_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_fork_child_solve, args=(send_conn,))
+    proc.start()
+    send_conn.close()
+    proc.join(timeout=15.0)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
+        pytest.fail("forked child deadlocked in CPU WorkerPool")
+    assert proc.exitcode == 0
+    assert recv_conn.recv() == pytest.approx(float(np.sum(parent_out.final_area)))
+    recv_conn.close()
 
 
 @pytest.mark.parametrize("backend", ["cpu", "metal", "cuda", "cuda-fp64"])

@@ -1379,10 +1379,13 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
 
     CudaGraphHandle graph_handles[2];
     const auto snapshot_bytes = input.cells.size()*(sizeof(State<T>)+(UseKahan ? sizeof(T) : 0));
-    const auto capacity = Trajectory::budget/snapshot_bytes;
+    const auto capacity = Trajectory::effective_budget()/snapshot_bytes;
     const auto per_page = std::clamp<std::size_t>((8u << 20)/snapshot_bytes,1,32);
     std::shared_ptr<void> page;
-    if (trace) trace->compensated = UseKahan;
+    if (trace) {
+        trace->compensated = UseKahan;
+        trace->cuda_device = device_id;
+    }
     while (h_ctrl_rb->interval < interval_count) {
         const std::uint64_t previous_steps = h_ctrl_rb->steps;
         const unsigned parity = static_cast<unsigned>(previous_steps & 1u);
@@ -1392,7 +1395,14 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
             if (offset == 0) {
                 void* storage = nullptr;
                 VENANT_CUDA_CHECK(cudaMalloc(&storage,std::min(capacity-used,per_page)*snapshot_bytes));
-                page.reset(storage,[](void* ptr) { cudaFree(ptr); });
+                const int owning_device = device_id;
+                page.reset(storage,[owning_device](void* ptr) {
+                    int prev = -1;
+                    const bool sw = (cudaGetDevice(&prev) == cudaSuccess && prev != owning_device);
+                    if (sw) (void)cudaSetDevice(owning_device);
+                    (void)cudaFree(ptr);
+                    if (sw) (void)cudaSetDevice(prev);
+                });
             }
             auto* dst = static_cast<unsigned char*>(page.get())+offset;
             const auto bytes = input.cells.size()*sizeof(State<T>);
@@ -1762,9 +1772,24 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     const auto ts = reserve(r.ticks.size(),sizeof(reverse::Tick<T>));
     const auto os = reserve(r.obs.size(),sizeof(State<T>));
     const auto cs = reserve(r.events.size(),sizeof(reverse::Event<T>));
+    struct ScopedCudaDevice {
+        int prev = -1;
+        bool switched = false;
+        explicit ScopedCudaDevice(int target) {
+            int cur = 0;
+            VENANT_CUDA_CHECK(cudaGetDevice(&cur));
+            if (cur != target) {
+                prev = cur;
+                VENANT_CUDA_CHECK(cudaSetDevice(target));
+                switched = true;
+            }
+        }
+        ~ScopedCudaDevice() {
+            if (switched) (void)cudaSetDevice(prev);
+        }
+    } dev_guard(tr.cuda_device);
+    const int device = tr.cuda_device;
     auto& ws = CudaWorkspace::thread_local_instance();
-    int device = 0;
-    VENANT_CUDA_CHECK(cudaGetDevice(&device));
     ws.ensure(device,offset,1);
     const auto stream = ws.stream();
     auto* base = ws.d_bytes();

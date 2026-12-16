@@ -108,16 +108,18 @@ VENANT_HD inline T equilibrium_slope(T a, T b, T dl, T dr) {
     return (l*r)*(l+r)/(l*l+r*r);
 }
 
-// A smooth van Albada mean for the transported slopes in rough
-// channels. Retain bounded geometry and the inviscid shock limiter.
+// A C1-smooth Sweby-TVD slope limiter for rough channels: clips opposite-sign
+// extrema to zero (preventing bore/crest overshoots) with quadratic tangency
+// across l = 0 and r = 0 while preserving 2nd-order smooth accuracy.
 template<class T>
 VENANT_HD inline T hydraulic_slope(T a, T b, T dl, T dr, T scale, T manning) {
     if (dl == T(0) || dr == T(0) || manning == T(0)) return limited_slope(a,b,dl,dr);
     const T l = a/dl, r = b/dr;
+    const T lr = l * r;
+    if (lr <= T(0)) return T(0);
     const T eps = T(1e-4)*scale/(dl+dr);
-    const T l2 = l*l + eps*eps;
-    const T r2 = r*r + eps*eps;
-    return (l*r2+r*l2)/(l2+r2);
+    const T denom = l*l + r*r + eps*eps;
+    return (T(2) * (lr * lr) * (l + r)) / (denom * denom);
 }
 
 template<class T> struct Slopes {

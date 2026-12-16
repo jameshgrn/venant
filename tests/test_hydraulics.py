@@ -413,3 +413,36 @@ def test_reverse_warm_start_tree_avoids_dense_svd(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(np.linalg, "svd", reject_dense_solve)
     net.warm_start()
     np.testing.assert_allclose(net.to_case().initial["discharge"][:4], -21)
+
+
+def test_warm_start_perched_dry_tributary_zero_area() -> None:
+    net = venant.Network()
+    net.add_reach("up", cells=10, dx=40.0, bed=0.2, width=20.0, manning=0.03, initial_stage=2.0)
+    net.add_reach("dn", cells=10, dx=40.0, bed=0.0, width=24.0, manning=0.03, initial_stage=2.0)
+    # Tributary bed (3.5..4.5 m) sits well above the ~2.0 m mainstem water surface with zero inflow.
+    trib_bed = np.linspace(4.5, 3.5, 8)
+    net.add_reach("perched", dx=40.0, bed=trib_bed, width=8.0, manning=0.03, initial_stage=trib_bed + 0.5)
+    net.add_junction("up", "right", "perched", "right", "dn", "left")
+    net.add_pulse_boundary("up", "left", "discharge", base=45.0)
+    net.add_wall("perched", "left")
+    net.add_pulse_boundary("dn", "right", "stage", base=2.0)
+    net.warm_start()
+    case = net.to_case()
+    np.testing.assert_array_equal(case.initial["area"][20:], 0.0)
+    np.testing.assert_array_equal(case.initial["discharge"][20:], 0.0)
+
+
+def test_rough_channel_asymmetric_crest_does_not_grow() -> None:
+    # Asymmetric local peak (l = +2, r = -1) in a rough trapezoidal channel at rest:
+    # hydraulic_slope must clip opposite-sign slopes to zero so the crest drains monotonically.
+    net = venant.Network()
+    stg0 = np.array([1.0, 1.0, 1.0, 3.0, 2.0, 1.0, 1.0, 1.0])
+    net.add_reach(
+        "r", dx=20.0, bed=0.0, width=10.0, side_slope=0.5, manning=0.03, initial_stage=stg0, initial_discharge=0.0
+    )
+    net.add_wall("r", "left")
+    net.add_wall("r", "right")
+    net.add_reach_gauges("r")
+    res = net.solve(duration=4.0, sample_interval=1.0, max_step=0.2, backend="cpu", scheme="second", cfl=0.45)
+    assert float(np.max(res.stage[1:])) < 3.0
+    assert float(np.min(res.stage)) >= 1.0 - 1e-12

@@ -198,10 +198,30 @@ int venant_partition_trace(void* trajectory, const uint32_t* ends, size_t count,
     return guarded_call(err_buf, err_cap, [&] {
         if (!trajectory || !ends || !count) throw std::invalid_argument("missing event ranges");
         auto& tape = *static_cast<venant::Trajectory*>(trajectory);
-        if (ends[count-1] != tape.input.cells.size() || !ends[0] ||
-            std::adjacent_find(ends, ends+count, std::greater_equal<>()) != ends+count)
+        const auto n_cells = tape.input.cells.size();
+        if (ends[count - 1] != n_cells || !ends[0] ||
+            std::adjacent_find(ends, ends + count, std::greater_equal<>()) != ends + count)
             throw std::invalid_argument("invalid event ranges");
-        tape.event_ends.assign(ends,ends+count);
+        std::vector<std::size_t> cell_event(n_cells);
+        std::size_t ev = 0;
+        for (std::size_t c = 0; c < n_cells; ++c) {
+            if (c >= ends[ev]) ++ev;
+            cell_event[c] = ev;
+        }
+        for (std::size_t c = 0; c < n_cells; ++c) {
+            const auto link = tape.input.links[c];
+            for (const auto nbr : {link.left, link.right}) {
+                if ((nbr & venant::port_bit) == 0 && cell_event[nbr] != cell_event[c])
+                    throw std::invalid_argument("event partition cuts across connected cell link");
+            }
+        }
+        for (const auto& j : tape.input.junctions) {
+            const auto e0 = cell_event[tape.input.ports[j.ports[0]].cell];
+            if (cell_event[tape.input.ports[j.ports[1]].cell] != e0 ||
+                cell_event[tape.input.ports[j.ports[2]].cell] != e0)
+                throw std::invalid_argument("event partition cuts across 3-way junction");
+        }
+        tape.event_ends.assign(ends, ends + count);
     });
 }
 

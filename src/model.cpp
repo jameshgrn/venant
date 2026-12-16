@@ -563,6 +563,11 @@ struct Section {
 
 double gvf_step(const Section& prev, const Section& next, double z, double ds, bool upstream,
                 bool reversal) {
+    if (prev.q == 0.0 && next.q == 0.0) {
+        // Hydrostatic zero-flow arm: propagate flat pool only while wet,
+        // leaving perched sills and cells upstream of a dry sill at zero depth.
+        return z > prev.c.bed ? std::max(z, next.c.bed) : next.c.bed;
+    }
     const double sign = upstream ? 1 : -1;
     const double dq = reversal ? 0 : std::max(0., sign * (prev.q - next.q));
     const double rhs = prev.energy(std::max(z, prev.c.bed + prev.floor), sign * ds / 2, sign * dq).first;

@@ -321,6 +321,8 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         p_off.append(p_off[-1] + len(case.ports))
         s_off.append(s_off[-1] + len(case.boundary_samples))
         g_off.append(g_off[-1] + len(case.gauges))
+    if max(c_off[-1], p_off[-1]) >= PORT_BIT or s_off[-1] >= 2**32:
+        raise ValueError("packed ensemble indices overflow")
 
     cells = np.concatenate([c.cells for c in cases]) if cases else np.empty(0, dtype=CELL_DTYPE)
     initial = np.concatenate([c.initial for c in cases]) if cases else np.empty(0, dtype=STATE_DTYPE)

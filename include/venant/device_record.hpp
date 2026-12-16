@@ -135,7 +135,13 @@ template<class T> struct Record {
     template<class Begin, class Run, class Finish>
     void execute(Begin begin, Run run, Finish finish) {
         const auto resident = trace.snapshots.size();
-        for (auto block=resident+trace.checkpoints.size(); block-- > 0;) {
+        const auto total_blocks = resident + trace.checkpoints.size();
+        const auto expected_blocks = (ticks.size() + Trajectory::window - 1) / Trajectory::window;
+        if (total_blocks != expected_blocks ||
+            (p.compensated && trace.errors.size() != trace.checkpoints.size())) {
+            throw std::logic_error("device checkpoint block count mismatch");
+        }
+        for (auto block=total_blocks; block-- > 0;) {
             const auto first = block*Trajectory::window;
             const auto length = std::min<std::size_t>(Trajectory::window,ticks.size()-first);
             if (block >= resident) {
