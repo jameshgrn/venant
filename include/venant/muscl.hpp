@@ -97,6 +97,17 @@ VENANT_HD inline T limited_slope(T from_left, T to_right, T left_dx, T right_dx)
     return T(0);
 }
 
+// Bias stationary-variable slopes toward the smaller adjacent change.
+// Unlike the geometric limiter these slopes transport the departures
+// from a constant total head and discharge through a throat.
+template<class T>
+VENANT_HD inline T equilibrium_slope(T a, T b, T dl, T dr) {
+    if (dl == T(0) || dr == T(0)) return limited_slope(a,b,dl,dr);
+    const T l = a / dl, r = b / dr;
+    if (l * r <= T(0)) return T(0);
+    return (l*r)*(l+r)/(l*l+r*r);
+}
+
 template<class T> struct Slopes {
     T bed;
     T width;
@@ -183,8 +194,8 @@ VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> 
                       (water.u - wl.u) * (water.u + wl.u) / (T(2) * detail::gravity<T>());
         const T dhr = bed_right + (wr.h - water.h) +
                       (wr.u - water.u) * (wr.u + water.u) / (T(2) * detail::gravity<T>());
-        const T dhead = limited_slope(dhl, dhr, dxl, dxr);
-        const T dq = limited_slope(state.discharge - left_state.discharge,
+        const T dhead = equilibrium_slope(dhl, dhr, dxl, dxr);
+        const T dq = equilibrium_slope(state.discharge - left_state.discharge,
                                    right_state.discharge - state.discharge, dxl, dxr);
         const T dh = (ga * dhead - water.u * dq) / (ga - water.u * water.u * b);
         slopes = {T(0), T(0), T(0), dh, (dq - water.u * b * dh) / a};
