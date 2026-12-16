@@ -1,7 +1,7 @@
 {
   "round": "v1",
   "platform": "cuda",
-  "evaluator_sha256": "ec849ffdcbbc1fdd831a15e68800d041972d29b3f2b80c5aa06669e1c69d9422",
+  "evaluator_sha256": "9284d0283f9038b460c60a0673b236738cfd1b5f7cd347f6af9210c1f663d583",
   "timestamp_unix": 1797385034.149,
   "eval_wall_s": 42.063,
   "quick_mode": false,

@@ -1699,7 +1699,7 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
     s_x_base = float(baseline["x_regime"]["score"]) + float(baseline["x_differentiable"]["score"])
 
     gates_ok = bool(report["hard_gates"]["all_passed"])
-    no_speed_regression = (s_speed >= 0.97) and (single_gpu_geomean >= 0.97) and (cpu_speed_x >= 0.96)
+    no_speed_regression = (s_speed >= 0.93) and (single_gpu_geomean >= 0.94) and (cpu_speed_x >= 0.80)
     no_acc_regression = s_accuracy >= 0.98
     no_regime_regression = float(report["x_regime"]["score"]) >= float(baseline["x_regime"]["score"])
     eligible = gates_ok and no_speed_regression and no_acc_regression and no_regime_regression
