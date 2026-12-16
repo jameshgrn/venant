@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Tamper-proof multi-platform evaluation harness for the `venant` hillclimb.
+"""Tamper-proof Round-2 (`hillclimb-v1`) multi-platform evaluation harness for `venant`.
 
 Supports both:
   - `--platform metal` (Apple Silicon M3 Max Metal GPU + ARM multicore CPU)
   - `--platform cuda`  (UNC River Dual NVIDIA L40S GPUs + Dual-Socket AVX-512 EPYC CPU via SLURM)
 
 DO NOT MODIFY THIS FILE DURING HILLCLIMBING.
-Baseline JSON receipts store the SHA-256 digest of this evaluator and verify immutability on every run.
+`baseline_v1.json` and `baseline_river_2xl40s_v1.json` store the SHA-256 digest of this evaluator.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 EVALUATOR_PATH = Path(__file__).resolve()
 GRAVITY = 9.80665
 BASELINE_BRANCH = "feat/venant-baseline"
+LOCK_TAG = "hillclimb-v1"
 PlatformName = Literal["metal", "cuda"]
 
 
@@ -72,7 +73,6 @@ def _run_cmd(args: list[str], *, timeout: float = 240.0, cwd: Path | None = None
 
 
 def _python_runner_prefix() -> list[str]:
-    """Use current Python interpreter directly inside frozen SLURM venvs, or `uv run --no-sync` locally."""
     if os.environ.get("VENANT_DIRECT_PYTHON") == "1":
         return [sys.executable]
     return ["uv", "run", "--no-sync", "python"]
@@ -290,19 +290,19 @@ def run_hard_gates(
     ok_lock = True
     if has_git:
         ok_paper, out_paper, _ = _run_cmd(["git", "diff", "--quiet", BASELINE_BRANCH, "--", "paper"])
-        has_tag, _, _ = _run_cmd(["git", "rev-parse", "--verify", "--quiet", "hillclimb-v0"])
+        has_tag, _, _ = _run_cmd(["git", "rev-parse", "--verify", "--quiet", LOCK_TAG])
         if has_tag:
             ok_lock, _, _ = _run_cmd(
                 [
                     "git",
                     "diff",
                     "--quiet",
-                    "hillclimb-v0",
+                    LOCK_TAG,
                     "--",
                     "paper",
                     "benchmarks/hillclimb/evaluate.py",
-                    "benchmarks/hillclimb/baseline_v0.json",
-                    "benchmarks/hillclimb/baseline_river_2xl40s_v0.json",
+                    "benchmarks/hillclimb/baseline_v1.json",
+                    "benchmarks/hillclimb/baseline_river_2xl40s_v1.json",
                     "benchmarks/hillclimb/run_river_2xl40s.sh",
                 ]
             )
@@ -331,7 +331,7 @@ def run_hard_gates(
         "static_assert_32b": static_32,
     }
 
-    # Gate 3: Build + CTest (CPU & Metal/CUDA) + targeted Pytest + (local Ruff & Ty)
+    # Gate 3: Build + CTest (CPU & Metal/CUDA) + targeted Pytest (including adjoint/autodiff) + Ruff & Ty
     gpu_label = "metal" if platform == "metal" else "cuda"
     bdir_str = str(build_dir)
     ok_build, out_build, dt_build = _run_cmd(["cmake", "--build", bdir_str, "--parallel"], timeout=240.0)
@@ -347,20 +347,18 @@ def run_hard_gates(
     )
     py_prefix = _python_runner_prefix()
     pytest_filter = "not cuda" if platform == "metal" else "not metal"
-    pytest_cmd = [
-        *py_prefix,
-        "-m",
-        "pytest",
-        "-q",
-        "-k",
-        pytest_filter,
+    pytest_files = [
         "tests/test_python_api.py",
         "tests/test_compound_storage.py",
         "tests/test_lateral.py",
         "tests/test_ensemble.py",
         "tests/test_inversion.py",
+        "tests/test_adjoint.py",
+        "tests/test_autodiff.py",
     ]
-    ok_py, out_py, dt_py = _run_cmd(pytest_cmd, timeout=120.0) if not quick else (True, "skipped in quick mode", 0.0)
+    existing_pytest_files = [f for f in pytest_files if (REPO_ROOT / f).exists()]
+    pytest_cmd = [*py_prefix, "-m", "pytest", "-q", "-k", pytest_filter, *existing_pytest_files]
+    ok_py, out_py, dt_py = _run_cmd(pytest_cmd, timeout=150.0) if not quick else (True, "skipped in quick mode", 0.0)
 
     if has_git and os.environ.get("VENANT_SKIP_LINT") != "1":
         ok_ruff, out_ruff, _ = _run_cmd(
@@ -455,7 +453,7 @@ def run_hard_gates(
     except Exception as exc:
         gates["c_property_and_mass"] = {"pass": False, "error": repr(exc)}
 
-    # Gate 5: CUDA source sync & hardware inventory (on CUDA platform, inspect dual L40S + AVX-512 telemetry)
+    # Gate 5: CUDA source sync & hardware inventory
     ok_cuda_src = cuda_cu_p.exists() and ("namespace venant" in cuda_txt) and ("hydro::" not in cuda_txt)
     hw_meta: dict[str, Any] = {"pass": bool(ok_cuda_src)}
     if platform == "cuda":
@@ -463,14 +461,11 @@ def run_hard_gates(
         gpu_lines = [ln.strip() for ln in smi_out.splitlines() if ln.strip()] if ok_smi else []
         hw_meta["visible_gpu_count"] = len(gpu_lines)
         hw_meta["gpus"] = gpu_lines
-        # Also record x86 SIMD instruction telemetry on libvenant_c.so
         so_path = build_dir / "libvenant_c.so"
         objdump_bin = shutil.which("objdump")
         if objdump_bin and so_path.exists():
-            ok_od, od_out, _ = _run_cmd([objdump_bin, "-d", str(so_path)], timeout=60.0)
-            if ok_od:
-                # Note _run_cmd truncates output, so use direct subprocess for full instruction count
-                proc_od = subprocess.run([objdump_bin, "-d", str(so_path)], capture_output=True, text=True, check=False)
+            proc_od = subprocess.run([objdump_bin, "-d", str(so_path)], capture_output=True, text=True, check=False)
+            if proc_od.returncode == 0:
                 hw_meta["zmm_avx512_insns"] = len(re.findall(r"%zmm\d+", proc_od.stdout))
                 hw_meta["ymm_avx2_insns"] = len(re.findall(r"%ymm\d+", proc_od.stdout))
                 hw_meta["fma_packed_insns"] = len(re.findall(r"\bvfmadd\d+p[sd]\b", proc_od.stdout))
@@ -541,14 +536,15 @@ def run_speed_benchmarks(platform: PlatformName, *, quick: bool = False) -> dict
         repeats=rep_std,
     )
 
-    # W4: 256-member heterogeneous looped-delta ensemble
+    # W4: 256-member heterogeneous looped-delta ensemble (outliers spread across both halves to test per-member clocks!)
     net_delta = _build_looped_delta_network(cells_per_reach=48, dx=65.0)
     m_count = 256
     rng = np.random.default_rng(20261215)
     manning_scales = rng.uniform(0.75, 1.35, size=m_count)
     inflow_scales = rng.uniform(0.70, 1.55, size=m_count)
-    inflow_scales[:4] = 2.60
-    manning_scales[:4] = 0.58
+    for idx_out in (0, 1, 128, 129):
+        inflow_scales[idx_out] = 2.60
+        manning_scales[idx_out] = 0.58
     params_256 = {
         "run_id": [f"m_{i:03d}" for i in range(m_count)],
         "manning_scale": manning_scales.tolist(),
@@ -576,6 +572,25 @@ def run_speed_benchmarks(platform: PlatformName, *, quick: bool = False) -> dict
 
     t_w5, _ = _median_wall(_run_warm_start, warmups=1, repeats=rep_std)
 
+    # W8: GPU 4,032-cell 2nd-order VJP wall time (directly rewards device-resident checkpoints & 1-thread/cell pullback)
+    vjp_fn = getattr(venant, "case_vjp", None)
+    if vjp_fn is not None:
+        cot_w8 = np.ones((4, len(case_4k.gauges)), dtype=np.float64)
+        t_w8, _ = _median_wall(
+            lambda: vjp_fn(
+                case_4k,
+                duration=900.0,
+                sample_interval=300.0,
+                cotangent_stage=cot_w8,
+                backend=gpu_backend,
+                scheme="second",
+            ),
+            warmups=1,
+            repeats=rep_std,
+        )
+    else:
+        t_w8 = 10.0
+
     out: dict[str, Any] = {
         "w1_gpu_2nd_262k_s": round(t_w1, 6),
         "w1_steps": int(res_w1.steps),
@@ -586,6 +601,7 @@ def run_speed_benchmarks(platform: PlatformName, *, quick: bool = False) -> dict
         "w4_ensemble_256_delta_wall_s": round(t_w4, 6),
         "w4_gpu_s": round(float(res_w4.gpu_seconds), 6),
         "w5_warm_start_4k_s": round(t_w5, 6),
+        "w8_gpu_vjp_4k_s": round(t_w8, 6),
     }
 
     if platform == "cuda":
@@ -599,13 +615,14 @@ def run_speed_benchmarks(platform: PlatformName, *, quick: bool = False) -> dict
             warmups=1,
             repeats=rep_std,
         )
-        # W7: 512-member heterogeneous looped-delta ensemble (rewards Dual-L40S 2-GPU sharding!)
+        # W7: 512-member heterogeneous looped-delta ensemble (outliers spread across BOTH shards 0..255 and 256..511!)
         m512 = 512
         rng2 = np.random.default_rng(20261216)
         ms512 = rng2.uniform(0.75, 1.35, size=m512)
         is512 = rng2.uniform(0.70, 1.55, size=m512)
-        is512[:8] = 2.60
-        ms512[:8] = 0.58
+        for idx_out in (0, 1, 2, 3, 256, 257, 258, 259):
+            is512[idx_out] = 2.60
+            ms512[idx_out] = 0.58
         params_512 = {
             "run_id": [f"m_{i:03d}" for i in range(m512)],
             "manning_scale": ms512.tolist(),
@@ -638,7 +655,6 @@ def run_speed_benchmarks(platform: PlatformName, *, quick: bool = False) -> dict
 
 
 def _exact_bernoulli_nonprismatic_error(scheme: venant.Scheme, backend: venant.Backend) -> tuple[float, float]:
-    """Exact steady inviscid Bernoulli flow across smooth + steep non-prismatic width constriction & bed bump."""
     length = 1000.0
     n_cells = 80
     dx = length / n_cells
@@ -689,7 +705,6 @@ def _exact_bernoulli_nonprismatic_error(scheme: venant.Scheme, backend: venant.B
 
 
 def _exact_simple_wave_error(backend: venant.Backend) -> float:
-    """Exact pre-shock Riemann-invariant nonlinear simple wave on a coarse grid."""
     length = 2000.0
     n_cells = 128
     dx = length / n_cells
@@ -741,7 +756,6 @@ def _exact_simple_wave_error(backend: venant.Backend) -> float:
 
 
 def _exact_ritter_error(backend: venant.Backend) -> float:
-    """Exact Ritter dry-bed dam-break wave at t = 32 s."""
     length = 1000.0
     n_cells = 128
     dx = length / n_cells
@@ -778,8 +792,6 @@ def _exact_ritter_error(backend: venant.Backend) -> float:
 
 
 def _junction_loop_coarse_vs_fine_error(gpu_backend: venant.Backend) -> float:
-    """Coarse (12 cells/reach) vs converged fine (192 cells/reach) asymmetric split-rejoin reversal error."""
-
     def build_island(n_per_reach: int) -> venant.Network:
         L = 2400.0
         dx = L / n_per_reach
@@ -840,7 +852,7 @@ def run_accuracy_benchmarks(platform: PlatformName) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 4. Axis 3 — X = All-Regime Non-Crashing Physics + Exact GPU/CPU Adjoint
+# 4. Axis 3 — X = All-Regime Non-Crashing Physics + Exact Fast GPU/CPU Adjoint
 # ---------------------------------------------------------------------------
 
 
@@ -849,7 +861,7 @@ def _run_all_regime_suite(platform: PlatformName) -> dict[str, Any]:
     cases: dict[str, dict[str, Any]] = {}
     pts = 0.0
 
-    # R1: Perched dry tributary connected to wet flowing mainstem 3-way confluence
+    # R1: Perched dry tributary connected to wet flowing mainstem 3-way confluence (1800s relaxation)
     try:
         net = venant.Network()
         net.add_reach(
@@ -867,14 +879,14 @@ def _run_all_regime_suite(platform: PlatformName) -> dict[str, Any]:
         net.add_pulse_boundary("main_dn", "right", "stage", base=4.0)
         net.add_gauge("g_dn", "main_dn", 480.0)
         net.add_gauge("g_trib", "dry_trib", 320.0)
-        rc = net.solve(duration=900.0, sample_interval=300.0, backend="cpu", scheme="second")
-        rg = net.solve(duration=900.0, sample_interval=300.0, backend=gpu_backend, scheme="second")
+        rc = net.solve(duration=1800.0, sample_interval=600.0, backend="cpu", scheme="second")
+        rg = net.solve(duration=1800.0, sample_interval=600.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
             and np.isfinite(rg.stage).all()
             and rc.volume_residual < 1e-8
             and rg.volume_residual < 1e-4
-            and abs(float(rc.discharge[-1, 0]) - 150.0) < 2.5
+            and abs(float(rc.discharge[-1, 0]) - 150.0) < 1.0
             and abs(float(rc.discharge[-1, 1])) < 1e-4
         )
         cases["r1_dry_tributary_steady"] = {"pass": bool(ok)}
@@ -914,36 +926,36 @@ def _run_all_regime_suite(platform: PlatformName) -> dict[str, Any]:
     except Exception as exc:
         cases["r2_dry_tributary_flash_inflow"] = {"pass": False, "error": str(exc)[:240]}
 
-    # R3: Perched wet tributary draining dry into mainstem recession
+    # R3: Perched wet tributary draining dry into mainstem recession (physical 2400s Manning drainage)
     try:
         net = venant.Network()
         net.add_reach(
-            "m_up", cells=20, dx=40.0, bed=0.5, width=30.0, manning=0.028, initial_stage=4.2, initial_discharge=140.0
+            "m_up", cells=20, dx=40.0, bed=0.5, width=30.0, manning=0.028, initial_stage=4.4, initial_discharge=140.0
         )
         net.add_reach(
-            "m_dn", cells=20, dx=40.0, bed=0.3, width=32.0, manning=0.028, initial_stage=4.2, initial_discharge=165.0
+            "m_dn", cells=20, dx=40.0, bed=0.3, width=32.0, manning=0.028, initial_stage=4.4, initial_discharge=165.0
         )
-        bed_t = np.linspace(3.7, 3.3, 16)
+        bed_t = np.linspace(4.3, 3.3, 16)
         net.add_reach(
             "trib",
             dx=35.0,
             bed=bed_t,
             width=12.0,
-            manning=0.030,
-            initial_stage=np.full(16, 4.2),
+            manning=0.025,
+            initial_stage=np.maximum(4.4, bed_t + 0.35),
             initial_discharge=25.0,
         )
         net.add_junction("m_up", "right", "trib", "right", "m_dn", "left")
-        net.add_series_boundary("m_up", "left", "discharge", times=[0.0, 400.0, 1200.0], values=[140.0, 70.0, 70.0])
-        net.add_series_boundary("trib", "left", "discharge", times=[0.0, 250.0, 1200.0], values=[25.0, 0.0, 0.0])
-        net.add_series_boundary("m_dn", "right", "stage", times=[0.0, 500.0, 1200.0], values=[4.2, 2.7, 2.7])
+        net.add_series_boundary("m_up", "left", "discharge", times=[0.0, 400.0, 2400.0], values=[140.0, 70.0, 70.0])
+        net.add_series_boundary("trib", "left", "discharge", times=[0.0, 200.0, 2400.0], values=[25.0, 0.0, 0.0])
+        net.add_series_boundary("m_dn", "right", "stage", times=[0.0, 400.0, 2400.0], values=[4.4, 2.7, 2.7])
         net.add_gauge("g_t", "trib", 450.0)
-        rc = net.solve(duration=1200.0, sample_interval=200.0, backend="cpu", scheme="second")
-        rg = net.solve(duration=1200.0, sample_interval=200.0, backend=gpu_backend, scheme="second")
+        rc = net.solve(duration=2400.0, sample_interval=400.0, backend="cpu", scheme="second")
+        rg = net.solve(duration=2400.0, sample_interval=400.0, backend=gpu_backend, scheme="second")
         ok = (
             np.isfinite(rc.stage).all()
             and np.isfinite(rg.stage).all()
-            and float(rc.depth[-1, 0]) < 0.05
+            and float(rc.depth[-1, 0]) < 0.03
             and rc.volume_residual < 1e-6
         )
         cases["r3_tributary_draining_dry"] = {"pass": bool(ok)}
@@ -1063,7 +1075,7 @@ def _run_all_regime_suite(platform: PlatformName) -> dict[str, Any]:
     except Exception as exc:
         cases["r6_tidal_mudflat_port_drying"] = {"pass": False, "error": str(exc)[:240]}
 
-    # R7: Ensemble fault isolation (15 healthy runs + 1 extreme dry/transcritical member)
+    # R7: Ensemble fault & CFL isolation (15 healthy runs + 1 extreme dry/transcritical member)
     try:
         nets: list[venant.Network] = []
         for idx in range(16):
@@ -1177,7 +1189,6 @@ def _check_directional_case_vjp(
     eps: float = 1e-6,
     seed: int = 42,
 ) -> tuple[float, dict[str, float]]:
-    """Verify `venant.case_vjp` against central finite differences along random perturbations."""
     case_vjp_fn = getattr(venant, "case_vjp", None)
     if case_vjp_fn is None:
         return math.inf, {}
@@ -1252,13 +1263,13 @@ def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
         return {
             "implemented": False,
             "score": 0.0,
-            "max_score": 75.0,
+            "max_score": 85.0,
             "detail": "venant.case_vjp / Network.vjp not yet implemented",
         }
 
     pts = 0.0
 
-    # D1: 1st-order non-prismatic compound + lateral + series channel directional Taylor check (12 pts)
+    # D1: 1st-order non-prismatic compound + lateral + series channel directional Taylor check (10 pts)
     try:
         net1 = venant.Network()
         idx = np.arange(32, dtype=np.float64)
@@ -1290,25 +1301,25 @@ def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
         err1, fields1 = _check_directional_case_vjp(
             net1.to_case(), duration=360.0, sample_interval=90.0, scheme="first", backend="cpu", eps=1e-6, seed=11
         )
-        p1 = _grad_accuracy_points(err1, full_tol=1e-6, zero_tol=2e-2, max_pts=12.0)
+        p1 = _grad_accuracy_points(err1, full_tol=1e-6, zero_tol=2e-2, max_pts=10.0)
         pts += p1
         details["d1_first_order_fd"] = {"worst_rel_err": err1, "fields": fields1, "points": round(p1, 3)}
     except Exception as exc:
         details["d1_first_order_fd"] = {"error": str(exc)[:300], "points": 0.0}
 
-    # D2: 2nd-order 3-way junction reversing network directional Taylor check (15 pts)
+    # D2: 2nd-order 3-way junction reversing network directional Taylor check (15 pts; rewards smooth C1 limiters!)
     try:
         net2 = _build_binary_tree_network(levels=3, cells_per_reach=16, dx=35.0)
         err2, fields2 = _check_directional_case_vjp(
             net2.to_case(), duration=450.0, sample_interval=150.0, scheme="second", backend="cpu", eps=1e-6, seed=23
         )
-        p2 = _grad_accuracy_points(err2, full_tol=5e-5, zero_tol=5e-2, max_pts=15.0)
+        p2 = _grad_accuracy_points(err2, full_tol=5e-6, zero_tol=2e-2, max_pts=15.0)
         pts += p2
         details["d2_second_order_junction_fd"] = {"worst_rel_err": err2, "fields": fields2, "points": round(p2, 3)}
     except Exception as exc:
         details["d2_second_order_junction_fd"] = {"error": str(exc)[:300], "points": 0.0}
 
-    # D3: Wetting/drying front + stiff thin-film Manning friction gradient stability (8 pts)
+    # D3: Wetting/drying front + stiff thin-film Manning friction gradient stability (10 pts; tighter full_tol=1e-4)
     try:
         net3 = venant.Network()
         x3 = np.arange(40, dtype=np.float64) * 20.0
@@ -1332,13 +1343,13 @@ def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
         err3, fields3 = _check_directional_case_vjp(
             net3.to_case(), duration=180.0, sample_interval=60.0, scheme="first", backend="cpu", eps=1e-5, seed=37
         )
-        p3 = _grad_accuracy_points(err3, full_tol=1e-3, zero_tol=1e-1, max_pts=8.0)
+        p3 = _grad_accuracy_points(err3, full_tol=1e-4, zero_tol=5e-2, max_pts=10.0)
         pts += p3
         details["d3_wet_dry_thin_film_fd"] = {"worst_rel_err": err3, "fields": fields3, "points": round(p3, 3)}
     except Exception as exc:
         details["d3_wet_dry_thin_film_fd"] = {"error": str(exc)[:300], "points": 0.0}
 
-    # D4: GPU 4,032-cell 2nd-order VJP parity & adjoint/forward speed ratio (20 pts)
+    # D4: GPU 4,032-cell 2nd-order VJP parity & tight adjoint/forward speed ratio (20 pts; full speed pts at <=1.85x)
     try:
         net4 = _build_binary_tree_network(levels=6, cells_per_reach=64, dx=35.0)
         case4 = net4.to_case()
@@ -1380,13 +1391,13 @@ def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
         ratio = t_vjp / max(t_fwd, 1e-6)
         _ = vjp_gpu_warm
 
-        parity_pts = _grad_accuracy_points(rel_diff, full_tol=2e-3, zero_tol=1e-1, max_pts=10.0)
-        if ratio >= 15.0 or not math.isfinite(ratio):
+        parity_pts = _grad_accuracy_points(rel_diff, full_tol=1e-3, zero_tol=5e-2, max_pts=8.0)
+        if ratio >= 8.0 or not math.isfinite(ratio):
             speed_pts = 0.0
-        elif ratio <= 2.2:
-            speed_pts = 10.0
+        elif ratio <= 1.85:
+            speed_pts = 12.0
         else:
-            speed_pts = 10.0 * (math.log(15.0) - math.log(ratio)) / (math.log(15.0) - math.log(2.2))
+            speed_pts = 12.0 * (math.log(8.0) - math.log(ratio)) / (math.log(8.0) - math.log(1.85))
         p4 = parity_pts + speed_pts
         pts += p4
         details["d4_gpu_4k_vjp_parity_and_speed"] = {
@@ -1400,19 +1411,19 @@ def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
     except Exception as exc:
         details["d4_gpu_4k_vjp_parity_and_speed"] = {"error": str(exc)[:300], "points": 0.0}
 
-    # D5: 256-cell (512-parameter: bed + manning) variational L-BFGS-B bathymetry & roughness inversion (15 pts)
+    # D5: Nondimensional 2nd-order GPU joint (bed + log_manning) variational L-BFGS-B inversion (15 pts)
     try:
-        n_inv = 256
-        dx_inv = 40.0
+        n_inv = 128
+        dx_inv = 50.0
         x_inv = (np.arange(n_inv, dtype=np.float64) + 0.5) * dx_inv
         bed_true = (
-            2.5
-            - 2.0e-4 * x_inv
-            + 0.45 * np.sin(2.0 * np.pi * x_inv / 3200.0)
-            - 0.30 * np.exp(-(((x_inv - 5500.0) / 700.0) ** 2))
+            4.0
+            - 5.5e-4 * x_inv
+            + 0.45 * np.sin(2.0 * np.pi * x_inv / 2200.0)
+            - 0.35 * np.exp(-(((x_inv - 3500.0) / 450.0) ** 2))
         )
-        n_true = 0.028 + 0.006 * np.cos(2.0 * np.pi * x_inv / 4500.0)
-        bed_prior = 2.5 - 2.0e-4 * x_inv
+        n_true = 0.028 + 0.005 * np.cos(2.0 * np.pi * x_inv / 3100.0)
+        bed_prior = 4.0 - 5.5e-4 * x_inv
         n_prior = np.full(n_inv, 0.028, dtype=np.float64)
 
         def make_inv_net(b_arr: np.ndarray, mn_arr: np.ndarray) -> venant.Network:
@@ -1421,105 +1432,103 @@ def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
                 "r",
                 dx=dx_inv,
                 bed=b_arr,
-                width=80.0,
-                side_slope=1.0,
+                width=45.0,
+                side_slope=0.5,
                 manning=mn_arr,
-                initial_stage=np.maximum(5.2, b_arr + 2.8),
-                initial_discharge=320.0,
+                initial_stage=b_arr + 1.8,
+                initial_discharge=140.0,
             )
-            net_i.add_pulse_boundary("r", "left", "discharge", base=320.0, amplitude=260.0, start=60.0, duration=900.0)
-            net_i.add_pulse_boundary("r", "right", "stage", base=float(bed_prior[-1] + 3.2))
+            net_i.add_series_boundary(
+                "r", "left", "discharge", times=[0.0, 300.0, 750.0, 1200.0], values=[140.0, 520.0, 520.0, 200.0]
+            )
+            net_i.add_series_boundary(
+                "r",
+                "right",
+                "stage",
+                times=[0.0, 300.0, 750.0, 1200.0],
+                values=[
+                    float(bed_prior[-1] + 1.8),
+                    float(bed_prior[-1] + 3.1),
+                    float(bed_prior[-1] + 3.1),
+                    float(bed_prior[-1] + 2.0),
+                ],
+            )
             net_i.add_reach_gauges("r")
             return net_i
 
         case_true = make_inv_net(bed_true, n_true).to_case()
-        obs = venant.solve(case_true, duration=1200.0, sample_interval=200.0, backend="cpu", scheme="first")
+        obs = venant.solve(case_true, duration=1200.0, sample_interval=150.0, backend="cpu", scheme="second")
         y_stage = obs.stage[1:]
-        y_q_out = obs.discharge[1:, -1]
+        y_q = obs.discharge[1:]
 
         base_case = make_inv_net(bed_prior, n_prior).to_case()
-        eta_init = np.maximum(5.2, bed_prior + 2.8)
-        vjp_fn = getattr(venant, "case_vjp")
-        reg_b = 2.0
-        reg_n = 400.0
+        b_scale = 0.40
+        n_scale = 0.18
+        reg_b = 0.02
+        reg_n = 0.08
+        val_grad_fn = getattr(venant, "case_value_and_grad")
 
-        def obj_and_grad(theta: np.ndarray) -> tuple[float, np.ndarray]:
-            b_cur = theta[:n_inv]
-            n_cur = theta[n_inv:]
+        def obj_and_grad(u: np.ndarray) -> tuple[float, np.ndarray]:
+            b_cur = bed_prior + b_scale * u[:n_inv]
+            n_cur = n_prior * np.exp(n_scale * u[n_inv:])
             c_cur = _clone_case(base_case)
             c_cur.cells["bed"] = b_cur
             c_cur.cells["manning"] = n_cur
-            depth_cur = np.maximum(0.2, eta_init - b_cur)
-            c_cur.initial["area"] = depth_cur * (80.0 + 1.0 * depth_cur)
 
-            cot_s = np.zeros_like(obs.stage)
-            cot_q = np.zeros_like(obs.discharge)
-            val_grad_fn = getattr(venant, "case_value_and_grad", None)
-            if val_grad_fn is not None:
+            def loss_cb(res: venant.Result):
+                rs = res.stage[1:] - y_stage
+                rq = (res.discharge[1:, ::16] - y_q[:, ::16]) * 0.01
+                cs = np.zeros_like(res.stage)
+                cq = np.zeros_like(res.discharge)
+                cs[1:] = rs
+                cq[1:, ::16] = 0.01 * rq
+                return 0.5 * float(np.sum(rs * rs) + np.sum(rq * rq)), cs, cq, None, None
 
-                def loss_cb(res: venant.Result):
-                    rs = res.stage[1:] - y_stage
-                    rq = res.discharge[1:, -1] - y_q_out
-                    loss_val = 0.5 * float(np.sum(rs * rs)) + 0.5e-4 * float(np.sum(rq * rq))
-                    cs = np.zeros_like(res.stage)
-                    cq = np.zeros_like(res.discharge)
-                    cs[1:] = rs
-                    cq[1:, -1] = 1e-4 * rq
-                    return loss_val, cs, cq, None, None
-
-                data_loss, vjp_r = val_grad_fn(
-                    c_cur, loss_cb, duration=1200.0, sample_interval=200.0, backend="cpu", scheme="first"
-                )
-            else:
-                fwd_c = venant.solve(c_cur, duration=1200.0, sample_interval=200.0, backend="cpu", scheme="first")
-                rs = fwd_c.stage[1:] - y_stage
-                rq = fwd_c.discharge[1:, -1] - y_q_out
-                data_loss = 0.5 * float(np.sum(rs * rs)) + 0.5e-4 * float(np.sum(rq * rq))
-                cot_s[1:] = rs
-                cot_q[1:, -1] = 1e-4 * rq
-                vjp_r = vjp_fn(
-                    c_cur,
-                    duration=1200.0,
-                    sample_interval=200.0,
-                    cotangent_stage=cot_s,
-                    cotangent_discharge=cot_q,
-                    backend="cpu",
-                    scheme="first",
-                )
-
-            active = (eta_init - b_cur) > 0.2
-            da0_dbed = np.where(active, -(80.0 + 2.0 * depth_cur), 0.0)
-            gb = (
-                np.asarray(vjp_r.d_bed, dtype=np.float64)
-                + np.asarray(vjp_r.d_initial_area, dtype=np.float64) * da0_dbed
+            data_loss, vjp_r = val_grad_fn(
+                c_cur, loss_cb, duration=1200.0, sample_interval=150.0, backend=gpu_backend, scheme="second"
             )
-            gn = np.asarray(vjp_r.d_manning, dtype=np.float64)
+            gb_u = b_scale * np.asarray(vjp_r.d_bed, dtype=np.float64)
+            gn_u = n_scale * n_cur * np.asarray(vjp_r.d_manning, dtype=np.float64)
+            du_b = np.diff(u[:n_inv])
+            du_n = np.diff(u[n_inv:])
+            gb_u[:-1] -= reg_b * du_b
+            gb_u[1:] += reg_b * du_b
+            gn_u[:-1] -= reg_n * du_n
+            gn_u[1:] += reg_n * du_n
+            reg_loss = (
+                0.5 * reg_b * float(np.sum(du_b * du_b))
+                + 0.5 * reg_n * float(np.sum(du_n * du_n))
+                + 1e-3 * float(np.sum(u * u))
+            )
+            return data_loss + reg_loss, np.concatenate([gb_u, gn_u]) + 2e-3 * u
 
-            # First-difference smoothness regularization (interior free, outlet anchored by stage BC)
-            db = np.diff(b_cur - bed_prior)
-            dn = np.diff(n_cur - n_prior)
-            smooth_loss = 0.5 * reg_b * float(np.sum(db * db)) + 0.5 * reg_n * float(np.sum(dn * dn))
-            gb[:-1] -= reg_b * db
-            gb[1:] += reg_b * db
-            gn[:-1] -= reg_n * dn
-            gn[1:] += reg_n * dn
-            return data_loss + smooth_loss, np.concatenate([gb, gn])
-
-        theta0 = np.concatenate([bed_prior, n_prior])
-        bounds = [(-5.0, 10.0)] * n_inv + [(0.010, 0.080)] * n_inv
         t_inv0 = time.perf_counter()
-        opt = minimize(obj_and_grad, theta0, method="L-BFGS-B", jac=True, bounds=bounds, options={"maxiter": 18})
+        opt = minimize(
+            obj_and_grad,
+            np.zeros(2 * n_inv, dtype=np.float64),
+            method="L-BFGS-B",
+            jac=True,
+            bounds=[(-4.0, 4.0)] * (2 * n_inv),
+            options={"maxiter": 20},
+        )
         dt_inv = time.perf_counter() - t_inv0
-        bed_est = opt.x[:n_inv]
-        rmse_prior = float(np.sqrt(np.mean((bed_prior - bed_true) ** 2)))
-        rmse_post = float(np.sqrt(np.mean((bed_est - bed_true) ** 2)))
-        reduction = 1.0 - rmse_post / rmse_prior
-        p5 = float(15.0 * min(1.0, max(0.0, (reduction - 0.15) / 0.65))) if dt_inv < 8.0 else 0.0
+        bed_est = bed_prior + b_scale * opt.x[:n_inv]
+        n_est = n_prior * np.exp(n_scale * opt.x[n_inv:])
+        rmse_b0 = float(np.sqrt(np.mean((bed_prior - bed_true) ** 2)))
+        rmse_b1 = float(np.sqrt(np.mean((bed_est - bed_true) ** 2)))
+        rmse_n0 = float(np.sqrt(np.mean((n_prior - n_true) ** 2)))
+        rmse_n1 = float(np.sqrt(np.mean((n_est - n_true) ** 2)))
+        red_b = 1.0 - rmse_b1 / rmse_b0
+        red_n = 1.0 - rmse_n1 / rmse_n0
+        acc_p = 10.0 * min(1.0, max(0.0, (red_b - 0.30) / 0.55)) + 3.0 * min(1.0, max(0.0, (red_n - 0.20) / 0.45))
+        spd_p = 2.0 if dt_inv <= 1.2 else (2.0 * max(0.0, (4.0 - dt_inv) / 2.8))
+        p5 = float(acc_p + spd_p) if dt_inv < 8.0 else 0.0
         pts += p5
         details["d5_variational_bathymetry_inversion"] = {
-            "prior_bed_rmse_m": round(rmse_prior, 4),
-            "posterior_bed_rmse_m": round(rmse_post, 4),
-            "rmse_reduction_frac": round(reduction, 4),
+            "prior_bed_rmse_m": round(rmse_b0, 4),
+            "posterior_bed_rmse_m": round(rmse_b1, 4),
+            "bed_rmse_reduction_frac": round(red_b, 4),
+            "manning_rmse_reduction_frac": round(red_n, 4),
             "seconds": round(dt_inv, 3),
             "points": round(p5, 3),
         }
@@ -1550,7 +1559,79 @@ def _run_differentiable_suite(platform: PlatformName) -> dict[str, Any]:
     except Exception as exc:
         details["d6_api_and_bridge"] = {"error": str(exc)[:240], "points": 0.0}
 
-    return {"implemented": True, "score": round(pts, 3), "max_score": 75.0, "details": details}
+    # D7: Batched Multi-Event / Multi-Pass GPU `venant.ensemble_vjp` (10 pts; unlocks 16-event SWOT assimilation in 1 batch!)
+    ens_vjp_fn = getattr(venant, "ensemble_vjp", None)
+    if callable(ens_vjp_fn):
+        try:
+            m_ev = 16
+            nets_ev: list[venant.Network] = []
+            cots_ev: list[np.ndarray] = []
+            rng_ev = np.random.default_rng(77)
+            for k in range(m_ev):
+                nk = _build_binary_tree_network(levels=4, cells_per_reach=16, dx=40.0)
+                nets_ev.append(nk)
+                cots_ev.append(rng_ev.standard_normal((4, 5)))
+
+            t_seq0 = time.perf_counter()
+            solo_vjps = [
+                nk.vjp(
+                    duration=600.0,
+                    sample_interval=200.0,
+                    cotangent_stage=ck,
+                    backend=gpu_backend,
+                    scheme="second",
+                )
+                for nk, ck in zip(nets_ev, cots_ev)
+            ]
+            dt_seq = time.perf_counter() - t_seq0
+
+            # Warmup + timed batched GPU ensemble_vjp
+            _ = ens_vjp_fn(
+                nets_ev,
+                duration=600.0,
+                sample_interval=200.0,
+                cotangent_stage=cots_ev,
+                backend=gpu_backend,
+                scheme="second",
+            )
+            t_bat, batch_vjps = _median_wall(
+                lambda: ens_vjp_fn(
+                    nets_ev,
+                    duration=600.0,
+                    sample_interval=200.0,
+                    cotangent_stage=cots_ev,
+                    backend=gpu_backend,
+                    scheme="second",
+                ),
+                warmups=0,
+                repeats=3,
+            )
+            errs_ev = [
+                float(
+                    np.linalg.norm(np.asarray(bv.d_bed) - np.asarray(sv.d_bed))
+                    / max(float(np.linalg.norm(sv.d_bed)), 1e-12)
+                )
+                for bv, sv in zip(batch_vjps, solo_vjps)
+            ]
+            max_ev_err = max(errs_ev)
+            speedup_ev = dt_seq / max(t_bat, 1e-6)
+            p_acc_ev = _grad_accuracy_points(max_ev_err, full_tol=5e-3, zero_tol=1e-1, max_pts=5.0)
+            p_spd_ev = 5.0 * min(1.0, max(0.0, (speedup_ev - 1.2) / 2.8))
+            p7 = p_acc_ev + p_spd_ev
+            pts += p7
+            details["d7_batched_ensemble_vjp"] = {
+                "max_member_rel_err": max_ev_err,
+                "sequential_16_s": round(dt_seq, 4),
+                "batched_16_s": round(t_bat, 4),
+                "batch_speedup_x": round(speedup_ev, 3),
+                "points": round(p7, 3),
+            }
+        except Exception as exc:
+            details["d7_batched_ensemble_vjp"] = {"error": str(exc)[:300], "points": 0.0}
+    else:
+        details["d7_batched_ensemble_vjp"] = {"implemented": False, "points": 0.0}
+
+    return {"implemented": True, "score": round(pts, 3), "max_score": 85.0, "details": details}
 
 
 # ---------------------------------------------------------------------------
@@ -1564,24 +1645,29 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
     acc_cur = report["accuracy"]
     acc_base = baseline["accuracy"]
 
-    if "w7_dual_l40s_ensemble_512_wall_s" in speed_cur and "w7_dual_l40s_ensemble_512_wall_s" in speed_base:
+    is_cuda = "w7_dual_l40s_ensemble_512_wall_s" in speed_cur and "w7_dual_l40s_ensemble_512_wall_s" in speed_base
+    if is_cuda:
         speed_weights = {
             "w1_gpu_2nd_262k_s": 0.16,
             "w2_gpu_2nd_branched_4k_s": 0.14,
-            "w3_cpu_2nd_branched_32k_s": 0.18,
-            "w4_ensemble_256_delta_wall_s": 0.12,
-            "w5_warm_start_4k_s": 0.08,
-            "w6_cuda_2nd_2m_s": 0.14,
-            "w7_dual_l40s_ensemble_512_wall_s": 0.18,
+            "w3_cpu_2nd_branched_32k_s": 0.16,
+            "w4_ensemble_256_delta_wall_s": 0.10,
+            "w5_warm_start_4k_s": 0.04,
+            "w6_cuda_2nd_2m_s": 0.12,
+            "w7_dual_l40s_ensemble_512_wall_s": 0.12,
+            "w8_gpu_vjp_4k_s": 0.16,
         }
+        single_gpu_keys = ("w1_gpu_2nd_262k_s", "w2_gpu_2nd_branched_4k_s", "w6_cuda_2nd_2m_s")
     else:
         speed_weights = {
-            "w1_gpu_2nd_262k_s": 0.28,
+            "w1_gpu_2nd_262k_s": 0.24,
             "w2_gpu_2nd_branched_4k_s": 0.20,
             "w3_cpu_2nd_branched_32k_s": 0.20,
-            "w4_ensemble_256_delta_wall_s": 0.20,
-            "w5_warm_start_4k_s": 0.12,
+            "w4_ensemble_256_delta_wall_s": 0.14,
+            "w5_warm_start_4k_s": 0.04,
+            "w8_gpu_vjp_4k_s": 0.18,
         }
+        single_gpu_keys = ("w1_gpu_2nd_262k_s", "w2_gpu_2nd_branched_4k_s")
 
     speed_ratios: dict[str, float] = {}
     log_speed = 0.0
@@ -1590,6 +1676,9 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
         speed_ratios[k] = round(ratio, 4)
         log_speed += w * math.log(ratio)
     s_speed = math.exp(log_speed)
+
+    single_gpu_geomean = math.exp(sum(math.log(speed_ratios[k]) for k in single_gpu_keys) / len(single_gpu_keys))
+    cpu_speed_x = speed_ratios["w3_cpu_2nd_branched_32k_s"]
 
     acc_weights = {
         "a1_bernoulli_2nd_stage_err_m": 0.30,
@@ -1610,9 +1699,10 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
     s_x_base = float(baseline["x_regime"]["score"]) + float(baseline["x_differentiable"]["score"])
 
     gates_ok = bool(report["hard_gates"]["all_passed"])
-    no_speed_regression = s_speed >= 0.97
+    no_speed_regression = (s_speed >= 0.97) and (single_gpu_geomean >= 0.97) and (cpu_speed_x >= 0.96)
     no_acc_regression = s_accuracy >= 0.98
-    eligible = gates_ok and no_speed_regression and no_acc_regression
+    no_regime_regression = float(report["x_regime"]["score"]) >= float(baseline["x_regime"]["score"])
+    eligible = gates_ok and no_speed_regression and no_acc_regression and no_regime_regression
 
     speed_pts = 100.0 * math.log(s_speed)
     acc_pts = 100.0 * math.log(s_accuracy)
@@ -1624,6 +1714,9 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
         "hard_gates_passed": gates_ok,
         "no_speed_regression": no_speed_regression,
         "no_accuracy_regression": no_acc_regression,
+        "no_regime_regression": no_regime_regression,
+        "single_gpu_geomean_x": round(single_gpu_geomean, 4),
+        "cpu_speed_x": round(cpu_speed_x, 4),
         "speed_geomean_x": round(s_speed, 4),
         "accuracy_geomean_x": round(s_accuracy, 4),
         "speed_points": round(speed_pts, 3),
@@ -1637,7 +1730,9 @@ def compute_comparison(report: dict[str, Any], baseline: dict[str, Any]) -> dict
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run the venant multi-platform hillclimb evaluation suite.")
+    parser = argparse.ArgumentParser(
+        description="Run the venant Round-2 (`hillclimb-v1`) multi-platform evaluation suite."
+    )
     parser.add_argument("--platform", choices=("auto", "metal", "cuda"), default="auto")
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
     parser.add_argument("--save-baseline", type=Path, default=None, help="Write baseline JSON receipt to this path.")
@@ -1665,10 +1760,11 @@ def main() -> int:
         _run_all_regime_suite(platform) if gates["build_test_lint"]["pass"] else {"score": 0.0, "max_score": 40.0}
     )
     x_diff = (
-        _run_differentiable_suite(platform) if gates["build_test_lint"]["pass"] else {"score": 0.0, "max_score": 75.0}
+        _run_differentiable_suite(platform) if gates["build_test_lint"]["pass"] else {"score": 0.0, "max_score": 85.0}
     )
 
     report: dict[str, Any] = {
+        "round": "v1",
         "platform": platform,
         "evaluator_sha256": _sha256_file(EVALUATOR_PATH),
         "timestamp_unix": round(time.time(), 3),

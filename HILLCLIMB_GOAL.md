@@ -1,182 +1,207 @@
-# Autonomous Hillclimb Brief: `venant` — Fastest, Most Accurate, Differentiable & All-Regime 1D Saint-Venant Solver (`M3 Max Metal` + `Dual NVIDIA L40S`)
+# Autonomous Round-2 Hillclimb Brief (`hillclimb-v1`): `venant` — Speed, Fast GPU Adjoints, Batched `ensemble_vjp`, & Smooth Differentiability (`M3 Max Metal` + `Dual NVIDIA L40S`)
 
-## 1. Execution Root, Dual-Hardware Targets, & Hard Invariants
+## 1. Context, Dual-Hardware Targets, & Hard Invariants
 
+Round 1 (`hillclimb-v0 -> 8b922f7`, archived in `/Users/jakegearon/projects/venant/benchmarks/hillclimb/SUMMARY_round1.md`) shipped all-regime non-crashing boundaries/junctions (`40/40` on calibrated `r1..r8`), 1.87× moving-water accuracy, native C++ `warm_start`, Dual-L40S 2-shard forward ensembles, and initial checkpointed CPU/Metal/CUDA VJPs + Torch/JAX bridges.
+
+Round 2 (`hillclimb-v1`) starts from that upgraded baseline and targets the **five concrete bottlenecks remaining in `8b922f7`**:
+1. **Slow GPU Adjoints (`w8` & `d4`)**: `vjp / forward` is `4.35x` on M3 Max (`0.201 s`) and `3.89x` on L40S (`0.090 s`) due to CPU-host checkpoint copies every 24 steps (`device_record.hpp`) and `16*N` / `8*N` thread-multiplied redundant MUSCL + junction evaluations (`device_pullback.hpp`).
+2. **Missing Batched Multi-Event GPU `venant.ensemble_vjp` (`d7`, `0 / 10` pts)**: 16-event / multi-pass SWOT variational assimilation still runs sequential single-case VJPs instead of one batched GPU (and Dual-L40S 2-GPU sharded) forward+adjoint launch.
+3. **Single-Grid Forward GPU Speed (`w1`, `w2`, `w6`)**: Round 1 regressed single-GPU forward kernels by `3–10%`; on L40S, `w2` (`4,032` cells = `79.0 ms`) is still **1.52× slower than `262,144` cells (`52.1 ms`)** due to `11,136` kernel launches.
+4. **Ensemble Outlier-CFL Drag (`w4`, `w7`) & Linux Multicore CPU Synchronization/FMA (`w3`)**: High-CFL realizations now sit in **both** ensemble halves (`(0,1,128,129)` in `w4`; `(0..3, 256..259)` in `w7`), throttling both GPUs under shared shard `dt`, while `src/cpu.cpp` still executes 6 `std::mutex` + `condition_variable` barriers per $\Delta t$ with `fma_packed_insns == 0` on EPYC.
+5. **$C^0$ Slope-Limiter & Wet/Dry Thin-Film Kinks (`d2 = 7.30/15`, `d3 = 3.46/10`)**: Hard boolean switches in `muscl.hpp` and `dry_depth` cutoffs limit 2nd-order junction and wetting-front gradient accuracy.
+
+### Execution Environment & Strictly Forbidden Actions
 - **Execution Root**: `/Users/jakegearon/projects/venant`
-- **Working Branch**: `feat/hillclimb-diff` (branched from `feat/venant-baseline`, harness locked at git tag `hillclimb-v0`).
+- **Working Branch**: `feat/hillclimb-diff` (Round-2 harness locked at git tag `hillclimb-v1`).
 - **Two Active Hardware Platforms (Use Both!)**:
-  1. **Local Inner Loop (~19 s)** — Apple Silicon M3 Max (`Metal` GPU + ARM NEON multicore CPU), scored against `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_v0.json`.
-  2. **Remote UNC River Cluster SLURM Outer Loop (~45–60 s)** — **TWO NVIDIA L40S GPUs** (`2 x 46,068 MiB GDDR6`, Ada Lovelace `sm_89`, `96 MB` L2 cache *each* = `192 MB` combined L2, `--gres=gpu:l40s:2`) + Dual-Socket `2 x 24-core` (`96`-thread, AVX-512) AMD EPYC 9275F (`CUDA 13.0`, `g++ 13.3`), scored via `/Users/jakegearon/projects/venant/benchmarks/hillclimb/run_river_2xl40s.sh` against `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_river_2xl40s_v0.json`.
-- **Strictly Forbidden Actions**:
+  1. **Local Inner Loop (~30 s full / ~18 s `--quick`)** — Apple Silicon M3 Max (`Metal` GPU + ARM NEON multicore CPU), scored against `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_v1.json`.
+  2. **Remote UNC River Cluster SLURM Outer Loop (~45–55 s)** — **TWO NVIDIA L40S GPUs** (`2 x 46,068 MiB GDDR6`, Ada Lovelace `sm_89`, `96 MB` L2 cache *each* = `192 MB` combined L2, `--gres=gpu:l40s:2`) + Dual-Socket `2 x 24-core` (`96`-thread, AVX-512) AMD EPYC 9275F (`CUDA 13.0`, `g++ 13.3`), scored via `/Users/jakegearon/projects/venant/benchmarks/hillclimb/run_river_2xl40s.sh` against `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_river_2xl40s_v1.json`.
+- **Hard Rules**:
   1. **NO GitHub / public git pushes or PRs** (`git push`, `gh pr`, or external publishing are strictly forbidden). Only local git commits on `feat/hillclimb-diff` and bounded `run_river_2xl40s.sh` SLURM staging to `/not_backed_up/jgearon/venant/runs/` are allowed.
   2. **River Cluster Fail-Closed Safety (`river-access` skill)**:
      - Always use `/Users/jakegearon/projects/venant/benchmarks/hillclimb/run_river_2xl40s.sh` (which uses the local `river` and `river_rsync` zsh helpers and submits to SLURM `LocalQ` with `--gres=gpu:l40s:2`).
      - **Never** invoke raw `ssh`, `scp`, `sftp`, or `rsync`, **never** print `$RIVER_PW`, **never** run builds/Python/compute on River's login node, and **never** retry in a loop if `run_river_2xl40s.sh` exits with a connection/auth `STOP` message (avoiding fail2ban).
   3. **Read-Only Sibling Repo**: Never modify `/Users/jakegearon/projects/thalweg`.
-  4. **Immutable Files in This Repo (Verified Cryptographically by Gate 1)**:
+  4. **Immutable Files in This Repo (Verified Cryptographically by Gate 1 against `hillclimb-v1` & `feat/venant-baseline`)**:
      - `/Users/jakegearon/projects/venant/paper/` (`0` bytes may change relative to `feat/venant-baseline`).
-     - `/Users/jakegearon/projects/venant/benchmarks/hillclimb/evaluate.py` (SHA-256 `1abdd124...` locked inside both baseline JSONs and git tag `hillclimb-v0`).
-     - `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_v0.json`
-     - `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_river_2xl40s_v0.json`
+     - `/Users/jakegearon/projects/venant/benchmarks/hillclimb/evaluate.py` (SHA-256 `ec849ffdcbbc1fdd831a15e68800d041972d29b3f2b80c5aa06669e1c69d9422`).
+     - `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_v1.json`
+     - `/Users/jakegearon/projects/venant/benchmarks/hillclimb/baseline_river_2xl40s_v1.json`
      - `/Users/jakegearon/projects/venant/benchmarks/hillclimb/run_river_2xl40s.sh`
-  5. **32-Byte GPU Cell Budget (Verified by Gate 2)**: `sizeof(venant::Cell<float>)` MUST remain **`32` bytes** (`sizeof(VenantCell) == sizeof(venant::Cell<double>) == 64` bytes; `sizeof(venant::State<float>) == 8` bytes). Never bloat `Cell<T>`; bind auxiliary buffers/tables only when needed.
+     - Historical Round-1 archives (`baseline_v0.json`, `baseline_river_2xl40s_v0.json`, `round1_receipt_*.json`, `ledger_round1.jsonl`, `SUMMARY_round1.md`).
+  5. **32-Byte GPU Cell Budget (Verified by Gate 2)**: `sizeof(venant::Cell<float>) == 32` bytes (`sizeof(VenantCell) == sizeof(venant::Cell<double>) == 64` bytes; `sizeof(venant::State<float>) == 8` bytes). Never bloat `Cell<T>`.
   6. **Zero-Warnings & Clean-Code Discipline**:
      - Always run local Python tools via `uv run --no-sync ...`.
      - Zero warnings across C++/Metal/CUDA builds, `ctest`, `pytest`, `ruff check`, and `ty check`.
      - Replace old code cleanly — no deprecation shims, no commented-out code, no speculative flags.
-     - Never run the full multi-minute accuracy-sweep test suite; run targeted `ctest`, targeted `pytest` files, and the hillclimb evaluators.
+     - Never run the full multi-minute accuracy-sweep test suite; run targeted `ctest`, targeted `pytest` files (`tests/test_python_api.py`, `tests/test_diagnostics.py`, `tests/test_ensembles.py`, `tests/test_eki.py`, `tests/test_adjoint.py`, `tests/test_autodiff.py`), and the hillclimb evaluators.
      - **macOS Metal Hardware Access**: Run local `ctest -L metal` and `benchmarks/hillclimb/evaluate.py` outside any IOKit-restricted sandbox so `MTLCreateSystemDefaultDevice()` binds to the M3 Max GPU.
 
 ---
 
-## 2. Dual-Platform Scoreboards
+## 2. Round-2 (`v1`) Dual-Platform Scoreboards & Regression Floors
 
-### A. Fast Local M3 Max Evaluation (~19 s full / ~13 s `--quick`)
+### A. Local M3 Max Evaluation (~30 s full / ~18 s `--quick`)
 ```sh
 uv run --no-sync python benchmarks/hillclimb/evaluate.py \
   --platform metal \
-  --compare benchmarks/hillclimb/baseline_v0.json \
+  --compare benchmarks/hillclimb/baseline_v1.json \
   --output bench-results/hillclimb_latest.json
 ```
 
-### B. Remote Dual-L40S + 32T EPYC 9275F SLURM Evaluation (~50 s end-to-end)
+### B. Remote Dual-L40S + 32T EPYC 9275F SLURM Evaluation (~45–55 s end-to-end)
 ```sh
 ./benchmarks/hillclimb/run_river_2xl40s.sh \
-  --compare benchmarks/hillclimb/baseline_river_2xl40s_v0.json \
+  --compare benchmarks/hillclimb/baseline_river_2xl40s_v1.json \
   --output bench-results/hillclimb_river_latest.json
 ```
 
-### Composite Score Formula (Evaluated on Both Platforms)
-When `hard_gates.all_passed == true`, `speed_geomean_x >= 0.97`, and `accuracy_geomean_x >= 0.98`:
+### Composite Score Formula & Strict Per-Category Regression Floors
+A candidate is `eligible_to_keep == true` **if and only if**:
+- `hard_gates.all_passed == true` (including `tests/test_adjoint.py` + `tests/test_autodiff.py`, `visible_gpu_count == 2` and `zmm_avx512_insns > 0` on River),
+- `speed_geomean_x >= 0.97`, **`single_gpu_geomean_x >= 0.97`** (`w1, w2` on Metal; `w1, w2, w6` on CUDA), and **`cpu_speed_x >= 0.96`** (`w3`),
+- `accuracy_geomean_x >= 0.98`,
+- **`x_regime.score >= 40.0`** (`8/8` all-regime cases must stay `40.0 / 40.0`).
 
-$$\text{Total Score} = 100 \ln(S_{\text{speed}}) + 100 \ln(S_{\text{accuracy}}) + \Delta S_X$$
+$$\text{Round-2 Score} = 100 \ln(S_{\text{speed}}) + 100 \ln(S_{\text{accuracy}}) + (S_X - S_{X,\text{v1}})$$
 
-| Sub-Metric | M3 Max `v0` Baseline | Dual-L40S + EPYC `v0` Baseline | Weight (Metal / CUDA) | Key Bottleneck Exposed |
+| Sub-Metric | M3 Max `v1` Baseline | Dual-L40S + EPYC `v1` Baseline | Weight (Metal / CUDA) | Exact Bottleneck in `8b922f7` |
 |---|---:|---:|---:|---|
-| `w1_gpu_2nd_262k_s` (`794` steps) | `0.2159 s` | `0.0502 s` | `28%` / `16%` | 2 RK stages/step at `CFL=0.40` + warp-edge duplicate `reconstruct()` |
-| `w2_gpu_2nd_branched_4k_s` (`1,856` steps) | `0.1406 s` | **`0.0709 s`** | `20%` / `14%` | On L40S, `4k` cells is **slower than `262k` cells** (`38 us/step` launch overhead!) |
-| `w3_cpu_2nd_branched_32k_s` (`475` steps) | `0.5463 s` | **`0.2783 s`** | `20%` / `18%` | `0` AVX-512 `%zmm` insns + 6 `std::mutex` futex barriers/step + `128 B/cell` DRAM sweeps |
-| `w4_ensemble_256_delta_wall_s` | `0.2334 s` (`0.151 s` GPU) | `0.1142 s` (`0.051 s` GPU) | `20%` / `12%` | `56%` Python packing overhead + 4 high-energy outliers dragging global `dt` + 1 GPU idle |
-| `w5_warm_start_4k_s` | `0.1466 s` | `0.2000 s` | `12%` / `8%` | Pure Python `scipy.optimize.brentq` cell-by-cell (`50-100x` faster in C++) |
-| `w6_cuda_2nd_2m_s` (`2.10M` cells, `262` steps) | — | `0.2213 s` | — / `14%` | `96 MB` L2 persistence window + 2-stage DRAM traffic |
-| `w7_dual_l40s_ensemble_512_wall_s` | — | **`0.1963 s`** (`0.065 s` GPU) | — / `18%` | `67%` Python copy overhead + **`L40S #1` sitting 100% idle** (no 2-GPU sharding yet!) |
-| `a1_bernoulli_2nd_stage_err_m` / `q_rel_err` | `0.02074 m` / `0.944%` | `0.02073 m` / `0.945%` | `30%` + `15%` | `ql = ul * a_min` width-step flux truncation (`61.1 mm` 1st-order, `8.52 mm` 2nd-order) |
-| `a2_simple_wave_stage_rmse_m` | `0.00688 m` | `0.00688 m` | `25%` | Coarse-grid 2nd-order dispersion & dissipation |
-| `a3_ritter_stage_rmse_m` | `0.02262 m` | `0.02262 m` | `10%` | Wetting-front shock capturing |
-| `a4_junction_coarse_err` | `0.00865` | `0.00865` | `20%` | Unlimited 1-sided endpoint slopes & stage-only junction closure |
-| `x_regime` (`r1..r8`) | `0.0 / 40.0` | `0.0 / 40.0` | `+40` pts | Dry tributaries, supercritical confluences/ports, mudflat drying, ensemble isolation |
-| `x_differentiable` (`d1..d6`) | `0.0 / 75.0` | `0.0 / 75.0` | `+75` pts | Exact CPU + Metal + CUDA (`2x L40S`) checkpointed discrete VJP & L-BFGS-B inversion |
+| `w1_gpu_2nd_262k_s` (`794` steps) | `0.2355 s` | `0.0521 s` | `24%` / `16%` | 2 RK stages/step (`CFL=0.40`), extra Bernoulli/quadratic branches, duplicate face `reconstruct()` |
+| `w2_gpu_2nd_branched_4k_s` (`1,856` steps) | `0.1522 s` | **`0.0790 s`** | `20%` / `14%` | On L40S, `4k` cells is **1.52× slower than `262k`** (`11,136` kernel launches vs 1 persistent cooperative launch) |
+| `w3_cpu_2nd_branched_32k_s` (`475` steps) | `0.4720 s` | `0.2285 s` | `20%` / `16%` | 6 `std::mutex`+`cv` barriers/step (`2,850` futex wakes), `128 B/cell` DRAM sweeps, `fma_packed_insns == 0`, libm `cbrt` |
+| `w4_ensemble_256_delta_wall_s` | `0.1922 s` (`0.171 s` GPU) | `0.0566 s` (`0.041 s` GPU) | `14%` / `10%` | High-CFL outliers `(0, 1, 128, 129)` sit in **both** shards, throttling global/shard `dt` |
+| `w5_warm_start_4k_s` | `0.0047 s` | `0.0053 s` | `4%` / `4%` | Already in C++; keep fast |
+| `w6_cuda_2nd_2m_s` (`2.10M` cells, `262` steps) | — | `0.2222 s` | — / `12%` | `96 MB` L2 `cudaAccessPolicyWindow` unused; 2-stage `rk_stage`/`rk_carry` DRAM traffic |
+| `w7_dual_l40s_ensemble_512_wall_s` | — | `0.0859 s` (`0.055 s` GPU) | — / `12%` | Outliers `(0..3, 256..259)` throttle **both** L40S shards + `31 ms` `std::async`/vector-split host overhead |
+| **`w8_gpu_vjp_4k_s`** (`4,032` cells, `465` steps) | **`0.2006 s`** | **`0.0903 s`** | **`18%` / `16%`** | **Host checkpoint copies every 24 steps + `16*N`/`8*N` thread-multiplied `Dual<T,1>` pullbacks (`5,115` launches!)** |
+| `a1_bernoulli_2nd_stage_err_m` / `q_rel_err` | `0.00540 m` / `0.592%` | `0.00540 m` / `0.592%` | `30%` + `15%` | Non-prismatic throat momentum & smooth slope limiting |
+| `a2_simple_wave_stage_rmse_m` | `0.00370 m` | `0.00370 m` | `25%` | Smooth $C^1$ limiter accuracy on smooth wave propagation |
+| `a3_ritter_stage_rmse_m` | `0.02315 m` | `0.02315 m` | `10%` | Wetting-front rarefaction tip resolution |
+| `a4_junction_coarse_err` | `0.00873` | `0.00873` | `20%` | Stage-only `eta_J` junction closure ignores velocity head $u_k^2/(2g)$ |
+| `x_regime` (`r1..r8`) | **`40.0 / 40.0`** | **`40.0 / 40.0`** | floor `40.0` | Must remain `40.0 / 40.0` (`8/8` passing) |
+| `x_differentiable` (`d1..d7`) | **`52.662 / 85.0`** | **`54.353 / 85.0`** | `+32.3` / `+30.6` headroom | `d2` (`7.3/15`), `d3` (`3.5/10`), `d4` (`13.0–13.9/20`), `d5` (`13.9–14.7/15`), **`d7` (`0/10`, `ensemble_vjp`)** |
 
 ---
 
 ## 3. Two-Cadence Autonomous Hillclimb Protocol
 
-1. **Inspect State**: Read `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` and latest evaluation JSONs so dead ends are never retried.
-2. **One Falsifiable Hypothesis Per Iteration**: Formulate one focused hypothesis targeting a specific bottleneck across `include/venant/`, `src/cpu.cpp`, `src/metal.mm`, `src/*.metal`, `src/cuda.cu`, `src/c_api.cpp`, `python/venant/`, and `CMakeLists.txt`.
-3. **Inner-Loop Local Verification (~19 s on M3 Max)**:
-   - Build locally (`cmake --build build --parallel`), run targeted tests (including new unit/edge tests verified by breaking code first), and run full non-`--quick` `evaluate.py --platform metal --compare benchmarks/hillclimb/baseline_v0.json --output bench-results/hillclimb_latest.json`.
+1. **Inspect State**: Read `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` (fresh for Round 2) and `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger_round1.jsonl` so Round-1 dead ends are never repeated.
+2. **One Falsifiable Hypothesis Per Iteration**: Change one cohesive mechanism at a time across `include/venant/`, `src/`, `python/venant/`, `tests/`, and `CMakeLists.txt`. Remember: whenever forward discrete physics (`physics.hpp`, `muscl.hpp`, time integrator) changes, **update or keep exact parity with the discrete adjoint** (`src/adjoint.cpp`, `include/venant/device_pullback.hpp`) so `d1..d4` Taylor & CPU/GPU VJP checks improve rather than drift!
+3. **Inner-Loop Local Verification (~30 s on M3 Max)**:
+   - Build (`cmake --build build --parallel`), run targeted tests (including new behavior/edge tests verified to fail when broken), lint (`uv run --no-sync ruff check python tests`, `uv run --no-sync ty check python tests`), and run full non-`--quick` `evaluate.py --platform metal --compare benchmarks/hillclimb/baseline_v1.json --output bench-results/hillclimb_latest.json`.
 4. **Outer-Loop Dual-L40S SLURM Verification (~50 s on River)**:
-   - Run `./benchmarks/hillclimb/run_river_2xl40s.sh --compare benchmarks/hillclimb/baseline_river_2xl40s_v0.json --output bench-results/hillclimb_river_latest.json` **on every iteration that touches `include/venant/`, `src/cuda.cu`, `src/cpu.cpp`, `src/c_api.cpp`, `CMakeLists.txt`, `_ensemble.py`, or `_adjoint.py`** (and at every milestone).
-   - *(If River VPN/network ever drops mid-run and `run_river_2xl40s.sh` exits with `STOP:`, do NOT retry River in a loop — continue climbing on M3 Max Metal + CPU while keeping `src/cuda.cu` strictly in sync, and note the network status in `SUMMARY.md`.)*
+   - Run `./benchmarks/hillclimb/run_river_2xl40s.sh --compare benchmarks/hillclimb/baseline_river_2xl40s_v1.json --output bench-results/hillclimb_river_latest.json` on every iteration touching `include/venant/`, `src/cuda.cu`, `src/cpu.cpp`, `src/c_api.cpp`, `CMakeLists.txt`, `_ensemble.py`, or `_adjoint.py`.
+   - *(Fail-closed rule: if `run_river_2xl40s.sh` ever exits with `STOP:` due to transient VPN/SSH loss, do NOT retry in a loop — continue climbing on M3 Max while keeping `src/cuda.cu` in sync, and attempt River again only after several local iterations or at final verification.)*
 5. **Keep-or-Revert Rule**:
    - **KEEP** only if all active platform hard gates pass, `eligible_to_keep == true`, AND score improves (`> +0.3` pts or new capability unlocked with `>= -0.2` noise tolerance):
-     - Log `"status": "kept"` with both `metal_score` and `cuda_2xl40s_score` in `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl`,
+     - Append `"status": "kept"` with `metal_score`, `cuda_2xl40s_score`, sub-metrics, and hypothesis summary to `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl`,
      - Commit atomically on `feat/hillclimb-diff` (`<= 72`-char imperative subject).
    - **REVERT** otherwise:
-     - `git checkout -- include src python tests CMakeLists.txt` and clean untracked code files,
-     - Log `"status": "reverted"` with root-cause diagnosis in `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` and commit the ledger update.
+     - Restore source files (`git checkout -- include src python tests CMakeLists.txt` and remove untracked source scratch),
+     - Append `"status": "reverted"` with root-cause diagnosis to `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` and commit the ledger entry.
 
 ---
 
-## 4. Exact Differentiable API Contract (Required by `evaluate.py` on CPU, Metal, & CUDA)
+## 4. New Differentiable API Contract for `d7_batched_ensemble_vjp` (`+10` pts)
 
-Expose from `/Users/jakegearon/projects/venant/python/venant/__init__.py` (backed by C++/Metal/CUDA via `/Users/jakegearon/projects/venant/include/venant/c_api.h` + `/Users/jakegearon/projects/venant/src/c_api.cpp` + `/Users/jakegearon/projects/venant/python/venant/_adjoint.py` + zero-hard-dep `/Users/jakegearon/projects/venant/python/venant/autodiff.py`):
+Keep all Round-1 `VJPResult`, `case_vjp`, `case_value_and_grad`, `Network.vjp`, `value_and_grad`, and `venant.autodiff` (`torch_solve`, `jax_solve`) contracts intact, and add **`venant.ensemble_vjp`** exported from `/Users/jakegearon/projects/venant/python/venant/__init__.py` (and optionally wrapped in `python/venant/autodiff.py`):
 
-1. **`VJPResult` (`@dataclass(frozen=True, slots=True)`)**:
-   - `forward: Result`
-   - `d_bed`, `d_width`, `d_side_slope`, `d_manning`, `d_storage_depth`, `d_storage_slope`: each `np.ndarray` (`float64`, shape `(C,)`; `d_bed` is the partial wrt `case.cells["bed"]` holding `case.initial["area"]` fixed!)
-   - `d_initial_area`, `d_initial_discharge`: `np.ndarray` (`float64`, shape `(C,)`)
-   - `d_boundary_base`: `np.ndarray` (`float64`, shape `(B,)`)
-   - `d_boundary_samples`: `np.ndarray` (`float64`, shape `(S,)`, partial wrt `case.boundary_samples["value"]`)
-   - `d_source_base`, `d_source_scale`: `np.ndarray` (`float64`, shape `(L,)`)
-2. **`venant.case_vjp(case, *, duration, sample_interval, cotangent_stage=None, cotangent_discharge=None, cotangent_final_area=None, cotangent_final_discharge=None, max_step=180.0, cfl=0.45, backend="auto", scheme="second", cpu_threads=0, batch_steps=0, metallib=None) -> VJPResult`** (must support `"cpu"`, `"metal"`, `"cuda"`, `"cuda-fp64"`, `"auto"` and both `"first"` and `"second"` schemes!).
-3. **`venant.case_value_and_grad(case, loss_fn, *, duration, sample_interval, ...) -> tuple[float, VJPResult]`**:
-   - Runs **one** checkpointed forward pass, calls `loss_val, cot_stage, cot_discharge, cot_final_area, cot_final_discharge = loss_fn(forward_result)`, and runs the reverse pass from the retained checkpoints without repeating the forward solve.
-4. **`Network.vjp(self, *, ...)`** and **`venant.value_and_grad(net, loss_fn, *, ...)`**:
-   - Remember to transpose off-center linear gauge interpolation weights (`_GaugeSpec.left_cell`, `right_cell`, `weight` in `/Users/jakegearon/projects/venant/python/venant/__init__.py`) when mapping `Network` gauge cotangents to raw `Case` gauge slots!
-5. **`venant.autodiff`**:
-   - Imports with zero hard dependency on `torch` or `jax`; exposes lazy `torch_solve` (`torch.autograd.Function`) and `jax_solve` (`jax.custom_vjp`) when installed, plus batched multi-GPU `ensemble_vjp` helper if useful.
+```python
+def ensemble_vjp(
+    networks: Sequence[Network],
+    *,
+    duration: Any,
+    sample_interval: Any,
+    cotangent_stage: Sequence[np.ndarray | None] | np.ndarray | None = None,
+    cotangent_discharge: Sequence[np.ndarray | None] | np.ndarray | None = None,
+    cotangent_final_area: Sequence[np.ndarray | None] | np.ndarray | None = None,
+    cotangent_final_discharge: Sequence[np.ndarray | None] | np.ndarray | None = None,
+    max_step: float = 180.0,
+    cfl: float = 0.45,
+    backend: Backend = "auto",
+    scheme: Scheme = "second",
+    cpu_threads: int = 0,
+    batch_steps: int = 0,
+    metallib: str | Path | None = None,
+) -> tuple[VJPResult, ...]:
+```
+
+- **Input Semantics**:
+  - `networks`: `M` independent `Network` instances (e.g., 16 storm events or SWOT overpass windows, potentially different topologies/sizes or identical topologies with distinct parameters/forcings). If `M == 0`, return `()`.
+  - Each `cotangent_*` argument may be `None`, a length-`M` sequence of per-network arrays (or `None` entries), or a stacked `(M, ...)` array when shapes match.
+  - Remember to apply each network's off-center `_GaugeSpec` (`left_cell`, `right_cell`, `weight`) transpose when mapping per-network `cotangent_stage` / `cotangent_discharge` (`shape (n_samples, n_gauges_m)`) into packed cell-gauge cotangents, and slice each member's `VJPResult` (`forward`, `d_bed`, `d_manning`, `d_width`, `d_side_slope`, `d_storage_depth`, `d_storage_slope`, `d_initial_area`, `d_initial_discharge`, `d_boundary_base`, `d_boundary_samples`, `d_source_base`, `d_source_scale`) cleanly back out!
+- **`d7` Scoring (`10.0` pts)**:
+  - `5.0` accuracy pts when `max_m ||d_bed_batch[m] - d_bed_solo[m]||_2 / ||d_bed_solo[m]||_2 <= 5e-3`.
+  - `5.0` speed pts reaching full `5.0/5.0` at **`>= 4.0x` speedup** over 16 sequential `nk.vjp(..., backend=gpu_backend, scheme="second")` calls.
+  - On CUDA (`2x L40S`), when `cudaGetDeviceCount() >= 2` and `M >= 4`, shard the packed VJP sub-batches across **both L40S GPUs concurrently** (`device 0` and `device 1`) just like forward `solve_cuda_pair`!
 
 ---
 
-## 5. Deep Research Playbook (5 High-ROI Campaigns Across CPU, Metal, & `2x L40S` CUDA)
+## 5. Five High-ROI Technical Campaigns (Grounded in `8b922f7` Code Diagnostics)
 
-### Campaign 1: All-Regime Non-Crashing Boundaries, 3-Way Junctions, & Fault-Isolated Ensembles (`+40 pts` on `X`)
-- **Root Cause**: `/Users/jakegearon/projects/venant/include/venant/physics.hpp` (`lines 182–366`) returns `invalid_port() -> {NaN, NaN}` whenever `w.h <= 1e-5` or `|w.u| >= c_eff` (`Fr >= 1`), crashing open ports, 3-way junctions, and entire 256/512-member GPU ensembles.
-- **All-Regime Fix (Shared `VENANT_HD` Across CPU, Metal, & CUDA)**:
-  1. *Boundaries (`boundary_flux`)*:
-     - `stage` boundary ($\eta_b$, $h_b = \max(0, \eta_b - z_b)$): handle dry sills ($h_b = 0$ free critical drainage), dry interior wetting (HLL between interior state and exterior pool $(h_b, 0)$), and supercritical outflow ($\sigma u \ge c \implies$ upwind interior flux `{Q, Q*u}`) smoothly without `NaN` (`r5`, `r6`).
-     - `discharge` boundary ($Q_b$): handle zero flow on dry cells (`{0, 0}`), inward flash-flood wetting into dry/supercritical cells (`mass = Q_b` with bounded inflow depth $h_{\mathrm{in}} = \max(h, h_c(|Q_b|), 10 h_{\mathrm{dry}})$, `r2`, `r3`, `r4`, `r5`), and dry-cell outflow clamping.
-  2. *3-Way Junctions (`junction_flux`) — Monotone HLL Virtual-Pool Closure*:
-     - Fast analytic linear admittance when all 3 branches are wet & subcritical ($\max \mathrm{Fr}_k < 0.90$, $\eta_J > z_{b,k} + h_{\mathrm{dry}}$); smoothly switch/solve monotone scalar HLL mass balance $\Phi(\eta_J) = \sum_{k=1}^3 F_{A,\mathrm{out},k}^{\mathrm{HLL}}(\eta_J) = 0$ via 6–8 bracketed Newton-bisection steps whenever any branch is dry or transcritical/supercritical!
-     - Perched dry tributaries ($z_{b,k} > \eta_J, h_k = 0$) automatically yield `{0, 0}` flux (`r1`); supercritical inflow branches ($u_{\mathrm{out},k} > c_k$) automatically lock to upwind $Q_{\mathrm{out},k}$ (`r4`); total mass $\sum F_{A,\mathrm{out},k} = 0$ closes to machine epsilon!
-  3. *Upgrade Legacy Crash Tests*:
-     - Update old negative open-port throw tests in `/Users/jakegearon/projects/venant/tests/verification.cpp` (`lines 413–440`), `/Users/jakegearon/projects/venant/tests/test_python_api.py` (`lines 235–324`), and `/Users/jakegearon/projects/venant/tests/test_diagnostics.py` (`lines 112–290`) to assert finite mass-conserving all-regime states.
-  4. *Per-Member Ensemble Isolation (`r7`)*: Decouple member step sizes/errors so extreme realizations never kill or throttle sibling runs.
+### Campaign 1: Device-Resident Checkpoints & 1-Thread-Per-Cell Multi-Lane GPU Pullback (`w8` `2.5–3.5x` faster + `d4` `13.0 -> 20/20` + `d5` `15/15`)
+- **Exact Bottleneck #1 — Host Checkpoint Round-Trips (`/Users/jakegearon/projects/venant/include/venant/device_record.hpp:120-150`)**:
+  - Currently `trace.checkpoints` is a `std::vector<std::vector<State<Scalar>>>` on the **CPU host**, forcing GPU$\to$CPU synchronization/copies every `Trajectory::window = 24` steps during forward recording and CPU$\to$GPU uploads every window during reverse replay, plus unbatched per-step host dispatch (`11` kernel encodings/launches $\times$ `465` steps = **`5,115` kernel launches** for one `4,032`-cell solve!).
+  - **Fix**: Allocate a contiguous **device-resident checkpoint ring/table** `d_checkpoints[num_checkpoints * cell_count]` (`~1.5 MB` for `4,032` cells $\times$ `20` checkpoints; fallback to chunked host paging only if `bytes > 512 MB`). Encode each entire `24..32`-step window replay + reverse pullback inside **a single Metal `MTLCommandBuffer` / single CUDA stream burst (or CUDA Graph)** with zero mid-solve CPU sync!
+- **Exact Bottleneck #2 — `16*N` / `8*N` Thread-Multiplied `Dual<T, 1>` Re-Evaluations (`/Users/jakegearon/projects/venant/include/venant/device_pullback.hpp:197-293`)**:
+  - `transpose_faces` launches **`16 * face_count` threads**, where each of the 16 threads seeds a single `Dual<T, 1>` input and re-runs the entire `muscl_flux` (or 36-iteration `pool_junction` bisection!). Worse, `transpose_reconstruction` launches **`8 * cell_count` threads**, where each thread calls `from_stencil` 3 times — performing **`48` full 3-cell MUSCL reconstructions + `32` Riemann solves per cell per $\Delta t$** plus heavy global `atomicAdd` contention!
+  - **Fix**: Generalize `Dual<T, K>` (`K = 4` or `8` lanes, unrolled in registers) or analytic/cached-intermediate pullbacks so **1 thread per link/port/junction** computes all partial derivatives in **one primal evaluation**, and **1 thread per cell** pushes `(bar_recon_left, bar_recon_right)` back through its own `reconstruct_cell` stencil in **one multi-lane pass** (accumulating neighbor cell cotangents via warp/threadgroup reduction or conflict-free stencil gather instead of 48× redundant work).
+  - **Expected Gain**: Cuts `w8_gpu_vjp_4k_s` from `0.201 s -> ~0.065 s` on Metal and `0.090 s -> ~0.028 s` on L40S, drops `d4` `vjp/forward` ratio below **`1.85x`** (`20.0 / 20.0` pts), and drops `d5` L-BFGS-B wall time below `1.2 s` (`+1.5–2` pts).
 
-### Campaign 2: Non-Prismatic Moving-Water Accuracy & Bounded Endpoint Slopes (`+40 to +80 pts` on Accuracy)
-- **Moving-Water Width-Step Fix (`/Users/jakegearon/projects/venant/include/venant/physics.hpp`, `lines 109, 139–175`)**:
-  - `water()` divides $Q_L$ by cell $L$'s full `left.width`, then `reconstructed_flux()` sets `width = min(B_L, B_R)` and evaluates `ql = ul * a_conv_l(width_min) = Q_L * (B_min / B_L) != Q_L`, causing `61.1 mm` 1st-order and `8.52 mm` 2nd-order (`0.944%` steady $Q$) errors in `a1`!
-  - Evaluate Audusse-reconstructed discharges on each side's own geometry ($q_L^* = u_L A_{\mathrm{conv},L}(h_L^*)$, $q_R^* = u_R A_{\mathrm{conv},R}(h_R^*)$ so $z_{b,L} = z_{b,R} \implies q_L^* \equiv Q_L$ across arbitrary width jumps!) while keeping $\Delta P$ factored on $(h_R^* - h_L^*)$ at the interface mean/well-balanced section so **lake-at-rest (`h_L^* == h_R^*`) still vanishes to exact machine zero (`1e-15` FP64 / `1e-6` FP32)** while moving-water steady Bernoulli error drops dramatically!
-- **Endpoint Slope Bounding (`/Users/jakegearon/projects/venant/include/venant/muscl.hpp`, `lines 81–87, 186–189`)**:
-  - Bound one-sided slopes when `left_dx == 0` or `right_dx == 0` (at junctions & open ports) and smooth `safe_face` transitions (`a4` + differentiability!).
+### Campaign 2: Batched Multi-Event GPU `venant.ensemble_vjp` + Dual-L40S 2-GPU VJP Sharding (`+10.0` pts on `d7`)
+- Pack `M` `Case`s into a single disjoint multi-component `Case` (fast vector concatenation in C++ or vectorized NumPy index offset table, zero Python cell-by-cell loops) together with stacked `(n_samples, sum_gauges)` cotangents.
+- Run a single batched GPU VJP on Metal (`M = 16` $\times$ `496` cells = `7,936` cells $\implies$ saturates M3 Max GPU in roughly the same wall time as **one** `496`-cell VJP, achieving `8–12x` speedup over 16 sequential launches!).
+- On CUDA, when `cudaGetDeviceCount() >= 2` and `M >= 4`, split the `M` cases across **both L40S GPUs (`device 0` and `device 1`)** concurrently via persistent worker threads, achieving `10–16x` speedup over 16 sequential single-GPU VJPs (`10.0 / 10.0` pts on `d7`).
 
-### Campaign 3: Checkpointed Reverse-Mode Discrete Adjoint on CPU, Metal, & CUDA (`+65 to +75 pts` on `X`)
-- **Templated `Dual<T, K>` Local Jacobian-Transpose on `VENANT_HD`**:
-  - `include/venant/physics.hpp` and `include/venant/muscl.hpp` are already 100% templated on `template<class T> VENANT_HD`! Overloading `smaller`, `larger`, `fabs`, `sqrt`, and `positive_cbrt` for a tiny stack/register-resident `Dual<T, K>` gives **automatic, bug-free local face/junction/reconstruction Jacobians identically across C++20 CPU, Metal Shading Language, and NVIDIA CUDA**, transposed in a reverse time loop!
-- **Implicit Function Theorem for Stiff Quadratic Drag**:
-  - Differentiate $Q + \alpha |Q| Q = R$ via $\bar{R} = \bar{Q} / (1 + 2\alpha |Q|)$ and $\bar{\alpha} = -\bar{R} |Q| Q$ — exact, 2 FMAs, unconditionally bounded as $\alpha \to \infty$ in thin-film wet/dry cells (`d3`)!
-- **Windowed GPU/CPU Checkpointing**:
-  - Record $\{t_n, \Delta t_n, \text{write\_sample}_n\}$ and checkpoint `State<T>` every $K = 16..32$ steps (`< 8 MB` VRAM on `4,032` cells). Recompute each $K$-step window inside GPU memory and propagate $(\bar{A}, \bar{Q})$ backward in batched Metal command buffers and CUDA graphs/streams so `d4`'s `vjp / forward` ratio hits `~1.8–2.4x` (`20/20` pts on both Metal and L40S!).
+### Campaign 3: Single-Grid Forward GPU Speed — Persistent Cooperative Small-Grid CUDA, L2 Persistence, & Streamlined 2nd-Order Step (`w1`, `w2`, `w6`)
+- **L40S Small/Medium Grid Launch Bottleneck (`w2`: `79.0 ms` for `4,032` cells vs `52.1 ms` for `262,144` cells!)**:
+  - `4,032` cells occupy only `16` threadblocks of `256` threads (`< 300 KB` total working set — fits 300× inside L40S's `96 MB` L2!), so `w2` spends `> 85%` of its runtime in kernel launch latency across `1,856` steps.
+  - Use `cudaLaunchCooperativeKernel` (`cooperative_groups::grid_group::sync()`) in `/Users/jakegearon/projects/venant/src/cuda.cu` for grids that fit resident cooperative occupancy (`cell_count <= max_coop_blocks * 256`), executing an entire `batch_steps` chunk (`e.g., 64–256` steps, including device-side block reduction for `min_dt` and device-side gauge sampling!) inside **ONE kernel launch**! Even a `3–5x` speedup on `w2` (`0.079 s -> 0.018 s`) yields **`+20+` composite points** on CUDA while accelerating `d4`, `d5`, and `w8`!
+  - Similarly on Metal (`/Users/jakegearon/projects/venant/src/metal.mm`), minimize encoder transitions per command buffer and fuse small-grid step passes where profitable.
+- **L40S `96 MB` L2 Cache Persistence (`w1`, `w6`)**:
+  - Configure `cudaStreamAttributeAccessPolicyWindow` (`hitRatio = 1.0`, `hitProp = cudaAccessPropertyPersisting`) on the active stream in `CudaWorkspace` to pin `State` ping-pong (`+ Reconstructions / Cells` up to `64–80 MB` of the `96 MB` L2) in persisting SRAM on each L40S.
+- **Streamline 2nd-Order Forward Work (`w1`, `w2`, `w3`, `w6`)**:
+  - Audit `reconstructed_flux` (`physics.hpp:139-178`) and `reconstruct_water` (`muscl.hpp:174-228`): eliminate redundant divisions/`sqrt`/`cbrt` on flat or prismatic wet subcritical faces, and test sharing cell reconstructions in `threadgroup` / `__shared__` memory (1 `reconstruct_cell` per thread instead of 2 per face + separate `prepare_faces`).
+  - Optionally test a **1-pass Well-Balanced MUSCL-Hancock** scheme (`CFL ~ 0.70–0.80`, cell-local predictor half-step in registers + 1 Riemann flux pass/step, eliminating `rk_stage`/`rk_carry` global DRAM traffic) — keep **only** if `venant_order_convergence`, `a1..a4`, `r1..r8`, and matching discrete adjoint `d2`/`d4` all pass without accuracy loss.
 
-### Campaign 4: Dual-L40S Multi-GPU Sharding, Persistent Small-Grid Kernels, & `96 MB` L2 Persistence (Massive CUDA Speedups)
-1. **Dual-L40S Multi-GPU Ensemble & Batched-VJP Sharding (`w7`: `0.196 s -> < 0.030 s`, `w4`: `0.114 s -> < 0.020 s`)**:
-   - River allocates **2x NVIDIA L40S GPUs (`device 0` and `device 1`)**, yet `src/cuda.cu` currently runs everything on `device 0`!
-   - Add native C-API `venant_sweep_ensemble` (eliminating `56–67%` Python `_pack_cases` object-copy overhead on both Metal and CUDA!) AND in CUDA, when `cudaGetDeviceCount() >= 2` and `M >= 4`, shard the $M$ realizations evenly across **both L40S GPUs concurrently** using 2 host worker threads (`cudaSetDevice(0)` + `cudaSetDevice(1)` with per-device `CudaWorkspace` pools) — doubling GPU bandwidth to **`> 1.1 TB/s`** AND isolating per-shard CFL!
-   - Also support **per-member `Clock[m]`** inside packed ensembles so the 4–8 high-energy outlier realizations in `w4`/`w7` only substep themselves instead of dragging all 256–512 members down!
-2. **Eliminating the L40S Small/Medium Launch Bottleneck (`w2`: `0.0709 s` for `4k` cells vs `0.0502 s` for `262k` cells!)**:
-   - On L40S, `w2` (`4,032` cells, `1,856` steps) is slower than `262,144` cells purely because `solve_cuda` executes 6 separate kernel launches per step (`11,136` kernel transitions!).
-   - For small/medium grids (`<= 32k` cells, where the entire mesh fits inside L40S's `96 MB` L2 cache or a persistent cooperative grid `cudaLaunchCooperativeKernel` with `cooperative_groups::this_grid().sync()`!), fusing `batch_steps` (`64..512` steps) into **ONE persistent cooperative kernel launch** eliminates 99% of inter-kernel launch barriers and can speed up `w2` (and real-river `520–1,600`-cell runs like Sacramento/Willamette) by **`4–10x`**!
-3. **L40S `96 MB` L2 Cache Persistence & Warp-Edge Dedup (`w1`: `0.0502 s`, `w6`: `0.2213 s`)**:
-   - Each L40S has `96 MB` of L2 cache! Use `cudaStreamSetAttribute(..., cudaStreamAttributeAccessPolicyWindow, ...)` to pin `State` ping-pong buffers (`+ Cells` when `<= 1.5M` cells) in persisting L2 SRAM!
-   - In both `src/muscl.metal` and `src/cuda.cu` (`rk_predict` / `rk_finish`), share `recon.right` across `threadgroup` / `__shared__` memory so warp lane `1` never recomputes a duplicate 3-cell global `reconstruct()`.
-   - Test **Well-Balanced MUSCL-Hancock** (1 Riemann pass/step at `CFL ~ 0.75` vs 2 passes/step at `CFL = 0.40`, zero `d_rk_stage`/`d_rk_carry` global buffers!) — keep if and only if `venant_order_convergence` and `a1..a4` accuracy strictly hold or improve!
+### Campaign 4: Per-Member Ensemble Clocks (`w4`, `w7`) & Lock-Free Tile-Fused AVX-512 / NEON CPU (`w3`)
+- **Defeating Bi-Shard Outlier CFL Drag (`w4`, `w7`)**:
+  - In `evaluate.py`, `w4` (`256` runs) places `3.2x` inflow / `0.55 n` high-CFL realizations at indices `(0, 1, 128, 129)` and `w7` (`512` runs) places them at `(0..3, 256..259)` — deliberately poisoning **both** halves of a naive `M/2` split!
+  - **Two winning designs**:
+    1. **Per-member `Clock[m]`** on GPU (each member advances by its own `dt[m]` or integer `2^k` substep multiple within a macro-step, masking inactive/completed members cleanly), **OR**
+    2. **Initial wave-speed CFL bucketing + persistent Dual-GPU worker pool** inside `venant_sweep_ensemble`: partition the `M` realizations by initial/boundary characteristic Courant demand into a fast bulk batch (`252` or `504` realizations running at `~2.5x` larger `dt`, sharded across `L40S #0` and `L40S #1`) plus a tiny fast-substepping outlier batch (`4` or `8` realizations), and replace per-call `std::async` + host `Case` vector copying in `solve_cuda_pair` (`src/cuda.cu:1624-1693`) with persistent per-device threads and zero-copy index views!
+- **Lock-Free Atomic CPU Barrier, L1 Tile Fusion, & Packed FMA (`/Users/jakegearon/projects/venant/src/cpu.cpp`, `CMakeLists.txt`)**:
+  - Replace `WorkerPool`'s `std::mutex` + `std::condition_variable` (`src/cpu.cpp:62-145`, invoked 6× per step!) with a cache-line-aligned atomic sense-reversing spin-then-park barrier, and fuse per-stage interior work into L1-cached tiles (`6 -> 2` barriers/step, eliminating global `128 B/cell` `reconstructions[]` DRAM sweeps).
+  - In `CMakeLists.txt`, ensure native x86-64 builds emit packed FMA (`-march=native` / `-mfma` on EPYC without `-ffast-math`, verifying `fma_packed_insns > 0` alongside `zmm_avx512_insns > 0` in River's Gate 4!) and replace scalar `std::cbrt` in `manning_coeff` (`physics.hpp:47`) with an inline branchless IEEE-754 exponent seed + 2 Halley iterations (`double` & `float`, exact to `< 1 ULP`).
 
-### Campaign 5: Lock-Free Multicore CPU + AVX-512 / NEON Vectorization + C++ `warm_start` (`w3` & `w5`)
-1. **Kill Linux Futex Contention + `6 -> 2` Barriers + L1 Tile Fusion (`/Users/jakegearon/projects/venant/src/cpu.cpp`)**:
-   - On Linux (`EPYC 9275F`), `WorkerPool` (`cpu.cpp:62-145`) acquires `std::mutex` + `condition_variable::notify_all()` + `done_cv_.wait()` **6 times per $\Delta t$** (`2,850` OS futex wakes in `w3`!) and sweeps a global `128 B/cell` `reconstructions[]` array 6 times.
-   - Replace `WorkerPool` sync with a cache-line-padded atomic sense-reversing spin-then-park barrier, fuse reconstruction + MUSCL flux + stage update inside L1-resident tiles (`512` cells + 2-cell halo $\implies$ **`2` barriers/step, zero global `reconstructions[]`/`faces[]` traffic**)!
-2. **Unlock EPYC AVX-512 (`%zmm`, currently `0` instructions!) & Apple NEON**:
-   - Enable architecture-tuned Release flags in `/Users/jakegearon/projects/venant/CMakeLists.txt` (`-march=native` when not cross-compiling, preserving strict IEEE-754 without `-ffast-math` so Kahan & C-property stay bit-exact!) AND replace scalar libm `std::cbrt` in `manning_coeff` (`physics.hpp:47, 382`) with an inline branchless cube-root + 2 Halley/Newton FP64/FP32 refinements so inner tile loops auto-vectorize into `%zmm` AVX-512 (`w3` on EPYC `0.278 s -> < 0.045 s`, M3 Max `0.546 s -> < 0.14 s`)! Verify `zmm_avx512_insns > 0` in River's `hard_gates.cuda_and_hardware`!
-3. **Native C++ `venant_warm_start` (`w5`: `0.147 s` M3 / `0.200 s` EPYC $\to `< 0.004 s`$)**:
-   - Move steady GVF backwater integration from Python `scipy.optimize.brentq` into C++ (`src/model.cpp` + `c_api.h`).
+### Campaign 5: Smooth $C^1$ Slope Limiters, Thin-Film Regularization, & Accuracy Polish (`d2`, `d3`, `a1..a4`)
+- **`d2_second_order_junction_fd` (`3.54e-4 -> <= 5e-6`, `7.30 -> 15.0 / 15.0` pts)**:
+  - `limited_slope` and `safe_face` (`include/venant/muscl.hpp:81-98, 229-238`) use non-differentiable `min`/`max` kinks and a hard discontinuous fallback (`if (!safe_face) return cell_center`) that creates finite-difference slope jumps across `eps = 1e-6`.
+  - Replace the hard boolean `safe_face` reset with a continuous $C^1$ positivity limiter (clamping slope smoothly via smooth minimum) and test a $C^1$ differentiable TVD/monotone-preserving limiter (e.g., symmetric van Albada $\phi(a, b) = \frac{(b^2 + \varepsilon^2)a + (a^2 + \varepsilon^2)b}{a^2 + b^2 + 2\varepsilon^2}$ with scale-invariant $\varepsilon \sim 10^{-7} \Delta x$, plus smooth junction regime blending near `Fr = 0.85`). Verify `a1..a4` errors stay equal or lower!
+- **`d3_wet_dry_thin_film_fd` (`5.81e-3 -> <= 1e-4`, `3.46 -> 10.0 / 10.0` pts)**:
+  - `water()` (`physics.hpp:107-112`) jumps discontinuously from `u = 0` at `a <= dry_a` to `u = q / a` at `a > dry_a`, and `advance_cell` zeroes `q` discontinuously at `a <= dry_a`.
+  - Use a $C^1$ thin-film velocity desingularization (e.g., $u = \frac{q \cdot a_{\mathrm{eff}}}{a_{\mathrm{eff}}^2 + a_{\mathrm{reg}}^2}$ with $a_{\mathrm{eff}} = \max(0, a - a_{\mathrm{dry}})$ or smooth cubic transition over $[a_{\mathrm{dry}}, 4 a_{\mathrm{dry}}]$) so `a == 0` still yields exact `u == 0` (preserving lake-at-rest and `r1..r8` dry states to machine zero!) while making $u(a, q)$ and Manning drag continuously differentiable across wetting/drying fronts!
 
 ---
 
 ## 6. Stopping Condition & Required Final Deliverables
 
 Continue climbing until **either**:
-- **Target Dual-Platform Mastery Reached**:
-  1. `hard_gates.all_passed == true` on **both** M3 Max Metal and River Dual-L40S CUDA (with `visible_gpu_count == 2` and `zmm_avx512_insns > 0` on River!).
-  2. `x_regime.score == 40.0` (`8/8` all-regime cases passing on both platforms).
-  3. `x_differentiable.score >= 68.0` (`/ 75.0` on both platforms, with GPU `4k` VJP `< 3.0x` forward runtime).
-  4. `speed_geomean_x >= 2.20` on M3 Max Metal **and** `speed_geomean_x >= 2.80` on River Dual-L40S + EPYC.
-  5. `accuracy_geomean_x >= 1.80` on both platforms.
-  6. `total_hillclimb_score >= 250.0` on M3 Max **and** `>= 275.0` on River Dual-L40S (push past `320+` if clear gains remain!),
-- **OR Convergence**: At least `20` scored iterations are logged in `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` AND `4` consecutive distinct hypotheses fail to improve either platform's `total_hillclimb_score` by `>= 0.5` points after all `x_regime` and `x_differentiable` benchmarks are implemented.
+- **Target Round-2 Dual-Platform Mastery Reached**:
+  1. `hard_gates.all_passed == true` and `eligible_to_keep == true` on **both** M3 Max Metal and River Dual-L40S CUDA (with `visible_gpu_count == 2`, `zmm_avx512_insns > 0`, and `fma_packed_insns > 0` on River).
+  2. `x_regime.score == 40.0` (`8/8` passing on both platforms).
+  3. `x_differentiable.score >= 78.0` (`/ 85.0` on both platforms, including `d7_batched_ensemble_vjp >= 8.5 / 10.0` and `d4` `vjp_over_forward_ratio <= 2.1`).
+  4. `single_gpu_geomean_x >= 1.45` on M3 Max Metal **and** `single_gpu_geomean_x >= 1.60` on River Dual-L40S.
+  5. `speed_geomean_x >= 1.75` on M3 Max Metal **and** `speed_geomean_x >= 2.10` on River Dual-L40S + EPYC.
+  6. `accuracy_geomean_x >= 1.05` over `v1` (`>= 1.96x` cumulative over `v0`) on both platforms.
+  7. `total_hillclimb_score >= 95.0` above `v1` on M3 Max **and** `>= 110.0` above `v1` on River Dual-L40S (push further if clear headroom remains!),
+- **OR Convergence**: At least `20` scored Round-2 iterations are logged in `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` AND `4` consecutive distinct hypotheses fail to improve either platform's `total_hillclimb_score` by `>= 0.5` points **after** both Campaign 1 (device-resident multi-lane GPU VJP) and Campaign 2 (`venant.ensemble_vjp`) have been implemented and evaluated.
 
 ### Required Final Closeout Artifacts
-1. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` — chronological log of every kept and reverted experiment across M3 Max and River Dual-L40S.
-2. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/final_receipt_metal.json` — full non-`--quick` M3 Max comparison receipt on final `HEAD`.
-3. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/final_receipt_river_2xl40s.json` — full non-`--quick` River Dual-L40S SLURM comparison receipt on final `HEAD`.
-4. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/SUMMARY.md` — concise factual summary of what now exists, baseline-vs-final tables for both M3 Max and Dual-L40S + EPYC, and absolute paths of modified/added files.
+Leave the final receipts and summary uncommitted (or committed cleanly only after recording the final measured `HEAD` SHA inside `SUMMARY.md`) and do **not** push anywhere:
+1. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl` — chronological log of every Round-2 kept and reverted experiment across M3 Max and River Dual-L40S.
+2. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/final_receipt_metal.json` — full non-`--quick` M3 Max comparison receipt against `baseline_v1.json`.
+3. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/final_receipt_river_2xl40s.json` — full non-`--quick` River Dual-L40S SLURM comparison receipt against `baseline_river_2xl40s_v1.json`.
+4. `/Users/jakegearon/projects/venant/benchmarks/hillclimb/SUMMARY.md` — concise factual summary of Round-2 architecture/kernel changes, `v0 -> v1 -> final` tables for both M3 Max and Dual-L40S + EPYC, and absolute paths of modified/added files.

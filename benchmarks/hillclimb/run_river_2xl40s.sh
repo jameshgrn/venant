@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MODE="compare"
-BASELINE_PATH="${REPO_ROOT}/benchmarks/hillclimb/baseline_river_2xl40s_v0.json"
+BASELINE_PATH="${REPO_ROOT}/benchmarks/hillclimb/baseline_river_2xl40s_v1.json"
 OUTPUT_PATH="${REPO_ROOT}/bench-results/hillclimb_river_latest.json"
 QUICK_FLAG=""
 

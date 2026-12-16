@@ -1,0 +1,159 @@
+{
+  "round": "v1",
+  "platform": "metal",
+  "evaluator_sha256": "ec849ffdcbbc1fdd831a15e68800d041972d29b3f2b80c5aa06669e1c69d9422",
+  "timestamp_unix": 1797385024.337,
+  "eval_wall_s": 29.561,
+  "quick_mode": false,
+  "hard_gates": {
+    "readonly_zones": {
+      "pass": true,
+      "paper_untouched": true,
+      "evaluator_untouched": true,
+      "detail": ""
+    },
+    "cell_32b_budget": {
+      "pass": true,
+      "cell_fp64_bytes": 64,
+      "static_assert_32b": true
+    },
+    "build_test_lint": {
+      "pass": true,
+      "cmake_build": true,
+      "ctest_cpu": true,
+      "ctest_metal": true,
+      "pytest_core": true,
+      "ruff": true,
+      "ty": true,
+      "seconds": 11.145,
+      "failure_tail": ""
+    },
+    "c_property_and_mass": {
+      "pass": true,
+      "cpu_stage_drift_m": 2.220446049250313e-15,
+      "gpu_stage_drift_m": 1.0490417481356928e-06,
+      "cpu_vol_residual": 1.7300030166104403e-16,
+      "gpu_vol_residual": 1.6047749162123654e-16
+    },
+    "cuda_and_hardware": {
+      "pass": true
+    },
+    "all_passed": true
+  },
+  "speed": {
+    "w1_gpu_2nd_262k_s": 0.235521,
+    "w1_steps": 794,
+    "w2_gpu_2nd_branched_4k_s": 0.152169,
+    "w2_steps": 1856,
+    "w3_cpu_2nd_branched_32k_s": 0.472042,
+    "w3_steps": 475,
+    "w4_ensemble_256_delta_wall_s": 0.19216,
+    "w4_gpu_s": 0.170775,
+    "w5_warm_start_4k_s": 0.004741,
+    "w8_gpu_vjp_4k_s": 0.200558
+  },
+  "accuracy": {
+    "a1_bernoulli_2nd_stage_err_m": 0.00539578,
+    "a1_bernoulli_2nd_q_rel_err": 0.00591637,
+    "a1_detail_cpu_2nd_m": 0.00486825,
+    "a1_detail_cpu_1st_m": 0.00265203,
+    "a2_simple_wave_stage_rmse_m": 0.00369567,
+    "a3_ritter_stage_rmse_m": 0.02314941,
+    "a4_junction_coarse_err": 0.00872563
+  },
+  "x_regime": {
+    "score": 40.0,
+    "max_score": 40.0,
+    "cases": {
+      "r1_dry_tributary_steady": {
+        "pass": true
+      },
+      "r2_dry_tributary_flash_inflow": {
+        "pass": true
+      },
+      "r3_tributary_draining_dry": {
+        "pass": true
+      },
+      "r4_supercritical_tributary_junction": {
+        "pass": true
+      },
+      "r5_supercritical_open_ports": {
+        "pass": true
+      },
+      "r6_tidal_mudflat_port_drying": {
+        "pass": true
+      },
+      "r7_ensemble_fault_isolation": {
+        "pass": true,
+        "healthy_parity_diff_m": 2.384185791015625e-06
+      },
+      "r8_regime_transition_continuity": {
+        "pass": true
+      }
+    }
+  },
+  "x_differentiable": {
+    "implemented": true,
+    "score": 52.662,
+    "max_score": 85.0,
+    "details": {
+      "d1_first_order_fd": {
+        "worst_rel_err": 5.740906309052497e-07,
+        "fields": {
+          "bed": 1.8454605273242355e-08,
+          "manning": 5.066092642512498e-07,
+          "width": 2.334497651786321e-10,
+          "initial_area": 3.3546863193782724e-08,
+          "boundary_samples": 1.2279326253019628e-10,
+          "source_base": 5.740906309052497e-07
+        },
+        "points": 10.0
+      },
+      "d2_second_order_junction_fd": {
+        "worst_rel_err": 0.00035410811180343934,
+        "fields": {
+          "bed": 0.00035410811180343934,
+          "manning": 2.535199491022483e-08,
+          "width": 0.00018538263869321206,
+          "initial_area": 0.00012809077346039618
+        },
+        "points": 7.295
+      },
+      "d3_wet_dry_thin_film_fd": {
+        "worst_rel_err": 0.005808773538011833,
+        "fields": {
+          "bed": 0.005808773538011833,
+          "manning": 5.120683937470272e-08,
+          "width": 0.0026274440675144485,
+          "initial_area": 0.004828591061074021,
+          "source_base": 2.346001954133762e-09
+        },
+        "points": 3.464
+      },
+      "d4_gpu_4k_vjp_parity_and_speed": {
+        "backend": "metal",
+        "gpu_vs_cpu_rel_l2": 0.0009187773065916601,
+        "forward_s": 0.04531,
+        "vjp_s": 0.1969,
+        "vjp_over_forward_ratio": 4.346,
+        "points": 13.001
+      },
+      "d5_variational_bathymetry_inversion": {
+        "prior_bed_rmse_m": 0.3586,
+        "posterior_bed_rmse_m": 0.0523,
+        "bed_rmse_reduction_frac": 0.854,
+        "manning_rmse_reduction_frac": 0.6713,
+        "seconds": 2.738,
+        "points": 13.902
+      },
+      "d6_api_and_bridge": {
+        "pass": true,
+        "points": 5.0
+      },
+      "d7_batched_ensemble_vjp": {
+        "implemented": false,
+        "points": 0.0
+      }
+    }
+  }
+}
