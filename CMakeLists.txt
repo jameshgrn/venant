@@ -68,6 +68,20 @@ set_target_properties(venant_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(venant_runtime PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
 )
+# Respect the build host for native Release solves. Cross-builds retain
+# their toolchain target. Keep IEEE arithmetic and finite-state checks.
+if(NOT CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(venant_runtime PRIVATE
+        $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-fno-math-errno>)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        target_compile_options(venant_runtime PRIVATE
+            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-march=native -mprefer-vector-width=512 -ffp-contract=off>)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        target_compile_options(venant_runtime PRIVATE
+            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-mcpu=native>)
+    endif()
+endif()
+
 target_link_libraries(venant_runtime PRIVATE Threads::Threads)
 
 if(VENANT_HAS_METAL)

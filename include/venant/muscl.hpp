@@ -145,15 +145,13 @@ template<class T> VENANT_HD inline State<T> face_state(ReconstructedFace<T> face
 }
 
 template<class T>
-VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> state,
+VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> state,
                                               bool has_left, Cell<T> left, State<T> left_state,
-                                              bool has_right, Cell<T> right, State<T> right_state) {
-    const auto water = detail::water(cell, state);
+                                              bool has_right, Cell<T> right, State<T> right_state,
+                                              detail::Water<T> water, detail::Water<T> wl, detail::Water<T> wr) {
     const ReconstructedFace<T> center{cell.bed, cell.width, cell.side_slope,
                                       water.h, water.u, T(0),
                                       cell.storage_depth, cell.storage_slope};
-    const auto wl = has_left ? detail::water(left, left_state) : water;
-    const auto wr = has_right ? detail::water(right, right_state) : water;
     const T wet_limit = T(10) * detail::dry_depth<T>();
     if (detail::smaller(water.h, detail::smaller(wl.h, wr.h)) <= wet_limit) {
         return {center, center};
@@ -236,6 +234,17 @@ VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> s
         return {center, center};
     }
     return {fl, fr};
+}
+
+template<class T>
+VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> state,
+                                              bool has_left, Cell<T> left, State<T> left_state,
+                                              bool has_right, Cell<T> right, State<T> right_state) {
+    const auto water = detail::water(cell, state);
+    const auto wl = has_left ? detail::water(left, left_state) : water;
+    const auto wr = has_right ? detail::water(right, right_state) : water;
+    return reconstruct_water(cell, state, has_left, left, left_state, has_right, right, right_state,
+                             water, wl, wr);
 }
 
 template<class T>

@@ -218,10 +218,12 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     std::vector<State<T>> stage;
     std::vector<RKCarry<T>> carries;
     std::vector<CellReconstruction<T>> reconstructions;
+    std::vector<detail::Water<T>> primitives;
     if (second_order) {
         stage.resize(count);
         carries.resize(count);
         reconstructions.resize(count);
+        primitives.resize(count);
     }
     std::vector<std::uint32_t> source_bits;
     std::vector<SourceSpan> source_spans;
@@ -345,18 +347,23 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         run_tiles(tiles, [&](std::size_t tile) {
             const auto begin = tile * count / tiles;
             const auto end = (tile + 1) * count / tiles;
+            // Each tile owns its primitive cache. Recompute cross-tile
+            // neighbors from the immutable stage instead of adding a barrier.
+            for (auto i = begin; i < end; ++i) {
+                primitives[i] = detail::water(cells[i], state_in[i]);
+            }
+            const auto primitive = [&](std::size_t j) {
+                return j >= begin && j < end ? primitives[j] : detail::water(cells[j], state_in[j]);
+            };
             for (auto i = begin; i < end; ++i) {
                 const auto link = input.links[i];
                 const bool has_left = !is_port(link.left);
                 const bool has_right = !is_port(link.right);
-                const auto& cell = cells[i];
-                const auto state = state_in[i];
-                reconstructions[i] = reconstruct_cell(
-                    cell, state,
-                    has_left, has_left ? cells[link.left] : cell,
-                    has_left ? state_in[link.left] : state,
-                    has_right, has_right ? cells[link.right] : cell,
-                    has_right ? state_in[link.right] : state);
+                const auto l = has_left ? link.left : i;
+                const auto r = has_right ? link.right : i;
+                reconstructions[i] = reconstruct_water(
+                    cells[i], state_in[i], has_left, cells[l], state_in[l],
+                    has_right, cells[r], state_in[r], primitives[i], primitive(l), primitive(r));
             }
         });
     };

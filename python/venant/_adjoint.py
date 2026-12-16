@@ -25,7 +25,7 @@ from ._core import (
 from ._time import coerce_duration_seconds
 
 if TYPE_CHECKING:
-    from . import Network
+    from . import Network, _GaugeSpec
 
 Loss = Callable[[Result], tuple[float, Any, Any, Any, Any]]
 
@@ -58,12 +58,12 @@ def _cotangent(x: Any, shape: tuple[int, ...], label: str) -> np.ndarray | None:
     return np.ascontiguousarray(a)
 
 
-def _transpose(network: Network, a: np.ndarray | None, count: int) -> np.ndarray | None:
+def _transpose(gauges: tuple[_GaugeSpec, ...], a: np.ndarray | None, count: int) -> np.ndarray | None:
     if a is None or a.shape[1] == count:
         return a
     out = np.empty((a.shape[0], count))
     cursor = 0
-    for i, g in enumerate(network._gauges):
+    for i, g in enumerate(gauges):
         if g.right_cell is None:
             out[:, cursor] = a[:, i]
             cursor += 1
@@ -77,14 +77,19 @@ def _transpose(network: Network, a: np.ndarray | None, count: int) -> np.ndarray
 class _Recording:
     def __init__(self, case: Case, network: Network | None, **options: Any) -> None:
         self.handle = ctypes.c_void_p()
-        self.case = case
-        self.network = network
+        # The caller may reuse or mutate the tables inside a loss callback.
+        # Native output capacities must always match the recorded trajectory.
+        self.initial_area = case.initial["area"].copy()
+        self.gauges = tuple(network._gauges) if network is not None else ()
+        self.raw_count = len(case.gauges)
+        self.sizes = (len(case.boundaries), len(case.boundary_samples), len(case.sources))
         options.setdefault("scheme", "second")
         for key in ("duration", "sample_interval"):
             if key in options:
                 options[key] = coerce_duration_seconds(options[key], name=key)
         raw = solve(case, _trajectory=self.handle, **options)
         self.forward = network._interpolate_result(case, raw) if network is not None else raw
+        self.gauge_shape = self.forward.stage.shape
 
     def close(self) -> None:
         if self.handle.value:
@@ -97,19 +102,18 @@ class _Recording:
     def backward(self, cs: Any, cq: Any, ca: Any, cf: Any) -> VJPResult:
         if not self.handle.value:
             raise RuntimeError("trajectory has been released")
-        case, f = self.case, self.forward
-        s = _cotangent(cs, f.stage.shape, "cotangent_stage")
-        q = _cotangent(cq, f.discharge.shape, "cotangent_discharge")
-        if self.network is not None:
-            s = _transpose(self.network, s, len(case.gauges))
-            q = _transpose(self.network, q, len(case.gauges))
-        a = _cotangent(ca, f.final_area.shape, "cotangent_final_area")
-        z = _cotangent(cf, f.final_discharge.shape, "cotangent_final_discharge")
-        cells = np.empty(len(case.cells), dtype=CELL_DTYPE)
-        initial = np.empty(len(case.cells), dtype=STATE_DTYPE)
-        b, values, bases, scales = (
-            np.empty(len(t)) for t in (case.boundaries, case.boundary_samples, case.sources, case.sources)
-        )
+        f = self.forward
+        s = _cotangent(cs, self.gauge_shape, "cotangent_stage")
+        q = _cotangent(cq, self.gauge_shape, "cotangent_discharge")
+        if self.gauges:
+            s = _transpose(self.gauges, s, self.raw_count)
+            q = _transpose(self.gauges, q, self.raw_count)
+        a = _cotangent(ca, self.initial_area.shape, "cotangent_final_area")
+        z = _cotangent(cf, self.initial_area.shape, "cotangent_final_discharge")
+        cells = np.empty(len(self.initial_area), dtype=CELL_DTYPE)
+        initial = np.empty(len(self.initial_area), dtype=STATE_DTYPE)
+        b, values, bases = (np.empty(n) for n in self.sizes)
+        scales = np.empty_like(bases)
         err = ctypes.create_string_buffer(1024)
         arrays = (s, q, a, z, cells, initial, b, values, bases, scales)
         status = _get_library().venant_pullback(
@@ -117,8 +121,8 @@ class _Recording:
         )
         _check_status(status, err)
         # Transpose the dry-state projection, taking the midpoint at zero.
-        initial["area"][case.initial["area"] == 0] *= 0.5
-        initial["area"][case.initial["area"] < 0] = 0
+        initial["area"][self.initial_area == 0] *= 0.5
+        initial["area"][self.initial_area < 0] = 0
         return VJPResult(
             f,
             cells["bed"],

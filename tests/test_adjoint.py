@@ -114,3 +114,18 @@ def test_device_pullback(backend: venant.Backend, scheme: venant.Scheme) -> None
         if key != "forward":
             expected, actual = getattr(ref, key), getattr(result, key)
             assert np.linalg.norm(expected - actual) < 0.01 * (1 + np.linalg.norm(expected)), key
+
+
+def test_recording_uses_original_inputs_across_loss_callback() -> None:
+    case = _net().to_case()
+    weights = np.ones(len(case.cells))
+    ref = venant.case_vjp(case, duration=15, sample_interval=5, backend="cpu", cotangent_final_area=weights)
+
+    def loss(f: venant.Result):
+        case.initial["area"] = 0
+        case.sources = np.concatenate((case.sources, case.sources))
+        return f.final_area.sum(), None, None, weights, None
+
+    _, got = venant.case_value_and_grad(case, loss, duration=15, sample_interval=5, backend="cpu")
+    np.testing.assert_allclose(got.d_initial_area, ref.d_initial_area)
+    np.testing.assert_allclose(got.d_source_scale, ref.d_source_scale)

@@ -119,6 +119,7 @@ struct StepWork {
     std::vector<State<T>> start, stage, finish;
     std::vector<IMEXStage1<T>> carry;
     std::vector<CellReconstruction<T>> recon;
+    std::vector<detail::Water<T>> primitives;
     std::vector<InterfaceFlux<T>> faces;
     std::vector<PortFlux<T>> ports;
     std::vector<Boundary<T>> bounds;
@@ -129,7 +130,8 @@ struct StepWork {
     explicit StepWork(const Trajectory& trace)
         : c(trace.input), second(trace.scheme == Scheme::second_order), cells(c.cells.size()),
           start(cells.size()), stage(cells.size()), finish(cells.size()), carry(cells.size()),
-          recon(cells.size()), faces(cells.size()), ports(c.ports.size()), bounds(c.boundaries.size()),
+          recon(cells.size()), primitives(second ? cells.size() : 0), faces(cells.size()),
+          ports(c.ports.size()), bounds(c.boundaries.size()),
           samples(c.boundary_samples.size()), sources(c.sources.size()), lateral(cells.size()) {}
 
     void parameters() {
@@ -158,9 +160,13 @@ struct StepWork {
         const auto& u = correct ? stage : start;
         if (second) {
             for (std::size_t i = 0; i < u.size(); ++i) {
+                primitives[i] = detail::water(cells[i], u[i]);
+            }
+            for (std::size_t i = 0; i < u.size(); ++i) {
                 const auto [l,r] = c.links[i];
                 const auto a = l & port_bit ? i : l, b = r & port_bit ? i : r;
-                recon[i] = reconstruct_cell(cells[i], u[i], a != i, cells[a], u[a], b != i, cells[b], u[b]);
+                recon[i] = reconstruct_water(cells[i], u[i], a != i, cells[a], u[a], b != i, cells[b], u[b],
+                                             primitives[i], primitives[a], primitives[b]);
             }
         }
         for (std::size_t i = 0; i < u.size(); ++i) {
