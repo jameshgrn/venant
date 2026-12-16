@@ -3,6 +3,7 @@
 #include "venant/model.hpp"
 
 #include <array>
+#include <memory>
 
 namespace venant {
 
@@ -18,6 +19,14 @@ struct Trajectory {
     Backend backend = Backend::cpu;
     std::filesystem::path library;
     bool compensated = false;
+    // The adaptive step count is unknown up front. Grow in bounded pages
+    // owned by this trajectory, independent of reusable solve workspaces.
+    struct Snapshot {
+        std::shared_ptr<void> page;
+        std::size_t offset;
+    };
+    std::vector<Snapshot> snapshots;
+    static constexpr std::size_t budget = 512u * 1024u * 1024u;
     std::vector<std::vector<double>> errors;
     std::vector<Index> event_ends;
     Case input;

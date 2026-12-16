@@ -191,3 +191,25 @@ def test_ensemble_vjp_validation() -> None:
     for bad in (np.ones((1, 2, 1)), np.ones((2, 2, 2)), np.full((2, 2, 1), np.nan)):
         with pytest.raises(ValueError, match="cotangent_stage"):
             venant.ensemble_vjp([_net(), _net()], duration=1, sample_interval=1, cotangent_stage=bad)
+
+
+@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+def test_nested_device_recording_retains_multiple_windows(backend: venant.Backend) -> None:
+    net = _net()
+    weights = np.ones((4, 1))
+
+    def objective(f: venant.Result):
+        assert f.steps > 96
+        net.vjp(duration=12, sample_interval=4, backend=backend, cotangent_stage=-weights)
+        return f.stage.sum(), weights, None, None, None
+
+    try:
+        ref = net.vjp(duration=99, sample_interval=33, max_step=1, backend=backend, cotangent_stage=weights)
+        _, got = venant.value_and_grad(net, objective, duration=99, sample_interval=33, max_step=1, backend=backend)
+    except RuntimeError as exc:
+        if "unavailable" in str(exc) or "no Metal device" in str(exc) or "no CUDA device" in str(exc):
+            pytest.skip(str(exc))
+        raise
+    np.testing.assert_array_equal(got.forward.stage, ref.forward.stage)
+    np.testing.assert_array_equal(got.d_bed, ref.d_bed)
+    np.testing.assert_array_equal(got.d_boundary_samples, ref.d_boundary_samples)

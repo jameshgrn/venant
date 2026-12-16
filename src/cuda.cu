@@ -179,7 +179,8 @@ template<class T>
 __global__ void choose_step_kernel(const DeviceOptions<T>* __restrict__ opts_ptr,
                                    ControlBlock<T>* __restrict__ ctrl,
                                    const T* __restrict__ partials,
-                                   const Interval<T>* __restrict__ intervals) {
+                                   const Interval<T>* __restrict__ intervals,
+                                   ControlBlock<T>* __restrict__ record) {
     const DeviceOptions<T> options = *opts_ptr;
     if (ctrl->interval == options.intervals || ctrl->errors != 0u) {
         if (threadIdx.x == 0) {
@@ -214,6 +215,7 @@ __global__ void choose_step_kernel(const DeviceOptions<T>* __restrict__ opts_ptr
         ctrl->elapsed = write_sample ? T(0) : next;
         ctrl->interval += write_sample;
         ctrl->steps += 1u;
+        if (record) *record = *ctrl;
     }
 }
 
@@ -1148,6 +1150,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const std::size_t off_samples = reserve_slice(sample_count, sizeof(DeviceSample<T>));
     const std::size_t off_rk_stage = second_order ? reserve_slice(input.cells.size(), sizeof(State<T>)) : 0;
     const std::size_t off_rk_carry = second_order ? reserve_slice(input.cells.size(), sizeof(RKCarry<T>)) : 0;
+    const auto off_record = options.trace ? reserve_slice(Trajectory::window,sizeof(ControlBlock<T>)) : 0;
     const std::size_t total_device_bytes = cursor;
 
     // Pinned host layout: [0 .. upload_bytes) upload staging, plus readback slots
@@ -1316,6 +1319,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     }
 
     auto* recorded = static_cast<ControlBlock<T>*>(h_ptr(log_offset));
+    auto* d_record = static_cast<ControlBlock<T>*>(d_ptr(off_record));
     const unsigned batch_steps = trace ? Trajectory::window : options.batch_steps != 0
         ? options.batch_steps
         : static_cast<unsigned>(std::clamp<std::size_t>(
@@ -1330,11 +1334,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
             T* out_err = alternate ? d_err_a : d_err_b;
 
             choose_step_kernel<T><<<1, block_width, 0, stream>>>(
-                d_options, d_ctrl, d_partials, d_intervals);
-            if (trace) {
-                VENANT_CUDA_CHECK(cudaMemcpyAsync(recorded + step, d_ctrl, sizeof(ControlBlock<T>),
-                                                 cudaMemcpyDeviceToHost, stream));
-            }
+                d_options, d_ctrl, d_partials, d_intervals, trace ? d_record+step : nullptr);
             if (second_order) {
                 if (endpoint_groups != 0) {
                     rk_series_endpoints_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
@@ -1369,16 +1369,39 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                     d_source_bits, d_source_spans, d_sources, d_bsamples, d_volumes);
             }
         }
+        if (trace) {
+            VENANT_CUDA_CHECK(cudaMemcpyAsync(recorded,d_record,batch_steps*sizeof(ControlBlock<T>),
+                                               cudaMemcpyDeviceToHost,stream));
+        }
         VENANT_CUDA_CHECK(cudaMemcpyAsync(h_ctrl_rb, d_ctrl, sizeof(ControlBlock<T>),
                                          cudaMemcpyDeviceToHost, stream));
     };
 
     CudaGraphHandle graph_handles[2];
+    const auto snapshot_bytes = input.cells.size()*(sizeof(State<T>)+(UseKahan ? sizeof(T) : 0));
+    const auto capacity = Trajectory::budget/snapshot_bytes;
+    const auto per_page = std::clamp<std::size_t>((8u << 20)/snapshot_bytes,1,32);
+    std::shared_ptr<void> page;
+    if (trace) trace->compensated = UseKahan;
     while (h_ctrl_rb->interval < interval_count) {
         const std::uint64_t previous_steps = h_ctrl_rb->steps;
         const unsigned parity = static_cast<unsigned>(previous_steps & 1u);
-        if (trace) {
-            trace->compensated = UseKahan;
+        if (trace && trace->snapshots.size() < capacity) {
+            const auto used = trace->snapshots.size();
+            const auto offset = (used % per_page)*snapshot_bytes;
+            if (offset == 0) {
+                void* storage = nullptr;
+                VENANT_CUDA_CHECK(cudaMalloc(&storage,std::min(capacity-used,per_page)*snapshot_bytes));
+                page.reset(storage,[](void* ptr) { cudaFree(ptr); });
+            }
+            auto* dst = static_cast<unsigned char*>(page.get())+offset;
+            const auto bytes = input.cells.size()*sizeof(State<T>);
+            VENANT_CUDA_CHECK(cudaMemcpyAsync(dst,d_state_a,bytes,cudaMemcpyDeviceToDevice,stream));
+            if constexpr (UseKahan)
+                VENANT_CUDA_CHECK(cudaMemcpyAsync(dst+bytes,d_err_a,input.cells.size()*sizeof(T),
+                                                   cudaMemcpyDeviceToDevice,stream));
+            trace->snapshots.push_back({page,offset});
+        } else if (trace) {
             trace->checkpoints.emplace_back(read_device_states_as_double(d_state_a, input.cells.size(), stream));
             if constexpr (UseKahan) {
                 std::vector<T> err(input.cells.size());
@@ -1699,6 +1722,15 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
 namespace venant {
 namespace {
 
+template<class T>
+__global__ void restore_state(reverse::Frame<T>* frames, const State<T>* states, Index n, bool compensated) {
+    const Index i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i < n) {
+        frames[i].u = states[i];
+        frames[i].error = compensated ? reinterpret_cast<const T*>(states+n)[i] : T(0);
+    }
+}
+
 template<class T, reverse::Pass pass>
 __global__ void __launch_bounds__(reverse::group) transpose_kernel(reverse::Grid<T> w) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1753,7 +1785,15 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     upload(ts,r.ticks);
     upload(os,r.obs);
     upload(cs,r.events);
-    r.execute([&] { upload(fs,r.initial); }, [&](reverse::Pass pass, Index count) {
+    r.execute([&](const Trajectory::Snapshot* checkpoint) {
+        if (checkpoint) {
+            const auto* src = static_cast<const unsigned char*>(checkpoint->page.get())+checkpoint->offset;
+            restore_state<T><<<groups_for(r.p.n,block_width),block_width,0,stream>>>(
+                w.frames,reinterpret_cast<const State<T>*>(src),r.p.n,tr.compensated);
+        } else {
+            upload(fs,r.initial);
+        }
+    }, [&](reverse::Pass pass, Index count) {
         w.p = r.p;
         const auto groups = groups_for(count,reverse::group);
 #define VA_LAUNCH(name) case reverse::name: \
@@ -1768,9 +1808,9 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
             VA_LAUNCH(clock_bar);
         }
 #undef VA_LAUNCH
-    }, [&] {
+    }, [&](bool paged) {
         VENANT_CUDA_CHECK(cudaGetLastError());
-        VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (paged) VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
     });
     VENANT_CUDA_CHECK(cudaMemcpyAsync(r.nodes.data(),w.nodes,r.nodes.size()*sizeof(r.nodes[0]),
                                      cudaMemcpyDeviceToHost,stream));

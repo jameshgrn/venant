@@ -199,9 +199,12 @@ template<class T> VA_DEVICE inline void evolve(Grid<T> w, Index i) {
 // One lane per scalar, no atomic scatter. The correction pass needs the
 // flux cotangent before the predictor can absorb the intermediate adjoint.
 template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
-    const Index i = gid/16, k = gid%16;
-    if (i >= w.p.n || k >= 15 || (w.p.phase && (k < 11 || k > 12))) return;
+    // Keep each SIMD group on the same partial so inactive derivatives
+    // can exit together, including unused source terms and bed elevation.
+    const Index k = gid/w.p.n + (w.p.phase ? 11 : 0), i = gid%w.p.n;
+    if (k >= 15 || k == 2 || (w.p.phase && (k < 11 || k > 12))) return;
     VA_GLOBAL auto& node = w.nodes[i];
+    if ((k == 10 || k == 13) && node.source == none) return;
     VA_GLOBAL const auto& f = w.frame(i);
     const auto x = active_state(f.u,k);
     const auto c = active_cell(node.cell,k);
@@ -234,9 +237,14 @@ template<class T> VA_DEVICE inline T port_dot(Grid<T> w, Port p, PortFlux<Dual<T
 }
 
 template<class T> VA_DEVICE inline void transpose_faces(Grid<T> w, Index gid) {
-    const Index i = gid/16, side = (gid%16)/8, k = gid%8;
-    if (i >= w.p.n) return;
+    const Index i = gid%w.p.n, field = gid/w.p.n;
+    if (field >= 16) return;
+    const Index side = field/8, k = field%8;
     VA_GLOBAL auto& n = w.nodes[i];
+    if (k == 5) {
+        n.face[side][k] = side ? -n.flux[1] : n.flux[1];
+        return;
+    }
     const auto f = active_face(w.face(i,side),k);
     const auto other = side ? n.links.right : n.links.left;
     T bar = 0;
@@ -282,9 +290,16 @@ template<class T> VA_DEVICE inline T from_stencil(Grid<T> w, Index i, Index j, I
 }
 
 template<class T> VA_DEVICE inline void transpose_reconstruction(Grid<T> w, Index gid) {
-    const auto i = gid/8, k = gid%8;
-    if (i >= w.p.n) return;
+    const Index i = gid%w.p.n, k = gid/w.p.n;
+    if (k >= 8 || k == 5) return;
     VA_GLOBAL auto& n = w.nodes[i];
+    // Below the storage bench, only the explicit face geometry depends
+    // on the two storage parameters. Neighbor depths have no such term.
+    if (k >= 6 && (n.cell.storage_slope == T(0) ||
+                   w.state(i).area <= conveyance_area(n.cell,n.cell.storage_depth))) {
+        n.bar[k] += n.face[0][k] + n.face[1][k];
+        return;
+    }
     T bar = from_stencil(w,i,i,k);
     if (w.p.second) {
         const auto l = n.links.left,r = n.links.right;

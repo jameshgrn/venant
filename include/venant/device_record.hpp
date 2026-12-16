@@ -56,7 +56,7 @@ template<class T> struct Record {
 
     Record(const Trajectory& tr, const Adjoint& gradient, const double* stage, const double* discharge)
         : trace(tr), nodes(tr.input.cells.size()), ends(tr.input.ports.size()),
-          ticks(tr.steps.size()), initial(nodes.size()) {
+          ticks(tr.steps.size()), initial(tr.checkpoints.empty() ? 0 : nodes.size()) {
         const Case& c = tr.input;
         if (nodes.size() > none/(Trajectory::window+1) || ticks.size() >= none)
             throw std::invalid_argument("adjoint grid exceeds device index range");
@@ -134,15 +134,19 @@ template<class T> struct Record {
 
     template<class Begin, class Run, class Finish>
     void execute(Begin begin, Run run, Finish finish) {
-        for (auto block=trace.checkpoints.size(); block-- > 0;) {
+        const auto resident = trace.snapshots.size();
+        for (auto block=resident+trace.checkpoints.size(); block-- > 0;) {
             const auto first = block*Trajectory::window;
             const auto length = std::min<std::size_t>(Trajectory::window,ticks.size()-first);
-            for (Index i=0; i<p.n; ++i) {
-                const auto u = trace.checkpoints[block][i];
-                initial[i].u = {T(u.area),T(u.discharge)};
-                initial[i].error = p.compensated ? T(trace.errors[block][i]) : T(0);
+            if (block >= resident) {
+                const auto page = block-resident;
+                for (Index i=0; i<p.n; ++i) {
+                    const auto u = trace.checkpoints[page][i];
+                    initial[i].u = {T(u.area),T(u.discharge)};
+                    initial[i].error = p.compensated ? T(trace.errors[page][i]) : T(0);
+                }
             }
-            begin();
+            begin(block < resident ? &trace.snapshots[block] : nullptr);
             for (Index k=0; k<length; ++k) {
                 p.step=Index(first+k);
                 p.slot=k;
@@ -157,13 +161,13 @@ template<class T> struct Record {
                 if (ticks[p.step].sample && p.obs_count) run(observation,p.n);
                 for (Index j=0; j<=p.second; ++j) {
                     p.phase = p.second-j;
-                    run(update_bar,16*p.n);
+                    run(update_bar,(p.phase ? 2 : 15)*p.n);
                     run(face_bar,16*p.n);
                     run(recon_bar,8*p.n);
                 }
                 run(clock_bar,Index(events.size())*group);
             }
-            finish();
+            finish(block >= resident);
         }
     }
 

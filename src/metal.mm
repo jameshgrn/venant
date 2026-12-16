@@ -438,12 +438,15 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         }
         auto* trace = options.trace;
         const auto save = trace ? pipeline(device, library, @"save_clock") : nil;
+        const auto snapshot = trace ? pipeline(device, library, @"save_state") : nil;
+        const auto bytes = 3 * input.cells.size() * sizeof(float);
+        const unsigned windows = bytes <= (8u << 20) ? 4 : 1;
         id<MTLBuffer> clocks = nil;
         if (trace) {
             trace->compensated = true;
-            clocks = buffer<Clock>(device, Trajectory::window, @"Step clocks");
+            clocks = buffer<Clock>(device, windows * Trajectory::window, @"Step clocks");
         }
-        const unsigned batch_steps = trace ? Trajectory::window : options.batch_steps != 0
+        const unsigned default_steps = trace ? Trajectory::window : options.batch_steps != 0
             ? options.batch_steps
             : static_cast<unsigned>(std::clamp<std::size_t>(
                   2'000'000 / std::max<std::size_t>(1, input.cells.size()), 64, 512));
@@ -460,7 +463,12 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     }
                 }
                 const auto previous_steps = clock->steps;
-                if (trace) {
+                const bool resident = trace && trace->snapshots.size()+windows <= Trajectory::budget/bytes;
+                const auto batch_steps = resident ? windows*Trajectory::window : default_steps;
+                id<MTLBuffer> page = nil;
+                if (resident) {
+                    page = buffer<float>(device,windows*3*input.cells.size(),@"Checkpoints");
+                } else if (trace) {
                     trace->checkpoints.emplace_back(read_states_as_double(buffers[state_in_slot], input.cells.size()));
                     const auto* err = contents<float>(buffers[area_err_in_slot]);
                     trace->errors.emplace_back(err, err + input.cells.size());
@@ -481,6 +489,10 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                                 offset:0 atIndex:area_err_in_slot];
                     [encoder setBuffer:buffers[alternate ? area_err_in_slot : area_err_out_slot]
                                 offset:0 atIndex:area_err_out_slot];
+                    if (resident && step % Trajectory::window == 0) {
+                        [encoder setBuffer:page offset:(step/Trajectory::window)*bytes atIndex:rk_phase_slot];
+                        dispatch(encoder,snapshot,groups_for(input.cells.size(),128),128);
+                    }
                     // The previous update supplied the CFL partials for this step.
                     dispatch(encoder, choose, 1, choose_width);
                     if (trace) {
@@ -537,6 +549,13 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                 }
                 check_errors(*errors);
                 if (trace) {
+                    if (resident) {
+                        std::shared_ptr<void> owner((__bridge_retained void*)page, [](void* ptr) {
+                            CFRelease(ptr);
+                        });
+                        for (unsigned j=0; j<clock->steps-previous_steps; j+=Trajectory::window)
+                            trace->snapshots.push_back({owner,(j/Trajectory::window)*bytes});
+                    }
                     const auto* recorded = contents<Clock>(clocks);
                     for (unsigned j = 0; j < clock->steps - previous_steps; ++j) {
                         const auto& q = recorded[j];
@@ -605,24 +624,39 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         auto time = upload(device,r.events,@"Clock adjoints");
         id<MTLBuffer> buffers[] = {nodes,frames,upload(device,r.ends,@"Ports"),loads,
                                    upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),time};
+        auto restore = pipeline(device,library,@"restore_state");
+        NSMutableArray<id<MTLCommandBuffer>>* pending = [NSMutableArray array];
+        auto drain = [&] {
+            [pending.lastObject waitUntilCompleted];
+            for (id<MTLCommandBuffer> batch in pending)
+                if ([batch status] != MTLCommandBufferStatusCompleted)
+                    throw std::runtime_error("Metal pullback failed: "+error_text([batch error]));
+            [pending removeAllObjects];
+        };
         id<MTLCommandBuffer> commands;
         id<MTLComputeCommandEncoder> enc;
-        r.execute([&] {
-            std::copy(r.initial.begin(),r.initial.end(),contents<reverse::Frame<float>>(frames));
+        r.execute([&](const Trajectory::Snapshot* checkpoint) {
+            if (!checkpoint)
+                std::copy(r.initial.begin(),r.initial.end(),contents<reverse::Frame<float>>(frames));
             commands = [queue commandBuffer];
             enc = [commands computeCommandEncoder];
             if (!enc) throw std::runtime_error("failed to encode Metal reverse step");
             for (unsigned i=0; i<7; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:1+i];
+            if (checkpoint) {
+                [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
+                [enc setBuffer:(__bridge id<MTLBuffer>)checkpoint->page.get() offset:checkpoint->offset atIndex:8];
+                dispatch(enc,restore,groups_for(r.p.n,128),128);
+            }
         }, [&](reverse::Pass pass, Index count) {
             [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
             dispatch(enc,pipes[pass],groups_for(count,reverse::group),reverse::group);
-        }, [&] {
+        }, [&](bool paged) {
             [enc endEncoding];
             [commands commit];
-            [commands waitUntilCompleted];
-            if ([commands status] != MTLCommandBufferStatusCompleted)
-                throw std::runtime_error("Metal pullback failed: "+error_text([commands error]));
+            [pending addObject:commands];
+            if (paged || pending.count >= 32) drain();
         });
+        drain();
         std::copy_n(contents<reverse::Node<float>>(nodes),r.nodes.size(),r.nodes.data());
         std::copy_n(contents<reverse::Load<float>>(loads),r.loads.size(),r.loads.data());
         r.collect(g);

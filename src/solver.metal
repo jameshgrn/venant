@@ -444,6 +444,28 @@ kernel void save_clock(device const Clock& state [[buffer(clock_slot)]],
 
 #include "venant/device_pullback.hpp"
 
+kernel void save_state(device const State<float>* u [[buffer(state_in_slot)]],
+                       device const float* err [[buffer(area_err_in_slot)]],
+                       constant DeviceOptions& options [[buffer(options_slot)]],
+                       device float* page [[buffer(rk_phase_slot)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i < options.cells) {
+        page[3*i] = u[i].area;
+        page[3*i+1] = u[i].discharge;
+        page[3*i+2] = err[i];
+    }
+}
+
+kernel void restore_state(constant reverse::Launch& p [[buffer(0)]],
+                          device reverse::Frame<float>* frames [[buffer(2)]],
+                          device const float* page [[buffer(8)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i < p.n) {
+        frames[i].u = State<float>{page[3*i],page[3*i+1]};
+        frames[i].error = page[3*i+2];
+    }
+}
+
 #define VA_KERNEL(NAME, BODY) \
 kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
               device reverse::Node<float>* nodes [[buffer(1)]], \
