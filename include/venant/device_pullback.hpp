@@ -147,7 +147,7 @@ template<class T> VA_DEVICE inline PortFlux<T> value(Grid<T> w, Index i, Index s
 template<class T> struct Update { State<T> u; T err; };
 
 template<class T> VA_DEVICE inline Update<T> local_update(Cell<T> c, State<T> u, T err,
-        Change<T> r, Change<T> s, T dt, bool second, bool predictor, bool compensated) {
+        Change<T> r, Change<T> s, T dt, bool second, bool predictor, bool compensated, bool has_source) {
     const T ratio = dt/c.dx;
     const T d1 = ratio*r.mass;
     const T start = detail::larger(T(0),u.area-err);
@@ -155,13 +155,33 @@ template<class T> VA_DEVICE inline Update<T> local_update(Cell<T> c, State<T> u,
                                              detail::larger(T(0),start+d1),r.lateral,dt);
     const T da = lat.clamped_to_dry ? -start : d1 + lat.delta_area;
     const T dq = ratio*r.momentum + lat.delta_discharge;
-    const T a = lat.clamped_to_dry ? T(0) : u.area + (da-err);
     if (!second) {
+        T a = u.area;
+        T next_err = err;
+        if (lat.clamped_to_dry) {
+            a = T(0);
+            next_err = T(0);
+        } else if (compensated) {
+            const T y1 = d1 - next_err;
+            const T t1 = a + y1;
+            next_err = (t1 - a) - y1;
+            a = t1;
+            if (has_source) {
+                const T y2 = lat.delta_area - next_err;
+                const T t2 = a + y2;
+                next_err = (t2 - a) - y2;
+                a = t2;
+            }
+        } else {
+            a = u.area + da;
+            next_err = T(0);
+        }
         T q = u.discharge + dq;
         if (a <= area(c,detail::dry_depth<T>())) q = T(0);
         else if (c.manning != T(0) && q != T(0)) q = detail::manning_discharge(c,q,depth(c,a),dt);
-        return {{a,q},compensated && !lat.clamped_to_dry ? (a-u.area)-(da-err) : T(0)};
+        return {{a,q},next_err};
     }
+    const T a = lat.clamped_to_dry ? T(0) : u.area + (da-err);
     const auto carry = imex_stage1(c,u,a,dq,dt);
     const State<T> mid{a,carry.q1};
     if (predictor) return {mid,T(0)};
@@ -188,7 +208,7 @@ template<class T> VA_DEVICE inline void evolve(Grid<T> w, Index i) {
     const bool predict = w.p.second && !w.p.phase;
     const auto out = local_update(w.nodes[i].cell,f.u,f.error,f.change[0],
                                   w.p.phase ? Change<T>(f.change[1]) : Change<T>{},w.ticks[w.p.step].dt,
-                                  w.p.second,predict,w.p.compensated);
+                                  w.p.second,predict,w.p.compensated,source != none);
     if (predict) f.mid = out.u;
     else {
         w.frame(i+w.p.n).u = out.u;
@@ -202,7 +222,8 @@ template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
     // Keep each SIMD group on the same partial so inactive derivatives
     // can exit together, including unused source terms and bed elevation.
     const Index k = gid/w.p.n + (w.p.phase ? 11 : 0), i = gid%w.p.n;
-    if (k >= 15 || k == 2 || (w.p.phase && (k < 11 || k > 12))) return;
+    if (k >= 15 || k == 2 ||
+        (w.p.phase ? (k < 11 || k > 12) : (k == 11 || k == 12 || (k == 13 && !w.p.second)))) return;
     VA_GLOBAL auto& node = w.nodes[i];
     if ((k == 10 || k == 13) && node.source == none) return;
     VA_GLOBAL const auto& f = w.frame(i);
@@ -214,14 +235,15 @@ template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
     const Change<Dual<T>> b{{e.mass,T(k==11)}, {e.momentum,T(k==12)}, {e.lateral,T(k==13)}};
     const Dual<T> dt{w.ticks[w.p.step].dt,T(k==14)};
     const Dual<T> err{f.error};
-    const auto y = local_update(c,x,err,a,b,dt,w.p.second,false,w.p.compensated).u;
+    const bool has_source = node.source != none;
+    const auto y = local_update(c,x,err,a,b,dt,w.p.second,false,w.p.compensated,has_source).u;
     T bar = node.bar[0]*y.area.d + node.bar[1]*y.discharge.d;
     if (w.p.phase) {
         node.flux[k-11] = bar;
         return;
     }
     if (w.p.second) {
-        const auto mid = local_update(c,x,err,a,b,dt,true,true,w.p.compensated).u;
+        const auto mid = local_update(c,x,err,a,b,dt,true,true,w.p.compensated,has_source).u;
         bar += node.mid[0]*mid.area.d + node.mid[1]*mid.discharge.d;
     }
     if (k < 2) node.direct[k] = bar;
@@ -293,10 +315,11 @@ template<class T> VA_DEVICE inline void transpose_reconstruction(Grid<T> w, Inde
     const Index i = gid%w.p.n, k = gid/w.p.n;
     if (k >= 8 || k == 5) return;
     VA_GLOBAL auto& n = w.nodes[i];
-    // Below the storage bench, only the explicit face geometry depends
-    // on the two storage parameters. Neighbor depths have no such term.
-    if (k >= 6 && (n.cell.storage_slope == T(0) ||
-                   w.state(i).area <= conveyance_area(n.cell,n.cell.storage_depth))) {
+    // Below the storage bench (or storage_depth when storage_slope == 0), only the
+    // explicit face geometry depends on the storage parameters. Right-hand d_storage_slope
+    // at storage_slope == 0 stays active above the bench to match depth() and inject().
+    if ((k == 6 && n.cell.storage_slope == T(0)) ||
+        (k >= 6 && w.state(i).area <= conveyance_area(n.cell, n.cell.storage_depth))) {
         n.bar[k] += n.face[0][k] + n.face[1][k];
         return;
     }

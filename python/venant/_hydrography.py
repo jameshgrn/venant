@@ -6,9 +6,8 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from shapely.geometry import LineString, MultiLineString, Point
-from shapely.ops import linemerge
 
+from ._core import DRY_DEPTH
 from ._tabular import (
     _apply_boundaries,
     _apply_gauges,
@@ -28,6 +27,8 @@ from ._tabular import (
 )
 
 if TYPE_CHECKING:
+    from shapely.geometry import LineString
+
     from . import Network, ReachEnd
 
 
@@ -42,6 +43,10 @@ def _extract_raw_geometries(table: Any) -> list[Any] | None:
             return None
         raw = table["geometry"]
         return list(raw) if not isinstance(raw, np.ndarray) else raw.tolist()
+    geom_col_name = getattr(table, "active_geometry_name", None)
+    if isinstance(geom_col_name, str) and hasattr(table, "columns") and geom_col_name in table.columns:
+        col = table[geom_col_name]
+        return col.tolist() if hasattr(col, "tolist") else list(col)
     if hasattr(table, "columns") and "geometry" in table.columns:
         col = table["geometry"]
         return col.tolist() if hasattr(col, "tolist") else list(col)
@@ -55,6 +60,14 @@ def _extract_reach_linestrings(reaches: Any, reach_names: list[str]) -> tuple[di
         return {}, is_geo
     if len(raw_geoms) != len(reach_names):
         raise ValueError(f"reaches geometry length ({len(raw_geoms)}) does not match row count ({len(reach_names)})")
+
+    try:
+        from shapely.geometry import LineString, MultiLineString
+        from shapely.ops import linemerge
+    except ImportError as exc:
+        raise ImportError(
+            "processing LineString reach geometries requires 'shapely'; install with `pip install venant[geo]`"
+        ) from exc
 
     out: dict[str, LineString] = {}
     for i, (r_name, geom) in enumerate(zip(reach_names, raw_geoms)):
@@ -277,20 +290,17 @@ def _resolve_point_table(
             resolved_dists.append(None)
             continue
 
-        pt: Point | None = None
-        if raw_geoms is not None and raw_geoms[i] is not None:
-            g = raw_geoms[i]
-            if not isinstance(g, Point) or g.is_empty:
-                raise ValueError(f"{label} row {i} geometry must be a non-empty Point, got {type(g).__name__}")
-            pt = g
-        elif xs is not None and ys is not None:
+        has_geom_pt = raw_geoms is not None and raw_geoms[i] is not None
+        has_xy_pt = False
+        xv: float | None = None
+        yv: float | None = None
+        if not has_geom_pt and xs is not None and ys is not None:
             xv, yv = xs[i], ys[i]
             if (xv is None) != (yv is None):
                 raise ValueError(f"{label} row {i} must specify both 'x' and 'y' or neither")
-            if xv is not None and yv is not None:
-                pt = Point(xv, yv)
+            has_xy_pt = xv is not None and yv is not None
 
-        if pt is None:
+        if not has_geom_pt and not has_xy_pt:
             if allow_interval and r_val is not None:
                 resolved_reaches.append(r_val)
                 resolved_dists.append(None)
@@ -304,6 +314,23 @@ def _resolve_point_table(
                 f"cannot snap {label} point coordinates onto geographic (degree) reach geometries; "
                 "reproject reaches and points to a metric CRS"
             )
+
+        try:
+            from shapely.geometry import Point
+        except ImportError as exc:
+            raise ImportError(
+                f"snapping {label} point coordinates requires 'shapely'; install with `pip install venant[geo]`"
+            ) from exc
+
+        if has_geom_pt:
+            assert raw_geoms is not None
+            g = raw_geoms[i]
+            if not isinstance(g, Point) or g.is_empty:
+                raise ValueError(f"{label} row {i} geometry must be a non-empty Point, got {type(g).__name__}")
+            pt = g
+        else:
+            assert xv is not None and yv is not None
+            pt = Point(xv, yv)
 
         if r_val is not None:
             if r_val not in reach_geoms:
@@ -913,6 +940,7 @@ def network_from_hydrography(
         else:
             stg_arr = bed_arr + default_h_f
 
+        q_arr = np.where((stg_arr - bed_arr) > DRY_DEPTH, float(init_qs[i]), 0.0)
         net.add_reach(
             r_name,
             dx=dx_val,
@@ -923,7 +951,7 @@ def network_from_hydrography(
             storage_depth=float(storage_depths[i]),
             storage_slope=float(storage_slopes[i]),
             initial_stage=stg_arr,
-            initial_discharge=float(init_qs[i]) if (stg_arr > bed_arr).all() else 0.0,
+            initial_discharge=q_arr,
             cells=n_c,
         )
 

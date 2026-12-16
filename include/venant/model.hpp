@@ -87,11 +87,5 @@ Case make_network(Index cell_count, std::uint64_t seed, double duration);
 Case make_split_rejoin(Index cell_count, std::uint64_t seed, double duration);
 void verify(const std::filesystem::path& metallib, VerifyTarget target);
 void verify_second_order(const std::filesystem::path& metallib, VerifyTarget target);
-inline void verify(const std::filesystem::path& metallib, bool use_metal) {
-    verify(metallib, use_metal ? VerifyTarget::metal : VerifyTarget::cpu_only);
-}
-inline void verify_second_order(const std::filesystem::path& metallib, bool use_metal) {
-    verify_second_order(metallib, use_metal ? VerifyTarget::metal : VerifyTarget::cpu_only);
-}
 
 } // namespace venant

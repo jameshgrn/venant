@@ -6,12 +6,16 @@ import sys
 from types import SimpleNamespace
 from typing import Any, cast
 
-import geopandas as gpd
-import venant
 import numpy as np
-import pandas as pd
 import pytest
-from shapely.geometry import LineString, Polygon
+
+import venant
+
+pytestmark = pytest.mark.benchmark
+pytest.importorskip("matplotlib")
+gpd = pytest.importorskip("geopandas")
+pd = pytest.importorskip("pandas")
+from shapely.geometry import LineString, Polygon  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:

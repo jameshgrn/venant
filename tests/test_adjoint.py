@@ -92,7 +92,14 @@ def test_dry_area_projection_and_invalid_inputs() -> None:
 
 
 @pytest.mark.parametrize("scheme", ["first", "second"])
-@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("metal", marks=pytest.mark.metal),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("cuda-fp64", marks=pytest.mark.cuda),
+    ],
+)
 def test_device_pullback(backend: venant.Backend, scheme: venant.Scheme) -> None:
     net = _net()
     weights = np.array([[1.0], [0.4], [-0.3], [1.1]])
@@ -133,7 +140,15 @@ def test_recording_uses_original_inputs_across_loss_callback() -> None:
     np.testing.assert_allclose(got.d_source_scale, ref.d_source_scale)
 
 
-@pytest.mark.parametrize("backend", ["cpu", "metal", "cuda", "cuda-fp64"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param("metal", marks=pytest.mark.metal),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("cuda-fp64", marks=pytest.mark.cuda),
+    ],
+)
 def test_ensemble_vjp(backend: venant.Backend) -> None:
     short = venant.Network()
     short.add_reach("s", dx=80, cells=4, bed=0, width=9, initial_stage=2)
@@ -193,7 +208,14 @@ def test_ensemble_vjp_validation() -> None:
             venant.ensemble_vjp([_net(), _net()], duration=1, sample_interval=1, cotangent_stage=bad)
 
 
-@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("metal", marks=pytest.mark.metal),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("cuda-fp64", marks=pytest.mark.cuda),
+    ],
+)
 def test_nested_device_recording_retains_multiple_windows(backend: venant.Backend) -> None:
     net = _net()
     weights = np.ones((4, 1))
@@ -215,7 +237,14 @@ def test_nested_device_recording_retains_multiple_windows(backend: venant.Backen
     np.testing.assert_array_equal(got.d_boundary_samples, ref.d_boundary_samples)
 
 
-@pytest.mark.parametrize("backend", ["metal", "cuda", "cuda-fp64"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("metal", marks=pytest.mark.metal),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+        pytest.param("cuda-fp64", marks=pytest.mark.cuda),
+    ],
+)
 def test_host_checkpoint_fallback_paging(backend: venant.Backend, monkeypatch: pytest.MonkeyPatch) -> None:
     net = _net()
     weights = np.ones((4, 1))
@@ -233,6 +262,7 @@ def test_host_checkpoint_fallback_paging(backend: venant.Backend, monkeypatch: p
     np.testing.assert_allclose(paged.d_manning, ref.d_manning, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.cuda
 def test_cuda_cross_device_and_cross_thread_pullback() -> None:
     import ctypes
     import threading
@@ -323,3 +353,144 @@ def test_dual_gpu_shard_bucketing_separates_divergent_courant_rates() -> None:
     assert sorted(order) == [0, 1, 2, 3]
     assert set(order[:cut]) == {1, 3}
     assert set(order[cut:]) == {0, 2}
+
+
+def test_cpu_fp32_adjoint_rejected() -> None:
+    net = _net()
+    with pytest.raises(ValueError, match="cpu-fp32"):
+        net.vjp(duration=10, sample_interval=10, backend="cpu-fp32", cotangent_stage=np.ones((2, 1)))
+    with pytest.raises(ValueError, match="cpu-fp32"):
+        venant.ensemble_vjp(
+            [net, net],
+            duration=10,
+            sample_interval=10,
+            backend="cpu-fp32",
+            cotangent_stage=[np.ones((2, 1)), np.ones((2, 1))],
+        )
+
+
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("metal", marks=pytest.mark.metal)])
+def test_pool_junction_ift_gradient_matches_fd(backend: venant.Backend) -> None:
+    # Supercritical upstream inflow (Fr > 1) forces pool_junction; verify IFT pullback matches FD on bed and width.
+    net = venant.Network()
+    net.add_reach("up", cells=4, dx=30.0, bed=0.5, width=10.0, manning=0.02, initial_stage=1.5, initial_discharge=45.0)
+    net.add_reach("trib", cells=4, dx=30.0, bed=0.5, width=8.0, manning=0.02, initial_stage=1.7, initial_discharge=10.0)
+    net.add_reach("dn", cells=4, dx=30.0, bed=0.0, width=14.0, manning=0.02, initial_stage=2.0, initial_discharge=55.0)
+    net.add_junction("up", "right", "trib", "right", "dn", "left")
+    net.add_pulse_boundary("up", "left", "discharge", base=45.0)
+    net.add_pulse_boundary("trib", "left", "discharge", base=10.0)
+    net.add_pulse_boundary("dn", "right", "stage", base=2.0)
+    net.add_gauge("g_dn", "dn", 45.0)
+
+    try:
+        ref = net.solve(duration=30.0, sample_interval=15.0, backend=backend, scheme="first")
+        cot = np.ones_like(ref.stage)
+        vjp = net.vjp(duration=30.0, sample_interval=15.0, backend=backend, scheme="first", cotangent_stage=cot)
+    except RuntimeError as exc:
+        if "unavailable" in str(exc) or "no Metal device" in str(exc):
+            pytest.skip(str(exc))
+        raise
+    case = net.to_case()
+    eps = 1e-5
+    tol_abs = 1e-4 if backend == "cpu" else 2e-3
+    tol_rel = 1e-3 if backend == "cpu" else 5e-3
+    for name, col in (("bed", "bed"), ("width", "width")):
+        v = np.zeros(len(case.cells))
+        v[3] = 1.0  # upstream supercritical junction cell
+        v[7] = 0.5  # tributary junction cell
+        v[8] = -0.7  # downstream junction cell
+        x0 = case.cells[col].copy()
+        case.cells[col] = x0 + eps * v
+        lp = float(np.sum(venant.solve(case, duration=30.0, sample_interval=15.0, backend="cpu", scheme="first").stage))
+        case.cells[col] = x0 - eps * v
+        lm = float(np.sum(venant.solve(case, duration=30.0, sample_interval=15.0, backend="cpu", scheme="first").stage))
+        case.cells[col] = x0
+        fd = (lp - lm) / (2.0 * eps)
+        assert getattr(vjp, "d_" + name) @ v == pytest.approx(fd, abs=tol_abs, rel=tol_rel), name
+
+    # All-dry 3-way junction exercises zero/ill-conditioned dR_dz guard without NaN.
+    dry = venant.Network()
+    dry.add_reach("up", cells=4, dx=30.0, bed=0.5, width=10.0, manning=0.02, initial_stage=0.5, initial_discharge=0.0)
+    dry.add_reach("trib", cells=4, dx=30.0, bed=0.5, width=8.0, manning=0.02, initial_stage=0.5, initial_discharge=0.0)
+    dry.add_reach("dn", cells=4, dx=30.0, bed=0.0, width=14.0, manning=0.02, initial_stage=0.0, initial_discharge=0.0)
+    dry.add_junction("up", "right", "trib", "right", "dn", "left")
+    dry.add_wall("up", "left")
+    dry.add_wall("trib", "left")
+    dry.add_wall("dn", "right")
+    dry.add_gauge("g_dn", "dn", 45.0)
+    dry_vjp = dry.vjp(
+        duration=15.0, sample_interval=15.0, backend=backend, scheme="first", cotangent_stage=np.ones((2, 1))
+    )
+    assert np.isfinite(dry_vjp.d_bed).all()
+    assert np.isfinite(dry_vjp.d_width).all()
+
+
+def test_right_hand_d_storage_slope_at_zero_and_q0_zero_imex_continuity() -> None:
+    net = venant.Network()
+    x = np.arange(8, dtype=np.float64)
+    net.add_reach(
+        "r",
+        dx=35.0,
+        bed=0.02 * x,
+        width=12.0 + 0.3 * x,
+        side_slope=0.5,
+        manning=0.03,
+        storage_depth=1.0,
+        storage_slope=0.0,
+        initial_stage=2.5 + 0.01 * x + 0.002 * x**2,
+        initial_discharge=0.0,
+    )
+    net.add_wall("r", "left")
+    net.add_wall("r", "right")
+    net.add_gauge("mid", "r", 122.5)
+
+    ref = net.solve(duration=60.0, sample_interval=30.0, backend="cpu", scheme="second")
+    cot = np.ones_like(ref.stage)
+    vjp = net.vjp(duration=60.0, sample_interval=30.0, backend="cpu", scheme="second", cotangent_stage=cot)
+    case = net.to_case()
+
+    # Right-hand forward FD for storage_slope at 0+ when h > storage_depth.
+    eps = 1e-6
+    v_ss = np.ones(len(case.cells))
+    base_loss = float(np.sum(ref.stage))
+    case.cells["storage_slope"] = eps * v_ss
+    plus_loss = float(
+        np.sum(venant.solve(case, duration=60.0, sample_interval=30.0, backend="cpu", scheme="second").stage)
+    )
+    case.cells["storage_slope"] = 0.0
+    fd_ss = (plus_loss - base_loss) / eps
+    assert vjp.d_storage_slope @ v_ss == pytest.approx(fd_ss, abs=1e-5, rel=2e-3)
+
+    # Central FD for initial_discharge at Q0 = 0 verifies imex_stage1 theta continuity
+    # without confounding on the t=0 velocity limiter cone at (l, r) = (0, 0).
+    eps_q = 1e-6
+    v_q = np.where(np.arange(len(case.cells)) % 2 == 0, 1.0, -1.0)
+    case.initial["discharge"] = eps_q * v_q
+    lp = float(np.sum(venant.solve(case, duration=60.0, sample_interval=30.0, backend="cpu", scheme="second").stage))
+    case.initial["discharge"] = -eps_q * v_q
+    lm = float(np.sum(venant.solve(case, duration=60.0, sample_interval=30.0, backend="cpu", scheme="second").stage))
+    case.initial["discharge"] = 0.0
+    fd_q = (lp - lm) / (2.0 * eps_q)
+    assert vjp.d_initial_discharge @ v_q == pytest.approx(fd_q, abs=1e-6, rel=1e-4)
+
+
+def test_fp32_hydraulic_slope_shallow_long_reach_no_nan() -> None:
+    # dx=1e4 and d(stage)=1e-8 yield slopes ~1e-12, where unscaled (l^2 + r^2)^2 ~ 1e-48 underflows FP32 to 0.
+    net = venant.Network()
+    x = np.arange(16, dtype=np.float64)
+    net.add_reach(
+        "shallow",
+        dx=1.0e4,
+        bed=0.0,
+        width=20.0,
+        manning=0.03,
+        initial_stage=1e-3 + 1e-8 * x,
+        initial_discharge=0.0,
+    )
+    net.add_wall("shallow", "left")
+    net.add_wall("shallow", "right")
+    net.add_gauge("mid", "shallow", 8.0e4)
+    res = net.solve(duration=60.0, sample_interval=30.0, backend="cpu-fp32", scheme="second")
+    assert np.isfinite(res.stage).all()
+    assert np.isfinite(res.final_area).all()
+    assert np.isfinite(res.final_discharge).all()

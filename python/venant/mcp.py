@@ -7,7 +7,9 @@ import json
 import sys
 from typing import TYPE_CHECKING, Any, TextIO, cast
 
+from . import __version__
 from ._bundle import load_network, schema_spec
+from ._core import VALID_BACKENDS
 from .cli import _inspect_payload, _json_safe, _solve_payload, _warm_start_payload
 
 if TYPE_CHECKING:
@@ -15,7 +17,7 @@ if TYPE_CHECKING:
     from ._core import Backend, Scheme
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "venant", "version": "0.1.0"}
+SERVER_INFO = {"name": "venant", "version": __version__}
 
 _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -39,7 +41,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "tables": {
                     "type": "object",
-                    "description": "Inline Network.from_tables() dict (cells, plus optional reaches/junctions/boundaries/boundary_series/gauges).",
+                    "description": (
+                        "Inline Network.from_tables() dict (cells, plus optional reaches/links/junctions/"
+                        "boundaries/boundary_series/sources/source_series/gauges/epoch)."
+                    ),
                 },
                 "duration": {
                     "type": "number",
@@ -85,7 +90,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "tables": {
                     "type": "object",
-                    "description": "Inline Network.from_tables() dict (cells, plus optional reaches/junctions/boundaries/boundary_series/gauges).",
+                    "description": (
+                        "Inline Network.from_tables() dict (cells, plus optional reaches/links/junctions/"
+                        "boundaries/boundary_series/sources/source_series/gauges/epoch)."
+                    ),
                 },
                 "duration": {
                     "type": "number",
@@ -97,7 +105,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "backend": {
                     "type": "string",
-                    "enum": ["auto", "metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32"],
+                    "enum": list(VALID_BACKENDS),
                     "default": "auto",
                     "description": "Solver backend ('auto' selects CPU on small meshes and CUDA/Metal at scale).",
                 },
@@ -182,7 +190,20 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
-_ALLOWED_TABLE_KEYS = frozenset({"cells", "reaches", "junctions", "boundaries", "boundary_series", "gauges"})
+_ALLOWED_TABLE_KEYS = frozenset(
+    {
+        "cells",
+        "reaches",
+        "links",
+        "junctions",
+        "boundaries",
+        "boundary_series",
+        "sources",
+        "source_series",
+        "gauges",
+        "epoch",
+    }
+)
 
 
 def _normalize_table_arg(table: Any, label: str) -> Any:
@@ -228,14 +249,18 @@ def _network_from_args(args: Mapping[str, Any]) -> Network:
     if "cells" not in tables:
         raise ValueError("'tables' must contain a 'cells' table")
 
-    normalized = {k: _normalize_table_arg(v, k) for k, v in tables.items() if v is not None}
+    normalized = {k: (v if k == "epoch" else _normalize_table_arg(v, k)) for k, v in tables.items() if v is not None}
     return Network.from_tables(
         normalized["cells"],
         reaches=normalized.get("reaches"),
+        links=normalized.get("links"),
         junctions=normalized.get("junctions"),
         boundaries=normalized.get("boundaries"),
         boundary_series=normalized.get("boundary_series"),
+        sources=normalized.get("sources"),
+        source_series=normalized.get("source_series"),
         gauges=normalized.get("gauges"),
+        epoch=normalized.get("epoch"),
     )
 
 

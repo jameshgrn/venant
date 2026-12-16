@@ -37,7 +37,7 @@ BACKENDS: dict[str, int] = {
     "cuda-fp64": 4,
 }
 VALID_BACKENDS: tuple[str, ...] = ("auto", "metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32")
-AUTO_METAL_MIN_CELLS: dict[str, int] = {
+AUTO_GPU_MIN_CELLS: dict[str, int] = {
     "first": 1024,
     "second": 640,
 }
@@ -50,7 +50,7 @@ Backend = Literal["auto", "metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32"]
 ConcreteBackend = Literal["metal", "cuda", "cuda-fp64", "cpu", "cpu-fp32"]
 Scheme = Literal["first", "second"]
 
-_METAL_DEVICE_UNAVAILABLE = False
+_METAL_DEVICE_AVAILABLE: bool | None = None
 _CUDA_DEVICE_AVAILABLE: bool | None = None
 
 CELL_DTYPE = np.dtype(
@@ -574,6 +574,7 @@ class Result:
 
     @property
     def froude(self) -> np.ndarray:
+        """Active-channel Froude number `|u| / sqrt(g * A_conv / B_conv)`."""
         h = self.depth
         a_conv = self.conveyance_area
         width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
@@ -617,6 +618,18 @@ class Result:
         return result_to_xarray(self)
 
 
+def _metal_available() -> bool:
+    global _METAL_DEVICE_AVAILABLE
+    if _METAL_DEVICE_AVAILABLE is not None:
+        return _METAL_DEVICE_AVAILABLE
+    try:
+        lib = _get_library()
+        _METAL_DEVICE_AVAILABLE = bool(lib.venant_backend_available(BACKENDS["metal"]))
+    except OSError:
+        return False
+    return _METAL_DEVICE_AVAILABLE
+
+
 def _cuda_available() -> bool:
     global _CUDA_DEVICE_AVAILABLE
     if _CUDA_DEVICE_AVAILABLE is not None:
@@ -624,8 +637,8 @@ def _cuda_available() -> bool:
     try:
         lib = _get_library()
         _CUDA_DEVICE_AVAILABLE = bool(lib.venant_backend_available(BACKENDS["cuda"]))
-    except Exception:
-        _CUDA_DEVICE_AVAILABLE = False
+    except OSError:
+        return False
     return _CUDA_DEVICE_AVAILABLE
 
 
@@ -653,11 +666,14 @@ def resolve_backend(
         return "cpu"
     if backend == "cpu-fp32":
         return "cpu-fp32"
-    if cell_count < AUTO_METAL_MIN_CELLS[scheme]:
+    if cell_count < AUTO_GPU_MIN_CELLS[scheme]:
         return "cpu"
     if _cuda_available():
         return "cuda"
-    if _METAL_DEVICE_UNAVAILABLE or _resolve_metallib_path(metallib) is None:
+    if not _metal_available():
+        return "cpu"
+    resolved_metallib = _resolve_metallib_path(metallib)
+    if resolved_metallib is None or not Path(resolved_metallib.decode("utf-8")).is_file():
         return "cpu"
     return "metal"
 
@@ -678,7 +694,6 @@ def solve(
     _trajectory: ctypes.c_void_p | None = None,
 ) -> Result:
     """Solve a prepared `Case` in memory via `libvenant_c`."""
-    global _METAL_DEVICE_UNAVAILABLE
     # Project small signed perturbations about an exactly dry state before
     # validation and volume accounting. Never modify the caller's case.
     if len(case.initial) == len(case.cells) and np.any(case.initial["area"] < 0):
@@ -743,27 +758,6 @@ def solve(
         err_buf,
         _ERR_BUF_CAP,
     )
-    if (
-        status == 2
-        and backend == "auto"
-        and effective_backend == "metal"
-        and err_buf.value.decode("utf-8", errors="replace").strip()
-        in ("no Metal device available", "Metal backend is unavailable in this build")
-    ):
-        _METAL_DEVICE_UNAVAILABLE = True
-        options.backend = BACKENDS["cpu"]
-        status = dispatch(
-            *extra,
-            ctypes.byref(case_view),
-            ctypes.byref(options),
-            _data_ptr(samples_buf),
-            sample_cap,
-            _data_ptr(final_buf),
-            cell_count,
-            ctypes.byref(stats),
-            err_buf,
-            _ERR_BUF_CAP,
-        )
     _check_status(status, err_buf)
 
     samples_2d = samples_buf.reshape((time_count, gauge_count))

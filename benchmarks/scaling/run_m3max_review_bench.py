@@ -251,7 +251,9 @@ def run_m3_ensemble_bandwidth(sac_bundle: Path, miss_bundle: Path, cpu_threads: 
     return rows
 
 
-def run_m3_lisflood_differential_loop(lisflood_bin: Path, venant_ritter_bin: Path, cpu_threads: int) -> list[dict[str, Any]]:
+def run_m3_lisflood_differential_loop(
+    lisflood_bin: Path, venant_ritter_bin: Path, cpu_threads: int
+) -> list[dict[str, Any]]:
     """Measure both full CLI wall time and pure 480-step solver loop time (wall_480 - wall_1) for LISFLOOD-FP 8.3 Metal FV1."""
     rows: list[dict[str, Any]] = []
     ny = 4
@@ -379,7 +381,9 @@ def run_m3_lisflood_differential_loop(lisflood_bin: Path, venant_ritter_bin: Pat
                     if h_scheme == "second":
                         cmd.append("--adaptive")
                     t0 = time.perf_counter()
-                    proc_h = subprocess.run(cmd, cwd=fix_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+                    proc_h = subprocess.run(
+                        cmd, cwd=fix_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True
+                    )
                     walls_h.append(time.perf_counter() - t0)
                     m_re = re.search(r"solver_seconds=(\S+)\s+gpu_seconds=(\S+)\s+steps=(\d+)", proc_h.stdout)
                     assert m_re is not None
@@ -409,7 +413,10 @@ def run_m3_lisflood_differential_loop(lisflood_bin: Path, venant_ritter_bin: Pat
                         **err_h,
                     }
                 )
-                print(f"[M3 venant]    NX={nx:5d} {h_tag:24s} cli={med_wh:.4f}s solver={med_sh:.5f}s gpu={med_gh:.5f}s", flush=True)
+                print(
+                    f"[M3 venant]    NX={nx:5d} {h_tag:24s} cli={med_wh:.4f}s solver={med_sh:.5f}s gpu={med_gh:.5f}s",
+                    flush=True,
+                )
     return rows
 
 

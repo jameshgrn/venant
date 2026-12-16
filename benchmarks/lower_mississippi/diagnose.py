@@ -13,8 +13,13 @@ from survey import project
 
 
 PHASES = {"early": ("2025-04-01", "2025-04-08"), "crest": ("2025-04-28", "2025-05-05")}
-BANDS = {"upper": (90., 120.), "above_east_outlets": (40., 58.), "delta": (5., 15.),
-         "southwest_inland": (-7., -2.), "southwest_near_gulf": (-27., -20.)}
+BANDS = {
+    "upper": (90.0, 120.0),
+    "above_east_outlets": (40.0, 58.0),
+    "delta": (5.0, 15.0),
+    "southwest_inland": (-7.0, -2.0),
+    "southwest_near_gulf": (-27.0, -20.0),
+}
 G = 9.80665
 
 
@@ -59,9 +64,11 @@ def phase_metrics(dates, river_km, speed, survey_speed, depth):
         for name, (lo, hi) in BANDS.items():
             where = (river_km >= lo) & (river_km <= hi)
             band = np.ix_(include, where)
-            by_band[name] = {"modeled_velocity_m_s": float(np.median(speed[band])),
-                             "survey_area_velocity_m_s": float(np.median(survey_speed[band])),
-                             "modeled_hydraulic_depth_m": float(np.median(depth[band]))}
+            by_band[name] = {
+                "modeled_velocity_m_s": float(np.median(speed[band])),
+                "survey_area_velocity_m_s": float(np.median(survey_speed[band])),
+                "modeled_hydraulic_depth_m": float(np.median(depth[band])),
+            }
         metrics[phase] = by_band
     return metrics
 
@@ -85,10 +92,14 @@ def gauge_metrics(inputs, out, case, dates, chainage, stage, q):
         validation = combined.date.between("2025-04-01", "2025-05-24")
         heldout = combined[validation]
         error = (heldout.model_stage_m - heldout.stage_m_navd88).dropna()
-        report = {"gauge": gauge, "stage_samples": len(error), "stage_rmse_m": float(np.sqrt(np.mean(error**2))),
-                  "stage_bias_m": float(error.mean()),
-                  "modeled_max_stage_m": float(heldout.model_stage_m.max()),
-                  "observed_max_stage_m": float(heldout.stage_m_navd88.max())}
+        report = {
+            "gauge": gauge,
+            "stage_samples": len(error),
+            "stage_rmse_m": float(np.sqrt(np.mean(error**2))),
+            "stage_bias_m": float(error.mean()),
+            "modeled_max_stage_m": float(heldout.model_stage_m.max()),
+            "observed_max_stage_m": float(heldout.stage_m_navd88.max()),
+        }
         if gauge == "belle_chasse":
             error = (heldout.model_q_m3_s - heldout.discharge_m3_s).dropna()
             report["q_rmse_m3_s"] = float(np.sqrt(np.mean(error**2)))
@@ -101,8 +112,7 @@ def gauge_metrics(inputs, out, case, dates, chainage, stage, q):
     pilot = json.loads((inputs / "pilot_hourly.json").read_text())
     obs = pd.DataFrame(pilot["data"])
     obs["observed_stage_m"] = pd.to_numeric(obs.v, errors="coerce")
-    obs["date"] = (pd.to_datetime(obs.t, utc=True).dt.tz_convert("America/Chicago")
-                   .dt.tz_localize(None).dt.normalize())
+    obs["date"] = pd.to_datetime(obs.t, utc=True).dt.tz_convert("America/Chicago").dt.tz_localize(None).dt.normalize()
     mean = obs.groupby("date", as_index=False).observed_stage_m.mean()
     with np.load(inputs / "transects.npz") as sampled:
         xy = sampled["xy"][:, sampled["xy"].shape[1] // 2]
@@ -110,9 +120,9 @@ def gauge_metrics(inputs, out, case, dates, chainage, stage, q):
         gauge = Point(project([(float(pilot["metadata"]["lon"]), float(pilot["metadata"]["lat"]))])[0])
         offset = route.distance(gauge)
         location = route.project(gauge)
-        d = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+        d = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
         location = np.interp(location, d, sampled["chainage"])
-    if offset > 1500.:
+    if offset > 1500.0:
         raise ValueError(f"Pilottown is {offset:.0f} m from the model route")
     pilot_series = daily_model(dates, chainage, stage, q, location).merge(mean, on="date", validate="one_to_one")
     for c in ("model_stage_m", "observed_stage_m"):
@@ -121,9 +131,15 @@ def gauge_metrics(inputs, out, case, dates, chainage, stage, q):
     pilot_series.to_csv(out / "pilottown_comparison.csv", index=False)
     ev = pilot_series.date.between("2025-04-01", "2025-05-24")
     err = pilot_series.loc[ev, "model_stage_m_anomaly"] - pilot_series.loc[ev, "observed_stage_m_anomaly"]
-    checks.append({"gauge": "pilottown", "chainage_m": location, "route_offset_m": offset,
-                   "stage_change_rmse_m": float(np.sqrt(np.mean(err**2))),
-                   "stage_change_bias_m": float(err.mean())})
+    checks.append(
+        {
+            "gauge": "pilottown",
+            "chainage_m": location,
+            "route_offset_m": offset,
+            "stage_change_rmse_m": float(np.sqrt(np.mean(err**2))),
+            "stage_change_bias_m": float(err.mean()),
+        }
+    )
     return checks
 
 
@@ -140,23 +156,36 @@ def diagnose(inputs, out):
     survey_u = speed_crosscheck(inputs, s, stage, q, case["base_manning"])
     survey = pd.read_csv(out / "survey_profile.csv")
     survey_r = (survey.chainage_m - case["stations_m_from_sea"]["head_of_passes"]) / 1000
-    fit_reach = (r >= 40.) & (r <= 120.)
-    bed_reach = survey_r.between(40., 120.)
+    fit_reach = (r >= 40.0) & (r <= 120.0)
+    bed_reach = survey_r.between(40.0, 120.0)
     slopes = {"survey_thalweg": float(np.polyfit(survey_r[bed_reach], survey.survey_thalweg_m[bed_reach], 1)[0])}
     for phase, limits in PHASES.items():
         median = np.median(stage[window(dates, limits)], axis=0)
         slopes[phase + "_water_surface"] = float(np.polyfit(r[fit_reach], median[fit_reach], 1)[0])
-    metrics = {"phases": phase_metrics(dates, r, u, survey_u, depth),
-               "band_limits_km_above_head_of_passes": BANDS,
-               "slopes_40_to_120_km_above_hop_m_per_km": slopes,
-               "max_sampled_froude": float(np.max(np.abs(u) / np.sqrt(G * depth))),
-               "gauge_checks": gauge_metrics(inputs, out, case, dates, s, stage, q)}
+    metrics = {
+        "phases": phase_metrics(dates, r, u, survey_u, depth),
+        "band_limits_km_above_head_of_passes": BANDS,
+        "slopes_40_to_120_km_above_hop_m_per_km": slopes,
+        "max_sampled_froude": float(np.max(np.abs(u) / np.sqrt(G * depth))),
+        "gauge_checks": gauge_metrics(inputs, out, case, dates, s, stage, q),
+    }
     (out / "diagnostics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    np.savez_compressed(out / "plot_data.npz", river_km=r, stage=stage, q=q, velocity=u,
-                        survey_area_velocity=survey_u, dates=dates.to_numpy())
+    np.savez_compressed(
+        out / "plot_data.npz",
+        river_km=r,
+        stage=stage,
+        q=q,
+        velocity=u,
+        survey_area_velocity=survey_u,
+        dates=dates.to_numpy(),
+    )
     for phase, bands in metrics["phases"].items():
-        print(phase, {k: round(v["modeled_velocity_m_s"], 3) for k, v in bands.items()},
-              "survey area", {k: round(v["survey_area_velocity_m_s"], 3) for k, v in bands.items()})
+        print(
+            phase,
+            {k: round(v["modeled_velocity_m_s"], 3) for k, v in bands.items()},
+            "survey area",
+            {k: round(v["survey_area_velocity_m_s"], 3) for k, v in bands.items()},
+        )
     for gauge in metrics["gauge_checks"]:
         print(gauge)
 

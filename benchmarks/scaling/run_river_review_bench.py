@@ -312,7 +312,9 @@ def _write_sprnt_spt(path: Path, dx: float, dt_s: float, roughness: float = 0.03
             lines.append(f"def node id=r{reach}n{i} sR={slope:.15g} n={roughness:.15g} zR={bed:.15g} hR=0")
             lines.append(f" def trapezoidal bottomwidth={w:.15g} slope={side:.15g} end\nend")
             if i > 0:
-                lines.append(f"def segment up=r{reach}n{i-1} down=r{reach}n{i} length={x - positions[i-1]:.15g} end")
+                lines.append(
+                    f"def segment up=r{reach}n{i - 1} down=r{reach}n{i} length={x - positions[i - 1]:.15g} end"
+                )
     last = len(positions) - 1
     lines.append(f"def junction up1=r0n{last} up2=r1n{last} down=r2n0 coeff1=0.5 coeff2=0.5 end")
 
@@ -393,12 +395,13 @@ def run_sprnt_native_and_pareto(
 ) -> dict[str, Any]:
     # 1. Fine-grid 81x (N = 9,720 cells) FP64 reference hydrograph at the 4 fixed gauges every minute
     ref_net = _build_sprnt_matched_network(81)
-    ref_res = ref_net.solve(duration=3600.0, sample_interval=60.0, backend="cpu", scheme="second", cpu_threads=cpu_threads)
+    ref_res = ref_net.solve(
+        duration=3600.0, sample_interval=60.0, backend="cpu", scheme="second", cpu_threads=cpu_threads
+    )
     ref_df = ref_res.to_dataframe()
     gauge_order = ("g_t1", "g_t2", "g_main_mid", "g_main_out")
     ref_stage = {
-        g: ref_df[ref_df["gauge"] == g].sort_values("time_s")["stage_m"].to_numpy(dtype=np.float64)
-        for g in gauge_order
+        g: ref_df[ref_df["gauge"] == g].sort_values("time_s")["stage_m"].to_numpy(dtype=np.float64) for g in gauge_order
     }
     ref_q = {
         g: ref_df[ref_df["gauge"] == g].sort_values("time_s")["discharge_m3_s"].to_numpy(dtype=np.float64)
@@ -419,7 +422,11 @@ def run_sprnt_native_and_pareto(
             net = _build_sprnt_matched_network(factor)
 
             # venant single-run & 64-ens (cuda, cpu_packed, cpu_indep_32p)
-            for b_label, b_arg, thr in (("hydro_cuda", "cuda", 0), ("hydro_cpu_32t", "cpu", cpu_threads), ("hydro_cpu_1t", "cpu", 1)):
+            for b_label, b_arg, thr in (
+                ("hydro_cuda", "cuda", 0),
+                ("hydro_cpu_32t", "cpu", cpu_threads),
+                ("hydro_cpu_1t", "cpu", 1),
+            ):
                 b_cast: Backend = "cuda" if b_arg == "cuda" else "cpu"
                 net.solve(duration=3600.0, sample_interval=60.0, backend=b_cast, scheme="second", cpu_threads=thr)
                 ws: list[float] = []
@@ -427,7 +434,9 @@ def run_sprnt_native_and_pareto(
                 r_last = None
                 for _ in range(5):
                     t0 = time.perf_counter()
-                    r_last = net.solve(duration=3600.0, sample_interval=60.0, backend=b_cast, scheme="second", cpu_threads=thr)
+                    r_last = net.solve(
+                        duration=3600.0, sample_interval=60.0, backend=b_cast, scheme="second", cpu_threads=thr
+                    )
                     ws.append(time.perf_counter() - t0)
                     steps = int(r_last.steps)
                 med_w, iqr_w = _med_iqr(ws)
@@ -461,13 +470,25 @@ def run_sprnt_native_and_pareto(
             scales64 = np.linspace(0.85, 1.15, 64).tolist()
             for e_label, b_arg in (("hydro_cuda_ens64", "cuda"), ("hydro_cpu_32t_packed_ens64", "cpu")):
                 b_cast = "cuda" if b_arg == "cuda" else "cpu"
-                venant.sweep_ensemble(net, {"manning_scale": scales64}, duration=3600.0, sample_interval=60.0, backend=b_cast, scheme="second")
+                venant.sweep_ensemble(
+                    net,
+                    {"manning_scale": scales64},
+                    duration=3600.0,
+                    sample_interval=60.0,
+                    backend=b_cast,
+                    scheme="second",
+                )
                 ws = []
                 steps = 0
                 for _ in range(5):
                     t0 = time.perf_counter()
                     e_res = venant.sweep_ensemble(
-                        net, {"manning_scale": scales64}, duration=3600.0, sample_interval=60.0, backend=b_cast, scheme="second"
+                        net,
+                        {"manning_scale": scales64},
+                        duration=3600.0,
+                        sample_interval=60.0,
+                        backend=b_cast,
+                        scheme="second",
                     )
                     ws.append(time.perf_counter() - t0)
                     steps = int(e_res.steps)
@@ -519,7 +540,15 @@ def run_sprnt_native_and_pareto(
                 s_sims: list[float] = []
                 for rep in range(5 if factor <= 9 else 3):
                     out = _run_one_sprnt_job(
-                        (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / f"s1_f{factor}_{dt_tag}_r{rep}"), dx, dt_val, 0.03, False)
+                        (
+                            str(sprnt_bin),
+                            str(sprnt_lib_dir),
+                            str(tmp_p / f"s1_f{factor}_{dt_tag}_r{rep}"),
+                            dx,
+                            dt_val,
+                            0.03,
+                            False,
+                        )
                     )
                     s_walls.append(out["wall_s"])
                     s_sims.append(out["internal_sim_s"])
@@ -615,7 +644,15 @@ def run_sprnt_native_and_pareto(
 
             for dt_val in dt_list:
                 acc_out = _run_one_sprnt_job(
-                    (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / f"pareto_f{factor}_dt{dt_val:.2f}"), dx, dt_val, 0.03, True)
+                    (
+                        str(sprnt_bin),
+                        str(sprnt_lib_dir),
+                        str(tmp_p / f"pareto_f{factor}_dt{dt_val:.2f}"),
+                        dx,
+                        dt_val,
+                        0.03,
+                        True,
+                    )
                 )
                 sprnt_samples: dict[tuple[str, float], tuple[float, float]] = {}
                 gz_p = Path(acc_out["output_gz"])
@@ -650,7 +687,15 @@ def run_sprnt_native_and_pareto(
                 # Time single-run (no 1-min gzip bloat) & 32-process parallel 64-run
                 t_1_list = [
                     _run_one_sprnt_job(
-                        (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / f"pt1_f{factor}_dt{dt_val:.2f}_r{r}"), dx, dt_val, 0.03, False)
+                        (
+                            str(sprnt_bin),
+                            str(sprnt_lib_dir),
+                            str(tmp_p / f"pt1_f{factor}_dt{dt_val:.2f}_r{r}"),
+                            dx,
+                            dt_val,
+                            0.03,
+                            False,
+                        )
                     )
                     for r in range(3)
                 ]
@@ -658,7 +703,15 @@ def run_sprnt_native_and_pareto(
                 med_1sim, _ = _med_iqr([x["internal_sim_s"] for x in t_1_list])
 
                 p_tasks = [
-                    (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / f"pt64_f{factor}_dt{dt_val:.2f}_m{mi}"), dx, dt_val, 0.03 * float(sc), False)
+                    (
+                        str(sprnt_bin),
+                        str(sprnt_lib_dir),
+                        str(tmp_p / f"pt64_f{factor}_dt{dt_val:.2f}_m{mi}"),
+                        dx,
+                        dt_val,
+                        0.03 * float(sc),
+                        False,
+                    )
                     for mi, sc in enumerate(scales64)
                 ]
                 with ProcessPoolExecutor(max_workers=cpu_threads) as pool:
@@ -820,7 +873,9 @@ def run_lisflood_l40s(
                     if h_scheme == "second":
                         cmd.append("--adaptive")
                     t0 = time.perf_counter()
-                    proc_h = subprocess.run(cmd, cwd=fix_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+                    proc_h = subprocess.run(
+                        cmd, cwd=fix_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True
+                    )
                     walls_h.append(time.perf_counter() - t0)
                     m_re = re.search(r"solver_seconds=(\S+)\s+gpu_seconds=(\S+)\s+steps=(\d+)", proc_h.stdout)
                     if m_re is None:
@@ -857,7 +912,10 @@ def run_lisflood_l40s(
 
 def run_cuda_field_precision(sac_bundle: Path, will_bundle: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for name, b_path, dur_s in (("sacramento_nhd_16d", sac_bundle, 16 * 86400.0), ("willamette_16d", will_bundle, 16 * 86400.0)):
+    for name, b_path, dur_s in (
+        ("sacramento_nhd_16d", sac_bundle, 16 * 86400.0),
+        ("willamette_16d", will_bundle, 16 * 86400.0),
+    ):
         net = venant.Network.load(b_path)
         t0 = time.perf_counter()
         r32 = net.solve(duration=dur_s, sample_interval=900.0, backend="cuda", scheme="second")

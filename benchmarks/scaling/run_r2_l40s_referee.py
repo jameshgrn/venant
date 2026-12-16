@@ -71,7 +71,9 @@ def _write_sprnt_spt(path: Path, dx: float, dt_s: float, roughness: float = 0.03
             lines.append(f"def node id=r{reach}n{i} sR={slope:.15g} n={roughness:.15g} zR={bed:.15g} hR=0")
             lines.append(f" def trapezoidal bottomwidth={w:.15g} slope={side:.15g} end\nend")
             if i > 0:
-                lines.append(f"def segment up=r{reach}n{i-1} down=r{reach}n{i} length={x - positions[i-1]:.15g} end")
+                lines.append(
+                    f"def segment up=r{reach}n{i - 1} down=r{reach}n{i} length={x - positions[i - 1]:.15g} end"
+                )
     last = len(positions) - 1
     lines.append(f"def junction up1=r0n{last} up2=r1n{last} down=r2n0 coeff1=0.5 coeff2=0.5 end")
 
@@ -92,7 +94,7 @@ def _write_sprnt_spt(path: Path, dx: float, dt_s: float, roughness: float = 0.03
 
 
 def _sprnt_gauge_traces_worker(
-    args: tuple[str, str, str, int, float, float]
+    args: tuple[str, str, str, int, float, float],
 ) -> dict[str, tuple[list[float], list[float]]]:
     """Run one SPRNT realization and return {gauge_name: (stage_61, q_61)}."""
     sprnt_bin, lib_dir, work_dir_str, factor, dt_s, roughness = args
@@ -113,7 +115,9 @@ def _sprnt_gauge_traces_worker(
         check=True,
     )
     gauges_coarse = ((0, 20, "g_t1"), (1, 20, "g_t2"), (2, 20, "g_main_mid"), (2, 40, "g_main_out"))
-    wanted_nodes = {f"r{r_idx}n{factor * c_node - (factor - 1) // 2}": g_name for r_idx, c_node, g_name in gauges_coarse}
+    wanted_nodes = {
+        f"r{r_idx}n{factor * c_node - (factor - 1) // 2}": g_name for r_idx, c_node, g_name in gauges_coarse
+    }
     samples: dict[tuple[str, int], tuple[float, float]] = {}
 
     gz_p = wdir / "case.spt.output.dat.gz"
@@ -124,14 +128,20 @@ def _sprnt_gauge_traces_worker(
                 if ln.startswith("r"):
                     parts = ln.split()
                     if parts[0] in wanted_nodes:
-                        samples[wanted_nodes[parts[0]], int(round(float(parts[1])))] = (float(parts[3]), float(parts[2]))
+                        samples[wanted_nodes[parts[0]], int(round(float(parts[1])))] = (
+                            float(parts[3]),
+                            float(parts[2]),
+                        )
     elif dat_p.is_file():
         with dat_p.open("r", encoding="utf-8") as fp:
             for ln in fp:
                 if ln.startswith("r"):
                     parts = ln.split()
                     if parts[0] in wanted_nodes:
-                        samples[wanted_nodes[parts[0]], int(round(float(parts[1])))] = (float(parts[3]), float(parts[2]))
+                        samples[wanted_nodes[parts[0]], int(round(float(parts[1])))] = (
+                            float(parts[3]),
+                            float(parts[2]),
+                        )
     else:
         raise FileNotFoundError(f"Missing SPRNT output in {wdir}")
 
@@ -192,16 +202,30 @@ def run_sprnt_and_hydro_self_convergence_ens64(
     net_h27 = _build_sprnt_matched_network(27)
     net_h81 = _build_sprnt_matched_network(81)
     ens_h27 = venant.sweep_ensemble(
-        net_h27, params64, duration=3600.0, sample_interval=60.0, backend="cpu", scheme="second", cpu_threads=cpu_threads
+        net_h27,
+        params64,
+        duration=3600.0,
+        sample_interval=60.0,
+        backend="cpu",
+        scheme="second",
+        cpu_threads=cpu_threads,
     )
     ens_h81 = venant.sweep_ensemble(
-        net_h81, params64, duration=3600.0, sample_interval=60.0, backend="cpu", scheme="second", cpu_threads=cpu_threads
+        net_h81,
+        params64,
+        duration=3600.0,
+        sample_interval=60.0,
+        backend="cpu",
+        scheme="second",
+        cpu_threads=cpu_threads,
     )
     h_ref27 = _extract_hydro_ens_traces(ens_h27)
     h_ref81 = _extract_hydro_ens_traces(ens_h81)
 
     net_h9 = _build_sprnt_matched_network(9)
-    ens_h9_cuda = venant.sweep_ensemble(net_h9, params64, duration=3600.0, sample_interval=60.0, backend="cuda", scheme="second")
+    ens_h9_cuda = venant.sweep_ensemble(
+        net_h9, params64, duration=3600.0, sample_interval=60.0, backend="cuda", scheme="second"
+    )
     ens_h9_cpu = venant.sweep_ensemble(
         net_h9, params64, duration=3600.0, sample_interval=60.0, backend="cpu", scheme="second", cpu_threads=cpu_threads
     )
@@ -220,7 +244,10 @@ def run_sprnt_and_hydro_self_convergence_ens64(
 
     with tempfile.TemporaryDirectory(prefix="sprnt_selfconv_") as tmp_root:
         tmp_p = Path(tmp_root)
-        print("[Self-Conv] Computing SPRNT 64-member fine self-reference (N=3,240, dt=0.25 s) + nominal N=9,720...", flush=True)
+        print(
+            "[Self-Conv] Computing SPRNT 64-member fine self-reference (N=3,240, dt=0.25 s) + nominal N=9,720...",
+            flush=True,
+        )
         ref27_tasks = [
             (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / f"sref27_m{mi}"), 27, 0.25, 0.03 * float(sc))
             for mi, sc in enumerate(scales64)
@@ -229,13 +256,23 @@ def run_sprnt_and_hydro_self_convergence_ens64(
             s_ref27 = list(pool.map(_sprnt_gauge_traces_worker, ref27_tasks))
 
         # Nominal N=9,720 (dt=0.20 s) vs nominal N=3,240 (dt=0.25 s) in SPRNT
-        s_nom27 = _sprnt_gauge_traces_worker((str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / "snom27"), 27, 0.25, 0.03))
-        s_nom81 = _sprnt_gauge_traces_worker((str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / "snom81"), 81, 0.20, 0.03))
+        s_nom27 = _sprnt_gauge_traces_worker(
+            (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / "snom27"), 27, 0.25, 0.03)
+        )
+        s_nom81 = _sprnt_gauge_traces_worker(
+            (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / "snom81"), 81, 0.20, 0.03)
+        )
         s27_vs_s81_nom = _ensemble_rmse([s_nom27], [s_nom81])
-        print(f"[Self-Conv] SPRNT nominal N=3240 (dt=0.25s) vs SPRNT N=9720 (dt=0.20s): {s27_vs_s81_nom[0]:.4f} mm", flush=True)
+        print(
+            f"[Self-Conv] SPRNT nominal N=3240 (dt=0.25s) vs SPRNT N=9720 (dt=0.20s): {s27_vs_s81_nom[0]:.4f} mm",
+            flush=True,
+        )
 
         cross_code_converged = _ensemble_rmse(s_ref27, h_ref81)
-        print(f"[Self-Conv] Converged 64-ens cross-code offset (SPRNT 3240 vs venant 9720): {cross_code_converged[0]:.3f} mm", flush=True)
+        print(
+            f"[Self-Conv] Converged 64-ens cross-code offset (SPRNT 3240 vs venant 9720): {cross_code_converged[0]:.3f} mm",
+            flush=True,
+        )
 
         dt_list = [60.0 / 45.0, 4.0, 10.0, 15.0, 30.0, 60.0]
         sprnt_pareto_self: list[dict[str, Any]] = []
@@ -248,7 +285,9 @@ def run_sprnt_and_hydro_self_convergence_ens64(
                 s9_tr = list(pool.map(_sprnt_gauge_traces_worker, tasks_dt))
             self_err = _ensemble_rmse(s9_tr, s_ref27)
             cross_err = _ensemble_rmse(s9_tr, h_ref81)
-            nom_tr = _sprnt_gauge_traces_worker((str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / f"snom9_dt{dt_v:.2f}"), 9, dt_v, 0.03))
+            nom_tr = _sprnt_gauge_traces_worker(
+                (str(sprnt_bin), str(sprnt_lib_dir), str(tmp_p / f"snom9_dt{dt_v:.2f}"), 9, dt_v, 0.03)
+            )
             nom_vs_s81 = _ensemble_rmse([nom_tr], [s_nom81])
             row = {
                 "cells": 1080,
@@ -316,16 +355,25 @@ def run_measured_256_sequential_and_warmed_16d(sac_bundle: Path, will_bundle: Pa
     # 1. Direct measurement of 256 sequential M=1 CUDA runs on 6-h Sacramento (zero extrapolation!)
     scales256 = np.linspace(0.85, 1.15, 256).tolist()
     sac_nets_256 = [
-        venant.sweep_ensemble(sac_net, {"manning_scale": [sc]}, duration=1.0, sample_interval=1.0, backend="cpu", scheme="first")
+        venant.sweep_ensemble(
+            sac_net, {"manning_scale": [sc]}, duration=1.0, sample_interval=1.0, backend="cpu", scheme="first"
+        )
         for sc in scales256[:1]
     ]
     _ = sac_nets_256
     # Use sweep_ensemble with M=1 for each of the 256 realizations sequentially vs M=256 packed
-    venant.sweep_ensemble(sac_net, {"manning_scale": [1.0]}, duration=21600.0, sample_interval=900.0, backend="cuda", scheme="second")
+    venant.sweep_ensemble(
+        sac_net, {"manning_scale": [1.0]}, duration=21600.0, sample_interval=900.0, backend="cuda", scheme="second"
+    )
     t0 = time.perf_counter()
     for sc in scales256:
         venant.sweep_ensemble(
-            sac_net, {"manning_scale": [float(sc)]}, duration=21600.0, sample_interval=900.0, backend="cuda", scheme="second"
+            sac_net,
+            {"manning_scale": [float(sc)]},
+            duration=21600.0,
+            sample_interval=900.0,
+            backend="cuda",
+            scheme="second",
         )
     seq256_wall_s = time.perf_counter() - t0
 
@@ -333,7 +381,12 @@ def run_measured_256_sequential_and_warmed_16d(sac_bundle: Path, will_bundle: Pa
     for _ in range(5):
         tp = time.perf_counter()
         venant.sweep_ensemble(
-            sac_net, {"manning_scale": scales256}, duration=21600.0, sample_interval=900.0, backend="cuda", scheme="second"
+            sac_net,
+            {"manning_scale": scales256},
+            duration=21600.0,
+            sample_interval=900.0,
+            backend="cuda",
+            scheme="second",
         )
         packed_walls.append(time.perf_counter() - tp)
     med_packed, iqr_packed = _med_iqr(packed_walls)
@@ -384,7 +437,10 @@ def run_measured_256_sequential_and_warmed_16d(sac_bundle: Path, will_bundle: Pa
             "clock_before_4ens": clk_before_4,
             "clock_after_4ens": clk_after_4,
         }
-        print(f"[Field16d] {name}: 1-run={w1:.2f}s (vol_res={r1.volume_residual:.3e}, clk={clk_after_1}) 4-ens={w4:.2f}s (clk={clk_after_4})", flush=True)
+        print(
+            f"[Field16d] {name}: 1-run={w1:.2f}s (vol_res={r1.volume_residual:.3e}, clk={clk_after_1}) 4-ens={w4:.2f}s (clk={clk_after_4})",
+            flush=True,
+        )
 
     return {
         "sacramento_256_sequential_measured_wall_s": seq256_wall_s,

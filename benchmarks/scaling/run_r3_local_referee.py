@@ -83,7 +83,10 @@ def run_m3_extended_cpu_scaling() -> list[dict[str, Any]]:
                 "modeled_bw_gb_s": {"median": bw_med, "q25": bw_q25, "q75": bw_q75, "iqr": bw_q75 - bw_q25},
             }
             rows.append(row)
-            print(f"[M3 CPU] {scheme:6s} {backend:8s} N={n_cells:7d} wall={q['median']:.4f}s bw={bw_med:.2f} GB/s", flush=True)
+            print(
+                f"[M3 CPU] {scheme:6s} {backend:8s} N={n_cells:7d} wall={q['median']:.4f}s bw={bw_med:.2f} GB/s",
+                flush=True,
+            )
     return rows
 
 
@@ -153,8 +156,8 @@ def run_convective_cost_and_unsteady_wave() -> dict[str, Any]:
 
     _run_fixed_steps(True, 300)
     _run_fixed_steps(False, 300)
-    t_sv = [ _run_fixed_steps(True, 3000) for _ in range(5) ]
-    t_li = [ _run_fixed_steps(False, 3000) for _ in range(5) ]
+    t_sv = [_run_fixed_steps(True, 3000) for _ in range(5)]
+    t_li = [_run_fixed_steps(False, 3000) for _ in range(5)]
     q_sv = _quartiles(t_sv)
     q_li = _quartiles(t_li)
     cost_pct = (q_sv["median"] - q_li["median"]) / q_li["median"] * 100.0
@@ -168,10 +171,26 @@ def run_convective_cost_and_unsteady_wave() -> dict[str, Any]:
     bv_p = 850.0 - (850.0 - 380.0) * 0.5 * (1.0 - np.cos(np.pi * t_norm))
 
     eta_init_sv, _, _ = _matched_fv_steady_profile(
-        np.full(nc, dx_p), bed_p, bv_p, np.zeros(nc), np.full(nc, 0.024), 8_000.0, 10.2, convective=True, duration_s=2 * 86400.0
+        np.full(nc, dx_p),
+        bed_p,
+        bv_p,
+        np.zeros(nc),
+        np.full(nc, 0.024),
+        8_000.0,
+        10.2,
+        convective=True,
+        duration_s=2 * 86400.0,
     )
     eta_init_li, _, _ = _matched_fv_steady_profile(
-        np.full(nc, dx_p), bed_p, bv_p, np.zeros(nc), np.full(nc, 0.024), 8_000.0, 10.2, convective=False, duration_s=2 * 86400.0
+        np.full(nc, dx_p),
+        bed_p,
+        bv_p,
+        np.zeros(nc),
+        np.full(nc, 0.024),
+        8_000.0,
+        10.2,
+        convective=False,
+        duration_s=2 * 86400.0,
     )
 
     def _unsteady_pass(eta0: np.ndarray, convective: bool) -> np.ndarray:
@@ -280,7 +299,9 @@ def run_m3_packing_parity_and_guard() -> dict[str, Any]:
 
     # Verify batch-wide open-port dry/supercritical guard behavior (`Opus B14`)
     g_net = venant.Network()
-    g_net.add_reach("r", dx=100.0, bed=np.linspace(1.0, 0.0, 10), width=20.0, manning=0.03, initial_stage=np.linspace(3.0, 2.0, 10))
+    g_net.add_reach(
+        "r", dx=100.0, bed=np.linspace(1.0, 0.0, 10), width=20.0, manning=0.03, initial_stage=np.linspace(3.0, 2.0, 10)
+    )
     g_net.add_pulse_boundary("r", "left", "discharge", base=30.0)
     g_net.add_pulse_boundary("r", "right", "stage", base=2.0)
     g_net.add_gauge("g0", "r", distance_m=500.0)
@@ -325,7 +346,11 @@ def compute_godin_tidal_filter_and_willamette_xcorr() -> dict[str, Any]:
         nse_sub = 1.0 - float(np.sum((gs - go) ** 2) / np.sum((go - np.mean(go)) ** 2))
         rmse_sub = float(np.sqrt(np.mean((gs - go) ** 2)))
         bias_sub = float(np.mean(gs - go))
-        sac_subtidal[gid] = {"subtidal_q_nse": nse_sub, "subtidal_q_rmse_m3_s": rmse_sub, "subtidal_q_bias_m3_s": bias_sub}
+        sac_subtidal[gid] = {
+            "subtidal_q_nse": nse_sub,
+            "subtidal_q_rmse_m3_s": rmse_sub,
+            "subtidal_q_bias_m3_s": bias_sub,
+        }
 
     # 2. Lagged cross-correlation optimal phase lag on Willamette interior holdouts (`Opus F11`)
     will_dir = REPO_ROOT / "bench-results/willamette"
@@ -343,9 +368,26 @@ def compute_godin_tidal_filter_and_willamette_xcorr() -> dict[str, Any]:
                 if val is not None:
                     times.append(str(feat["properties"]["time"]))
                     vals.append(float(val))
-        ser = pd.DataFrame({"timestamp": pd.to_datetime(times, utc=True), "v": vals}).drop_duplicates("timestamp").sort_values("timestamp").set_index("timestamp")["v"]
-        obs_q = (ser.reindex(ser.index.union(grid_w)).interpolate("time").bfill().ffill().reindex(grid_w).to_numpy(dtype=np.float64)) * CFS
-        sim_q = df_w[(df_w["gauge"] == sid) & (df_w["run_id"] == "adcp_x1.0")].set_index("timestamp")["discharge_m3_s"].reindex(grid_w).to_numpy(dtype=np.float64)
+        ser = (
+            pd.DataFrame({"timestamp": pd.to_datetime(times, utc=True), "v": vals})
+            .drop_duplicates("timestamp")
+            .sort_values("timestamp")
+            .set_index("timestamp")["v"]
+        )
+        obs_q = (
+            ser.reindex(ser.index.union(grid_w))
+            .interpolate("time")
+            .bfill()
+            .ffill()
+            .reindex(grid_w)
+            .to_numpy(dtype=np.float64)
+        ) * CFS
+        sim_q = (
+            df_w[(df_w["gauge"] == sid) & (df_w["run_id"] == "adcp_x1.0")]
+            .set_index("timestamp")["discharge_m3_s"]
+            .reindex(grid_w)
+            .to_numpy(dtype=np.float64)
+        )
         o_z = obs_q - np.mean(obs_q)
         s_z = sim_q - np.mean(sim_q)
         best_lag = 0

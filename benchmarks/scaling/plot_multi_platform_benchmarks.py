@@ -173,7 +173,9 @@ def plot_scaling_roofline(
 
     # --- Panel a: 2nd-order wall throughput (GCUPS) across N = 256..8.39M ---
     ax_a.axvspan(210, 640, color="#EFECE6", alpha=0.85, zorder=0)
-    ax_a.text(370, 2.5, "M3 auto$\\rightarrow$CPU\n(M3 only)", fontsize=5.8, color=C_INK, ha="center", va="top", rotation=90)
+    ax_a.text(
+        370, 2.5, "M3 auto$\\rightarrow$CPU\n(M3 only)", fontsize=5.8, color=C_INK, ha="center", va="top", rotation=90
+    )
 
     if rows_l:
         for b_name, style, col, mfc_c, lbl in (
@@ -182,7 +184,9 @@ def plot_scaling_roofline(
             ("cpu", "-^", C_X86, C_X86, "EPYC 32T CPU (FP64)"),
             ("cpu-fp32", ":^", C_X86, "white", "EPYC 32T CPU (FP32)"),
         ):
-            x, y = _series_xy(rows_l, lambda r, b=b_name: r["scheme"] == "second" and r["backend"] == b, "cells", gcups_key_l)
+            x, y = _series_xy(
+                rows_l, lambda r, b=b_name: r["scheme"] == "second" and r["backend"] == b, "cells", gcups_key_l
+            )
             if len(x):
                 ax_a.plot(x, y, style, color=col, lw=1.45, ms=3.1, mfc=mfc_c, label=lbl)
 
@@ -192,7 +196,9 @@ def plot_scaling_roofline(
             ("cpu", "--s", C_ARM_CPU, C_ARM_CPU, "M3 Max 16T CPU (FP64)"),
             ("cpu-fp32", ":s", C_ARM_CPU, "white", "M3 Max 16T CPU (FP32)"),
         ):
-            x, y = _series_xy(rows_m, lambda r, b=b_name: r["scheme"] == "second" and r["backend"] == b, "cells", gcups_key_m)
+            x, y = _series_xy(
+                rows_m, lambda r, b=b_name: r["scheme"] == "second" and r["backend"] == b, "cells", gcups_key_m
+            )
             if len(x):
                 ax_a.plot(x, y, style, color=col, lw=1.35, ms=3.0, mfc=mfc_c, label=lbl)
 
@@ -244,7 +250,11 @@ def plot_scaling_roofline(
             ("second", "cpu", ":s", C_ARM_CPU, "white", "M3 16T CPU 2nd (272 B)"),
         ):
             x, y, iqr = _series_xy_iqr(
-                rows_m, lambda r, s=sch, b=b_name: r["scheme"] == s and r["backend"] == b, "cells", bw_key_m, "eff_bw_gb_s_iqr"
+                rows_m,
+                lambda r, s=sch, b=b_name: r["scheme"] == s and r["backend"] == b,
+                "cells",
+                bw_key_m,
+                "eff_bw_gb_s_iqr",
             )
             if len(x):
                 if np.any(iqr > 0) and b_name == "metal":
@@ -271,7 +281,9 @@ def plot_scaling_roofline(
             ("cpu", "-o", C_CUDA, "L40S / EPYC 32T (FP64 CPU)"),
             ("cpu-fp32", "--o", "white", "L40S / EPYC 32T (FP32 CPU)"),
         ):
-            cpu_map = {r["cells"]: float(r[wall_key_l]) for r in rows_l if r["scheme"] == "second" and r["backend"] == cpu_b}
+            cpu_map = {
+                r["cells"]: float(r[wall_key_l]) for r in rows_l if r["scheme"] == "second" and r["backend"] == cpu_b
+            }
             pts = sorted(
                 (r["cells"], cpu_map[r["cells"]] / float(r[wall_key_l]))
                 for r in rows_l
@@ -286,7 +298,9 @@ def plot_scaling_roofline(
             ("cpu", "-s", C_METAL, "M3 Metal / 16T (FP64 CPU)"),
             ("cpu-fp32", "--s", "white", "M3 Metal / 16T (FP32 CPU)"),
         ):
-            cpu_map = {r["cells"]: float(r[wall_key_m]) for r in rows_m if r["scheme"] == "second" and r["backend"] == cpu_b}
+            cpu_map = {
+                r["cells"]: float(r[wall_key_m]) for r in rows_m if r["scheme"] == "second" and r["backend"] == cpu_b
+            }
             pts = sorted(
                 (r["cells"], cpu_map[r["cells"]] / float(r[wall_key_m]))
                 for r in rows_m
@@ -314,7 +328,9 @@ def plot_scaling_roofline(
         if len(x):
             ax_d.plot(x, y, "-^", color=C_FP32_RAW, lw=1.45, ms=3.4, label="Uncompensated FP32")
         if l40s_base is not None:
-            xl, yl = _series_xy(l40s_base["precision_drift"], lambda r: r["backend"] == "cuda", "steps", "volume_residual")
+            xl, yl = _series_xy(
+                l40s_base["precision_drift"], lambda r: r["backend"] == "cuda", "steps", "volume_residual"
+            )
             if len(xl):
                 ax_d.plot(xl, yl, "-o", color=C_CUDA, lw=1.5, ms=3.3, label="CUDA FP32 + Kahan")
             xl64, yl64 = _series_xy(
@@ -323,7 +339,9 @@ def plot_scaling_roofline(
             if len(xl64):
                 ax_d.plot(xl64, yl64, "--o", color=C_CUDA64, lw=1.2, ms=3.0, mfc="white", label="CUDA native FP64")
         if m3_base is not None:
-            xm, ym = _series_xy(m3_base["precision_drift"], lambda r: r["backend"] == "metal", "steps", "volume_residual")
+            xm, ym = _series_xy(
+                m3_base["precision_drift"], lambda r: r["backend"] == "metal", "steps", "volume_residual"
+            )
             if len(xm):
                 ax_d.plot(xm, ym, "-s", color=C_METAL, lw=1.35, ms=3.1, label="Metal FP32 + Kahan")
         x64, y64 = _series_xy(prows, lambda r: r["backend"] == "cpu", "steps", "volume_residual")
@@ -622,7 +640,16 @@ def plot_external_competitors(
     ax_a.set_xlabel("Channel cells $N_x$ (L40S; LISFLOOD $4\\times N_x$)")
     ax_a.set_ylabel("CLI wall or GPU time (s)")
     if lf_l:
-        ax_a.legend(frameon=False, loc="upper left", ncol=2, columnspacing=0.6, fontsize=4.95, handlelength=1.3, labelspacing=0.10, borderpad=0.05)
+        ax_a.legend(
+            frameon=False,
+            loc="upper left",
+            ncol=2,
+            columnspacing=0.6,
+            fontsize=4.95,
+            handlelength=1.3,
+            labelspacing=0.10,
+            borderpad=0.05,
+        )
 
     # --- Panel b: M3 Max Metal — LISFLOOD-FP 8.3 vs venant (distinct markers!) ---
     lf_m = (m3_rev or {}).get("lisflood_m3_differential", [])
@@ -667,7 +694,13 @@ def plot_external_competitors(
     if sp_nat:
         for pred_fn, style, col, mfc_c, lbl in (
             (lambda r: r["solver"].endswith("par64_courant_dt"), "-D", C_SPRNT, C_SPRNT, "SPRNT 32p par64 (Cr≈1)"),
-            (lambda r: r["solver"].endswith("par64_implicit_dt30s"), "--s", C_SPRNT, "white", "SPRNT 32p par64 (Δt=30 s)"),
+            (
+                lambda r: r["solver"].endswith("par64_implicit_dt30s"),
+                "--s",
+                C_SPRNT,
+                "white",
+                "SPRNT 32p par64 (Δt=30 s)",
+            ),
             (lambda r: r["solver"] == "sprnt_1.3.7_1t_courant_dt", ":v", C_SPRNT, "white", "SPRNT 1T 1-run (Cr≈1)"),
             (lambda r: str(r["solver"]).endswith("indep_ens64"), "-^", C_X86, C_X86, "venant EPYC 32p (64-run)"),
             (lambda r: r["solver"] == "hydro_cuda_ens64", "-o", C_CUDA, C_CUDA, "venant L40S packed (64-run)"),
@@ -732,9 +765,13 @@ def plot_external_competitors(
     else:
         y_lbl = "64-run self-convergence RMSE (mm)"
 
-    cross_mm = float(self_conv.get("converged_ens64_cross_code_sprnt3240_vs_hydro9720", {}).get("stage_rmse_mm") or 7.96)
+    cross_mm = float(
+        self_conv.get("converged_ens64_cross_code_sprnt3240_vs_hydro9720", {}).get("stage_rmse_mm") or 7.96
+    )
     ax_d.axhline(cross_mm, color=C_INK, ls=":", lw=0.75, zorder=1)
-    ax_d.text(0.25, cross_mm * 0.86, f"{cross_mm:.2f} mm cross-code offset", fontsize=5.6, color=C_INK, ha="left", va="top")
+    ax_d.text(
+        0.25, cross_mm * 0.86, f"{cross_mm:.2f} mm cross-code offset", fontsize=5.6, color=C_INK, ha="left", va="top"
+    )
 
     if sp_nat:
         h_1 = next((r for r in sp_nat if r["cells"] == 1080 and r["solver"] == "hydro_cuda"), None)
@@ -745,9 +782,7 @@ def plot_external_competitors(
             or (h_1 or {}).get("stage_rmse_vs_81x_mm")
             or 0.168
         )
-        h_cpu_err = float(
-            self_conv.get("hydro_ens64_N1080_cpu_vs_hydro9720", {}).get("stage_rmse_mm") or h_cuda_err
-        )
+        h_cpu_err = float(self_conv.get("hydro_ens64_N1080_cpu_vs_hydro9720", {}).get("stage_rmse_mm") or h_cuda_err)
         if h_cuda64:
             ax_d.scatter(
                 [float(h_cuda64["wall_median_s"])],
@@ -815,7 +850,9 @@ def main() -> int:
     m3_r2 = _load_json(args.m3_r2_json)
     l40s_r2 = _load_json(args.l40s_r2_json)
     l40s_r2_lf = _load_json(args.l40s_r2_lf_json)
-    m3_r3 = _load_json(args.m3_r3_json or (repo_root / "bench-results/review_experiments/r3_local_referee_results.json"))
+    m3_r3 = _load_json(
+        args.m3_r3_json or (repo_root / "bench-results/review_experiments/r3_local_referee_results.json")
+    )
     l40s_r3 = _load_json(
         args.l40s_r3_json or (repo_root / "bench-results/multi_platform/river_l40s_review/r3_07/r3_l40s_referee.json")
     )

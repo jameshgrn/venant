@@ -45,7 +45,9 @@ def _quartiles(vals: list[float]) -> dict[str, float]:
     return {"median": float(med), "q25": float(q25), "q75": float(q75), "iqr": float(q75 - q25)}
 
 
-def _run_cmd_capture(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 300) -> dict[str, Any]:
+def _run_cmd_capture(
+    cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 300
+) -> dict[str, Any]:
     try:
         p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
         return {"returncode": p.returncode, "stdout": p.stdout, "stderr": p.stderr}
@@ -64,8 +66,16 @@ def collect_numa_vectorization_and_triad(venant_lib: Path, stream_probe_bin: Pat
                     status_fields[parts[0].strip()] = parts[1].strip()
 
     numactl_bin = shutil.which("numactl")
-    numactl_show = _run_cmd_capture([numactl_bin, "--show"]) if numactl_bin else {"returncode": -1, "stdout": "numactl not installed"}
-    numactl_hw = _run_cmd_capture([numactl_bin, "--hardware"]) if numactl_bin else {"returncode": -1, "stdout": "numactl not installed"}
+    numactl_show = (
+        _run_cmd_capture([numactl_bin, "--show"])
+        if numactl_bin
+        else {"returncode": -1, "stdout": "numactl not installed"}
+    )
+    numactl_hw = (
+        _run_cmd_capture([numactl_bin, "--hardware"])
+        if numactl_bin
+        else {"returncode": -1, "stdout": "numactl not installed"}
+    )
 
     # Check SIMD / FMA / vector instructions compiled into libvenant_c.so CPU solver
     vec_info: dict[str, Any] = {}
@@ -130,7 +140,9 @@ def run_epyc_extended_cpu_scaling(cpu_threads: int) -> list[dict[str, Any]]:
             steps_val = 0
             for _ in range(reps):
                 t0 = time.perf_counter()
-                raw = solve(case, duration=20.0, sample_interval=20.0, backend=backend, scheme=scheme, cpu_threads=cpu_threads)
+                raw = solve(
+                    case, duration=20.0, sample_interval=20.0, backend=backend, scheme=scheme, cpu_threads=cpu_threads
+                )
                 walls.append(time.perf_counter() - t0)
                 steps_val = int(raw.steps)
             q = _quartiles(walls)
@@ -227,10 +239,20 @@ def run_ncu_dram_counter_probe() -> dict[str, Any]:
                         val = float(raw_v)
                     except ValueError:
                         continue
-                    scale = {"byte": 1.0, "Kbyte": 1e3, "Mbyte": 1e6, "Gbyte": 1e9, "KiB": 1024.0, "MiB": 1048576.0, "GiB": 1073741824.0}.get(
-                        munit, 1.0
+                    scale = {
+                        "byte": 1.0,
+                        "Kbyte": 1e3,
+                        "Mbyte": 1e6,
+                        "Gbyte": 1e9,
+                        "KiB": 1024.0,
+                        "MiB": 1048576.0,
+                        "GiB": 1073741824.0,
+                    }.get(munit, 1.0)
+                    short_k = (
+                        "rk_predict"
+                        if "rk_predict" in kname
+                        else ("rk_finish" if "rk_finish" in kname else "update_cells")
                     )
-                    short_k = "rk_predict" if "rk_predict" in kname else ("rk_finish" if "rk_finish" in kname else "update_cells")
                     by_k_metric.setdefault((short_k, mname), []).append(val * scale)
 
                 summary_k: dict[str, float] = {}
@@ -263,7 +285,10 @@ def _parse_nsys_kernel_total_s(stdout_txt: str) -> tuple[float, list[dict[str, A
                 if kernels and not ln.strip():
                     break
                 continue
-            m = re.match(r"^\s*([0-9.]+)\s+([0-9,]+)\s+([0-9,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+(.+)$", ln)
+            m = re.match(
+                r"^\s*([0-9.]+)\s+([0-9,]+)\s+([0-9,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+([0-9.,]+)\s+(.+)$",
+                ln,
+            )
             if m:
                 t_ns = float(m.group(2).replace(",", ""))
                 inst = int(m.group(3).replace(",", ""))
@@ -278,11 +303,18 @@ def run_nsys_lisflood_and_m1_m4_profiles(
     venant_ritter_bin: Path,
     sac_bundle: Path,
 ) -> dict[str, Any]:
-    nsys_bin = shutil.which("nsys") or ("/usr/local/cuda/bin/nsys" if Path("/usr/local/cuda/bin/nsys").is_file() else None)
+    nsys_bin = shutil.which("nsys") or (
+        "/usr/local/cuda/bin/nsys" if Path("/usr/local/cuda/bin/nsys").is_file() else None
+    )
     if not nsys_bin:
         return {"available": False, "reason": "nsys binary not found"}
 
-    out: dict[str, Any] = {"available": True, "nsys_bin": nsys_bin, "lisflood_vs_hydro_nsys_kernel": [], "sacramento_m1_vs_m4_nsys": {}}
+    out: dict[str, Any] = {
+        "available": True,
+        "nsys_bin": nsys_bin,
+        "lisflood_vs_hydro_nsys_kernel": [],
+        "sacramento_m1_vs_m4_nsys": {},
+    }
     with tempfile.TemporaryDirectory(prefix="nsys_r3_") as tmp_d:
         tmp_p = Path(tmp_d)
         if lisflood_bin.is_file() and venant_ritter_bin.is_file():
@@ -331,7 +363,9 @@ def run_nsys_lisflood_and_m1_m4_profiles(
                     row_nx[f"lisflood_{solver_tag}_nsys_kernel_s"] = kern_s
                     row_nx[f"lisflood_{solver_tag}_top_kernels"] = k_list[:4]
                     if nx == 51200:
-                        row_nx[f"lisflood_{solver_tag}_raw_tail"] = (r_ns["stdout"] + "\n" + r_ns["stderr"]).splitlines()[-35:]
+                        row_nx[f"lisflood_{solver_tag}_raw_tail"] = (
+                            r_ns["stdout"] + "\n" + r_ns["stderr"]
+                        ).splitlines()[-35:]
 
                 for h_sch in ("first", "second"):
                     rep_h = str(fix_dir / f"nsys_hydro_{h_sch}")
@@ -369,10 +403,10 @@ def run_nsys_lisflood_and_m1_m4_profiles(
                         row_nx[f"hydro_{h_sch}_raw_tail"] = (r_h["stdout"] + "\n" + r_h["stderr"]).splitlines()[-35:]
 
                 print(
-                    f"[NSYS Ritter] NX={nx:5d} LF_FV1_kern={row_nx.get('lisflood_fv1_nsys_kernel_s', 0)*1e3:.3f}ms "
-                    f"LF_FV2_kern={row_nx.get('lisflood_fv2_nsys_kernel_s', 0)*1e3:.3f}ms "
-                    f"hydro_1st_kern={row_nx.get('hydro_first_nsys_kernel_s', 0)*1e3:.3f}ms "
-                    f"hydro_2nd_kern={row_nx.get('hydro_second_nsys_kernel_s', 0)*1e3:.3f}ms",
+                    f"[NSYS Ritter] NX={nx:5d} LF_FV1_kern={row_nx.get('lisflood_fv1_nsys_kernel_s', 0) * 1e3:.3f}ms "
+                    f"LF_FV2_kern={row_nx.get('lisflood_fv2_nsys_kernel_s', 0) * 1e3:.3f}ms "
+                    f"hydro_1st_kern={row_nx.get('hydro_first_nsys_kernel_s', 0) * 1e3:.3f}ms "
+                    f"hydro_2nd_kern={row_nx.get('hydro_second_nsys_kernel_s', 0) * 1e3:.3f}ms",
                     flush=True,
                 )
                 out["lisflood_vs_hydro_nsys_kernel"].append(row_nx)
@@ -417,7 +451,7 @@ def run_nsys_lisflood_and_m1_m4_profiles(
                 "kernels": mk_list[:8],
                 "raw_tail": (r_m["stdout"] + "\n" + r_m["stderr"]).splitlines()[-45:],
             }
-            print(f"[NSYS Sac M={m_val}] total_kern={mk_s*1e3:.3f}ms kernels={mk_list[:4]}", flush=True)
+            print(f"[NSYS Sac M={m_val}] total_kern={mk_s * 1e3:.3f}ms kernels={mk_list[:4]}", flush=True)
     return out
 
 

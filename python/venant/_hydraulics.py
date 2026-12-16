@@ -11,16 +11,17 @@ import numpy as np
 from scipy.optimize import brentq, least_squares
 
 from ._core import (
+    _ERR_BUF_CAP,
     BOUNDARY_SAMPLE_DTYPE,
-    DISCHARGE_BOUNDARY,
     CELL_DTYPE,
-    _get_library,
-    _check_status,
-    _data_ptr,
+    DISCHARGE_BOUNDARY,
     LEFT_END,
     RIGHT_END,
     STAGE_BOUNDARY,
     WALL_BOUNDARY,
+    _check_status,
+    _data_ptr,
+    _get_library,
     total_area_from_depth,
 )
 from ._time import coerce_t0_seconds
@@ -347,7 +348,7 @@ def _integrate_reach(
     q = np.ascontiguousarray(_reach_cell_discharges(q_left, r_qlat), dtype=np.float64)
     stages = np.empty(len(cells), dtype=np.float64)
     far = ctypes.c_double()
-    err = ctypes.create_string_buffer(512)
+    err = ctypes.create_string_buffer(_ERR_BUF_CAP)
     status = _get_library().venant_warm_start(
         _data_ptr(cells),
         len(cells),

@@ -52,6 +52,21 @@ template<class T> VENANT_HD inline T positive_cbrt(T value) {
 #endif
 }
 
+template<class T> struct AdTraits {
+    using scalar = T;
+    enum { active = 0 };
+    VENANT_HD static inline T value(T x) { return x; }
+    VENANT_HD static inline T implicit_root(T z, T, T) { return z; }
+};
+template<class T> struct AdTraits<Dual<T>> {
+    using scalar = T;
+    enum { active = 1 };
+    VENANT_HD static inline T value(Dual<T> x) { return x.v; }
+    VENANT_HD static inline Dual<T> implicit_root(T z, Dual<T> res, T dz) {
+        return {z, dz != T(0) ? -res.d / dz : T(0)};
+    }
+};
+
 template<class T> VENANT_HD inline bool isfinite_val(Dual<T> a) { return isfinite_val(a.v); }
 template<class T> VENANT_HD inline Dual<T> positive_cbrt(Dual<T> a) {
     const T r = positive_cbrt(a.v);
@@ -60,12 +75,14 @@ template<class T> VENANT_HD inline Dual<T> positive_cbrt(Dual<T> a) {
 template<class T> VENANT_HD inline Dual<T> smaller(Dual<T> a, Dual<T> b) {
     const auto x = a.v < b.v ? a : b;
     const T tol = sizeof(T) == 4 ? T(5e-7) : T(1e-13);
-    return fabs(a.v-b.v) <= tol * larger(T(1), fabs(x.v)) ? Dual<T>(x.v,(a.d+b.d)*T(0.5)) : x;
+    const T scale = larger(fabs(a.v), fabs(b.v));
+    return fabs(a.v-b.v) <= tol * scale ? Dual<T>(x.v,(a.d+b.d)*T(0.5)) : x;
 }
 template<class T> VENANT_HD inline Dual<T> larger(Dual<T> a, Dual<T> b) {
     const auto x = a.v > b.v ? a : b;
     const T tol = sizeof(T) == 4 ? T(5e-7) : T(1e-13);
-    return fabs(a.v-b.v) <= tol * larger(T(1), fabs(x.v)) ? Dual<T>(x.v,(a.d+b.d)*T(0.5)) : x;
+    const T scale = larger(fabs(a.v), fabs(b.v));
+    return fabs(a.v-b.v) <= tol * scale ? Dual<T>(x.v,(a.d+b.d)*T(0.5)) : x;
 }
 
 template<class T> VENANT_HD inline T pressure(T width, T side_slope, T h) {
@@ -108,8 +125,18 @@ template<class T> VENANT_HD inline T depth(Cell<T> cell, T a) {
         }
     }
     // Rationalized positive root of m*h^2 + b*h - A = 0, also valid for m=0.
-    return T(2) * a / (cell.width + detail::sqrt(cell.width * cell.width +
-                                                T(4) * cell.side_slope * a));
+    const T h_base = T(2) * a / (cell.width + detail::sqrt(cell.width * cell.width +
+                                                            T(4) * cell.side_slope * a));
+    if (detail::AdTraits<T>::active != 0) {
+        // Keep exact primal arithmetic identical to scalar forward when storage_slope == 0,
+        // while supplying the exact right-hand partial dh/d(storage_slope)|_{0+} above the bench.
+        const T over = h_base - cell.storage_depth;
+        if (over > T(0)) {
+            const T b = cell.width + T(2) * cell.side_slope * h_base;
+            return h_base - (over * over / b) * cell.storage_slope;
+        }
+    }
+    return h_base;
 }
 
 namespace detail {
@@ -134,66 +161,33 @@ template<class T> VENANT_HD inline T rate(Cell<T> cell, Water<T> w) {
     return rate_speed(cell, w) / cell.cfl_dx;
 }
 
+template<class T> VENANT_HD inline T smoothstep01(T t) {
+    const T u = smaller(T(1), larger(T(0), t));
+    return u * u * (T(3) - T(2) * u);
+}
+
 template<class T>
-VENANT_HD inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
-                                                    Cell<T> right, Water<T> wr) {
-    const T bed_step = right.bed - left.bed;
-    // Split the path jump in discharge and Bernoulli head for moving
-    // subcritical water. Across geometry changes d(Qu)+gA d(eta) =
-    // u dQ + gA dH. The stationary part of the area jump carries no wave.
-    // Stay with hydrostatic reconstruction near dry or sonic transitions.
-    if (left.storage_slope == T(0) && right.storage_slope == T(0) &&
-        (bed_step != T(0) || left.width != right.width || left.side_slope != right.side_slope) &&
-        smaller(wl.h, wr.h) > larger(fabs(bed_step), T(10) * dry_depth<T>())) {
-        const T al = conveyance_area(left, wl.h);
-        const T ar = conveyance_area(right, wr.h);
-        const T bl = left.width + T(2) * left.side_slope * wl.h;
-        const T br = right.width + T(2) * right.side_slope * wr.h;
-        const T cl2 = gravity<T>() * al / bl;
-        const T cr2 = gravity<T>() * ar / br;
-        if (wl.u * wl.u < T(0.81) * cl2 && wr.u * wr.u < T(0.81) * cr2) {
-            const T ql = wl.u * al;
-            const T qr = wr.u * ar;
-            const T u = T(0.5) * (wl.u + wr.u);
-            const T ga = T(0.5) * gravity<T>() * (al + ar);
-            const T dq = qr - ql;
-            const T dh = bed_step + (wr.h - wl.h) + u * (wr.u - wl.u) / gravity<T>();
-            const T df = u * dq + ga * dh;
-            const T da = (ga * dh - u * dq) / (T(0.5) * (cl2 + cr2) - u * u);
-            const T sl = smaller(wl.u - sqrt(cl2), wr.u - sqrt(cr2));
-            const T sr = larger(wl.u + sqrt(cl2), wr.u + sqrt(cr2));
-            const T inv = T(1) / (sr - sl);
-            const T mass = ql + sl * inv * (sr * da - dq);
-            return {mass, ql * wl.u + sl * inv * (sr * dq - df),
-                          qr * wr.u - sr * inv * (df - sl * dq)};
-        }
-    }
-    const T hl = larger(T(0), wl.h - larger(T(0), bed_step));
-    const T hr = larger(T(0), wr.h - larger(T(0), -bed_step));
-    const bool wet_l = hl > dry_depth<T>();
-    const bool wet_r = hr > dry_depth<T>();
+VENANT_HD inline InterfaceFlux<T> hll_interface_flux(
+        T width, T side_slope, T storage_depth, T storage_slope,
+        T hl, T ul, bool wet_l, T hr, T ur, bool wet_r) {
     if (!wet_l && !wet_r) {
         return {T(0), T(0), T(0)};
     }
-    const T width = smaller(left.width, right.width);
-    const T side_slope = smaller(left.side_slope, right.side_slope);
-    const T storage_depth = larger(left.storage_depth, right.storage_depth);
-    const T storage_slope = smaller(left.storage_slope, right.storage_slope);
     const T a_conv_l = hl * (width + side_slope * hl);
     const T a_conv_r = hr * (width + side_slope * hr);
     const T hl_over = larger(T(0), hl - storage_depth);
     const T hr_over = larger(T(0), hr - storage_depth);
     const T al = a_conv_l + storage_slope * hl_over * hl_over;
     const T ar = a_conv_r + storage_slope * hr_over * hr_over;
-    const T ul = wet_l ? wl.u : T(0);
-    const T ur = wet_r ? wr.u : T(0);
-    const T ql = ul * a_conv_l;
-    const T qr = ur * a_conv_r;
-    const T cl = wet_l ? wave_speed(a_conv_l, width, side_slope, storage_depth, storage_slope, hl, ul) : T(0);
-    const T cr = wet_r ? wave_speed(a_conv_r, width, side_slope, storage_depth, storage_slope, hr, ur) : T(0);
+    const T u_l = wet_l ? ul : T(0);
+    const T u_r = wet_r ? ur : T(0);
+    const T ql = u_l * a_conv_l;
+    const T qr = u_r * a_conv_r;
+    const T cl = wet_l ? wave_speed(a_conv_l, width, side_slope, storage_depth, storage_slope, hl, u_l) : T(0);
+    const T cr = wet_r ? wave_speed(a_conv_r, width, side_slope, storage_depth, storage_slope, hr, u_r) : T(0);
 
-    const T a_minus = (wet_l && wet_r) ? smaller(ul - cl, ur - cr) : (wet_l ? ul - cl : ur - cr);
-    const T a_plus  = (wet_l && wet_r) ? larger(ul + cl, ur + cr)  : (wet_l ? ul + cl : ur + cr);
+    const T a_minus = (wet_l && wet_r) ? smaller(u_l - cl, u_r - cr) : (wet_l ? u_l - cl : u_r - cr);
+    const T a_plus  = (wet_l && wet_r) ? larger(u_l + cl, u_r + cr)  : (wet_l ? u_l + cl : u_r + cr);
     const T sl = smaller(T(0), a_minus);
     const T sr = larger(T(0), a_plus);
     const T span = sr - sl;
@@ -203,7 +197,7 @@ VENANT_HD inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
     const T inv_span = T(1) / span;
     const T sl_sr = sl * sr;
     const T mass = (sr * ql - sl * qr + sl_sr * (ar - al)) * inv_span;
-    const T advection = (sr * ql * ul - sl * qr * ur + sl_sr * (qr - ql)) * inv_span;
+    const T advection = (sr * ql * u_l - sl * qr * u_r + sl_sr * (qr - ql)) * inv_span;
     // Factored hydrostatic pressure difference on the shared interface section avoids
     // FP32 subtraction cancellation across gentle slopes while vanishing identically at rest:
     const T dp = gravity<T>() * (hr - hl) *
@@ -212,6 +206,97 @@ VENANT_HD inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
     // F_Q^HLL - P_L = advection - (sl / (sr - sl)) * (P_R - P_L)
     // F_Q^HLL - P_R = advection - (sr / (sr - sl)) * (P_R - P_L)
     return {mass, advection - (sl * inv_span) * dp, advection - (sr * inv_span) * dp};
+}
+
+template<class T>
+VENANT_HD inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
+                                                    Cell<T> right, Water<T> wr) {
+    const T bed_step = right.bed - left.bed;
+    // Wet subcritical faces blend smoothly via polynomial geom_jump2 between
+    // midpoint conservative HLL (wg = 0 on flat prismatic faces: exact shock
+    // speeds on moving bores and C^1-smooth bed/section derivatives at zero jump)
+    // and path-conservative Bernoulli splitting (wg = 1 on non-prismatic
+    // transitions: exact subcritical Bernoulli head conservation). Shallow or
+    // transcritical faces blend via Lipschitz-continuous smoothstep ramps across
+    // h_min/h_scale in [1, 1.25] and Fr_eff^2 in [0.81, 0.90] to Audusse HLL.
+    T sub_w = T(0);
+    InterfaceFlux<T> sub_flux{T(0), T(0), T(0)};
+    const T h_scale = larger(fabs(bed_step), T(10) * dry_depth<T>());
+    const T h_min = smaller(wl.h, wr.h);
+    if (h_min > h_scale) {
+        const T al = conveyance_area(left, wl.h);
+        const T ar = conveyance_area(right, wr.h);
+        const T cl = wave_speed(al, left.width, left.side_slope,
+                                left.storage_depth, left.storage_slope, wl.h, wl.u);
+        const T cr = wave_speed(ar, right.width, right.side_slope,
+                                right.storage_depth, right.storage_slope, wr.h, wr.u);
+        const T cl2 = cl * cl;
+        const T cr2 = cr * cr;
+        const T f2 = larger(wl.u * wl.u / cl2, wr.u * wr.u / cr2);
+        if (f2 < T(0.90)) {
+            const T wh = smoothstep01((h_min / h_scale - T(1)) * T(4));
+            const T wf = smoothstep01((T(0.90) - f2) / T(0.09));
+            sub_w = wh * wf;
+            if (sub_w > T(0)) {
+                const T w_avg = T(0.5) * (left.width + right.width);
+                const T db = bed_step / h_min;
+                const T dw = (right.width - left.width) / w_avg;
+                const T dm = (right.side_slope - left.side_slope) * (h_min / w_avg);
+                const T dms = (right.storage_slope - left.storage_slope) * (h_min / w_avg);
+                const T geom_jump2 = db * db + dw * dw + dm * dm + dms * dms;
+                const T wg = smoothstep01(geom_jump2 * T(1e6));
+                InterfaceFlux<T> bern_flux{T(0), T(0), T(0)};
+                if (wg > T(0)) {
+                    const T ql = wl.u * al;
+                    const T qr = wr.u * ar;
+                    const T u = T(0.5) * (wl.u + wr.u);
+                    const T ga = T(0.5) * gravity<T>() * (al + ar);
+                    const T dq = qr - ql;
+                    const T dh = bed_step + (wr.h - wl.h) + u * (wr.u - wl.u) / gravity<T>();
+                    const T df = u * dq + ga * dh;
+                    const T da = (ga * dh - u * dq) / (T(0.5) * (cl2 + cr2) - u * u);
+                    const T sl = smaller(wl.u - cl, wr.u - cr);
+                    const T sr = larger(wl.u + cl, wr.u + cr);
+                    const T inv = T(1) / (sr - sl);
+                    const T mass = ql + sl * inv * (sr * da - dq);
+                    bern_flux = {mass, ql * wl.u + sl * inv * (sr * dq - df),
+                                 qr * wr.u - sr * inv * (df - sl * dq)};
+                }
+                if (wg >= T(1)) {
+                    sub_flux = bern_flux;
+                } else {
+                    const auto smooth_hll = hll_interface_flux(
+                        w_avg, T(0.5) * (left.side_slope + right.side_slope),
+                        T(0.5) * (left.storage_depth + right.storage_depth),
+                        T(0.5) * (left.storage_slope + right.storage_slope),
+                        wl.h - T(0.5) * bed_step, wl.u, true,
+                        wr.h + T(0.5) * bed_step, wr.u, true);
+                    if (wg > T(0)) {
+                        const T hw = T(1) - wg;
+                        sub_flux = {wg * bern_flux.mass + hw * smooth_hll.mass,
+                                    wg * bern_flux.left_momentum + hw * smooth_hll.left_momentum,
+                                    wg * bern_flux.right_momentum + hw * smooth_hll.right_momentum};
+                    } else {
+                        sub_flux = smooth_hll;
+                    }
+                }
+                if (sub_w >= T(1)) return sub_flux;
+            }
+        }
+    }
+    const T hl = larger(T(0), wl.h - larger(T(0), bed_step));
+    const T hr = larger(T(0), wr.h - larger(T(0), -bed_step));
+    const auto hll_flux = hll_interface_flux(
+        smaller(left.width, right.width), smaller(left.side_slope, right.side_slope),
+        larger(left.storage_depth, right.storage_depth), smaller(left.storage_slope, right.storage_slope),
+        hl, wl.u, hl > dry_depth<T>(), hr, wr.u, hr > dry_depth<T>());
+    if (sub_w > T(0)) {
+        const T hll_w = T(1) - sub_w;
+        return {sub_w * sub_flux.mass + hll_w * hll_flux.mass,
+                sub_w * sub_flux.left_momentum + hll_w * hll_flux.left_momentum,
+                sub_w * sub_flux.right_momentum + hll_w * hll_flux.right_momentum};
+    }
+    return hll_flux;
 }
 
 template<class T> VENANT_HD inline T outward_sign(Port port) {
@@ -416,32 +501,26 @@ template<class T> VENANT_HD inline PortFlux<T> pool_flux(Cell<T> cell, Water<T> 
     return {sign * f.mass, f.left_momentum};
 }
 
-template<class T> VENANT_HD inline JunctionFlux<T> pool_junction(
-        Cell<T> a, Water<T> wa, T sa, bool la, Cell<T> b, Water<T> wb, T sb, bool lb,
-        Cell<T> c, Water<T> wc, T sc, bool lc) {
-    // A fully incident junction must back up, so release the locks in this case.
-    if (la && lb && lc) la = lb = lc = false;
-    T lo = smaller(a.bed, smaller(b.bed, c.bed));
-    T hi = larger(a.bed + wa.h, larger(b.bed + wb.h, c.bed + wc.h)) + T(1);
-    PortFlux<T> fa{}, fb{}, fc{};
-    T residual = T(0);
-    bool bracketed = false;
-    for (int i = 0; i < 36; ++i) {
-        const T z = bracketed ? (lo + hi) * T(0.5) : hi;
-        fa = pool_flux(a, wa, sa, z, la);
-        fb = pool_flux(b, wb, sb, z, lb);
-        fc = pool_flux(c, wc, sc, z, lc);
-        residual = sa * fa.mass + sb * fb.mass + sc * fc.mass;
-        if (residual == T(0) || z == lo || (bracketed && z == hi)) break;
-        if (residual < T(0)) {
-            hi = z;
-            bracketed = true;
-        } else if (bracketed) {
-            lo = z;
-        } else {
-            hi += hi - lo;
-        }
-    }
+template<class T> VENANT_HD inline Cell<typename AdTraits<T>::scalar> primal_cell(Cell<T> c) {
+    return {AdTraits<T>::value(c.bed), AdTraits<T>::value(c.width), AdTraits<T>::value(c.side_slope),
+            AdTraits<T>::value(c.dx), AdTraits<T>::value(c.manning), AdTraits<T>::value(c.cfl_dx),
+            AdTraits<T>::value(c.storage_depth), AdTraits<T>::value(c.storage_slope)};
+}
+template<class T> VENANT_HD inline Water<typename AdTraits<T>::scalar> primal_water(Water<T> w) {
+    return {AdTraits<T>::value(w.h), AdTraits<T>::value(w.u)};
+}
+template<class S> VENANT_HD inline Cell<Dual<S>> const_dual_cell(Cell<S> c) {
+    return {{c.bed}, {c.width}, {c.side_slope}, {c.dx}, {c.manning}, {c.cfl_dx},
+            {c.storage_depth}, {c.storage_slope}};
+}
+template<class S> VENANT_HD inline Water<Dual<S>> const_dual_water(Water<S> w) {
+    return {{w.h}, {w.u}};
+}
+
+template<class T> VENANT_HD inline JunctionFlux<T> finish_pool_junction(
+        PortFlux<T> fa, T sa, bool la, PortFlux<T> fb, T sb, bool lb,
+        PortFlux<T> fc, T sc, bool lc) {
+    const T residual = sa * fa.mass + sb * fb.mass + sc * fc.mass;
     // Roundoff belongs on the strongest unlocked branch, never on a dry perch.
     const T qa = la ? T(-1) : fabs(fa.mass);
     const T qb = lb ? T(-1) : fabs(fb.mass);
@@ -450,6 +529,87 @@ template<class T> VENANT_HD inline JunctionFlux<T> pool_junction(
     else if (qb >= qc) fb.mass -= sb * residual;
     else fc.mass -= sc * residual;
     return {fa, fb, fc};
+}
+
+template<class S> struct PoolRoot {
+    S z;
+    PortFlux<S> fa, fb, fc;
+};
+
+template<class S> VENANT_HD inline PoolRoot<S> solve_pool_primal(
+        Cell<S> a, Water<S> wa, S sa, bool la, Cell<S> b, Water<S> wb, S sb, bool lb,
+        Cell<S> c, Water<S> wc, S sc, bool lc) {
+    S lo = smaller(a.bed, smaller(b.bed, c.bed));
+    S hi = larger(a.bed + wa.h, larger(b.bed + wb.h, c.bed + wc.h)) + S(1);
+    PortFlux<S> fa{}, fb{}, fc{};
+    S z = hi;
+    bool bracketed = false;
+    for (int i = 0; i < 36; ++i) {
+        z = bracketed ? (lo + hi) * S(0.5) : hi;
+        fa = pool_flux(a, wa, sa, z, la);
+        fb = pool_flux(b, wb, sb, z, lb);
+        fc = pool_flux(c, wc, sc, z, lc);
+        const S residual = sa * fa.mass + sb * fb.mass + sc * fc.mass;
+        if (residual == S(0) || z == lo || (bracketed && z == hi)) break;
+        if (residual < S(0)) {
+            hi = z;
+            bracketed = true;
+        } else if (bracketed) {
+            lo = z;
+        } else {
+            hi += hi - lo;
+        }
+    }
+    return {z, fa, fb, fc};
+}
+
+template<class T, bool Active> struct PoolJunctionImpl {
+    VENANT_HD static inline JunctionFlux<T> run(
+            Cell<T> a, Water<T> wa, T sa, bool la, Cell<T> b, Water<T> wb, T sb, bool lb,
+            Cell<T> c, Water<T> wc, T sc, bool lc) {
+        const auto root = solve_pool_primal(a, wa, sa, la, b, wb, sb, lb, c, wc, sc, lc);
+        return finish_pool_junction(root.fa, sa, la, root.fb, sb, lb, root.fc, sc, lc);
+    }
+};
+
+template<class T> struct PoolJunctionImpl<T, true> {
+    VENANT_HD static inline JunctionFlux<T> run(
+            Cell<T> a, Water<T> wa, T sa, bool la, Cell<T> b, Water<T> wb, T sb, bool lb,
+            Cell<T> c, Water<T> wc, T sc, bool lc) {
+        using S = typename AdTraits<T>::scalar;
+        const auto pa = primal_cell(a), pb = primal_cell(b), pc = primal_cell(c);
+        const auto pwa = primal_water(wa), pwb = primal_water(wb), pwc = primal_water(wc);
+        const S psa = AdTraits<T>::value(sa), psb = AdTraits<T>::value(sb), psc = AdTraits<T>::value(sc);
+        const S z_star = solve_pool_primal(pa, pwa, psa, la, pb, pwb, psb, lb, pc, pwc, psc, lc).z;
+        // Differentiate the implicit stage z* with one IFT step rather than through bisection.
+        const T res_p = sa * pool_flux(a, wa, sa, T(z_star), la).mass +
+                        sb * pool_flux(b, wb, sb, T(z_star), lb).mass +
+                        sc * pool_flux(c, wc, sc, T(z_star), lc).mass;
+        const Dual<S> z_dual{z_star, S(1)};
+        const S da_dz =
+            psa * pool_flux(const_dual_cell(pa), const_dual_water(pwa), Dual<S>(psa), z_dual, la).mass.d;
+        const S db_dz =
+            psb * pool_flux(const_dual_cell(pb), const_dual_water(pwb), Dual<S>(psb), z_dual, lb).mass.d;
+        const S dc_dz =
+            psc * pool_flux(const_dual_cell(pc), const_dual_water(pwc), Dual<S>(psc), z_dual, lc).mass.d;
+        const S dR_dz = da_dz + db_dz + dc_dz;
+        const S denom_scale = fabs(da_dz) + fabs(db_dz) + fabs(dc_dz);
+        const S cond_tol = sizeof(S) == 4 ? S(1e-5) : S(1e-12);
+        const S safe_dR_dz = fabs(dR_dz) > cond_tol * larger(S(1), denom_scale) ? dR_dz : S(0);
+        const T z = AdTraits<T>::implicit_root(z_star, res_p, safe_dR_dz);
+        const auto fa = pool_flux(a, wa, sa, z, la);
+        const auto fb = pool_flux(b, wb, sb, z, lb);
+        const auto fc = pool_flux(c, wc, sc, z, lc);
+        return finish_pool_junction(fa, sa, la, fb, sb, lb, fc, sc, lc);
+    }
+};
+
+template<class T> VENANT_HD inline JunctionFlux<T> pool_junction(
+        Cell<T> a, Water<T> wa, T sa, bool la, Cell<T> b, Water<T> wb, T sb, bool lb,
+        Cell<T> c, Water<T> wc, T sc, bool lc) {
+    // A fully incident junction must back up, so release the locks in this case.
+    if (la && lb && lc) la = lb = lc = false;
+    return PoolJunctionImpl<T, AdTraits<T>::active != 0>::run(a, wa, sa, la, b, wb, sb, lb, c, wc, sc, lc);
 }
 
 } // namespace detail
@@ -521,6 +681,9 @@ template<class T> VENANT_HD inline T solve_quadratic_drag(T rhs, T alpha) {
 }
 
 template<class T> VENANT_HD inline Dual<T> solve_quadratic_drag(Dual<T> rhs, Dual<T> alpha) {
+    if (rhs.v == T(0) || alpha.v <= T(0)) {
+        return rhs;
+    }
     const T q = solve_quadratic_drag(rhs.v,alpha.v);
     return {q,(rhs.d-alpha.d*fabs(q)*q)/(T(1)+T(2)*alpha.v*fabs(q))};
 }

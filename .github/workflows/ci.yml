@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-and-test:
+  build-and-test-macos:
     name: Build, Lint, and Test (macOS Apple Silicon)
     runs-on: macos-15
     timeout-minutes: 15
@@ -40,16 +40,52 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
+          cache-dependency-glob: "uv.lock"
 
       - name: Sync Python environment
-        run: uv sync --python 3.12 --extra tabular --group dev
+        run: uv sync --frozen --python 3.12 --extra benchmarks --group dev
 
       - name: Run ruff and ty checks
         run: |
-          uv run ruff check python tests benchmarks
-          uv run ruff format --check python tests benchmarks/lower_mississippi/swot_inversion.py benchmarks/lower_mississippi/swot_real_inversion.py
-          uv run ty check python tests benchmarks/lower_mississippi/swot_inversion.py benchmarks/lower_mississippi/swot_real_inversion.py
+          uv run --no-sync ruff check python tests benchmarks
+          uv run --no-sync ruff format --check python tests benchmarks
+          uv run --no-sync ty check python tests benchmarks
 
       - name: Run Python test suite
-        run: uv run pytest -q -m "not metal and not cuda"
+        run: uv run --no-sync pytest -q -m "not metal and not cuda"
+
+  build-and-test-linux:
+    name: Build and Test (Linux x86_64 CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Lint shell scripts
+        run: shellcheck benchmarks/hillclimb/run_river_2xl40s.sh
+
+      - name: Configure and build C++ CPU targets
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVENANT_ENABLE_CUDA=OFF
+          cmake --build build --parallel
+
+      - name: Run CPU CTest verification and convergence suites
+        run: ctest --test-dir build -L cpu --output-on-failure
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Smoke-test minimal core install
+        run: |
+          uv sync --frozen --python 3.12 --no-dev
+          uv run --no-sync python -c "import venant; n = venant.Network(); n.add_reach('r', cells=4, dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0); n.add_wall('r', 'left'); n.add_wall('r', 'right'); n.add_gauge('g', 'r', 50.0); r = n.solve(duration=30.0, sample_interval=15.0, backend='cpu'); assert r.stage.shape == (3, 1); print(venant.__version__, r.device)"
+
+      - name: Sync Python test environment
+        run: uv sync --frozen --python 3.12 --extra tabular --extra geo --group dev
+
+      - name: Run core Python test suite (including Linux WorkerPool fork test)
+        run: uv run --no-sync pytest -q -m "not metal and not cuda and not benchmark"

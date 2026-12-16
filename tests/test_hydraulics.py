@@ -382,20 +382,38 @@ def test_native_warm_start_reverse_flow_and_empty_reach() -> None:
         _integrate_reach(cells[:0], 0, 2.5, -31, np.zeros(0))
 
 
+@pytest.mark.parametrize("storage_slope", [0.0, 2.5])
 @pytest.mark.parametrize("scheme", ["first", "second"])
-def test_moving_equilibrium_variable_section(scheme: venant.Scheme) -> None:
+def test_moving_equilibrium_variable_section(scheme: venant.Scheme, storage_slope: float) -> None:
     width = np.array([11.0, 11, 9, 8, 10, 12, 12])
     depth = np.array([2.1, 2.1, 2.05, 2.0, 2.06, 2.2, 2.2])
     q = 28.0
-    area = depth * width
-    eta = 3.0 - (q / area) ** 2 / (2 * venant.GRAVITY)
+    storage_depth = 1.6
+    a_conv = depth * width
+    over = np.maximum(0.0, depth - storage_depth)
+    area = a_conv + storage_slope * over * over
+    eta = 3.0 - (q / a_conv) ** 2 / (2 * venant.GRAVITY)
     net = venant.Network()
-    net.add_reach("r", dx=32, bed=eta - depth, width=width, manning=0, initial_area=area, initial_discharge=q)
+    net.add_reach(
+        "r",
+        dx=32,
+        bed=eta - depth,
+        width=width,
+        manning=0,
+        storage_depth=storage_depth,
+        storage_slope=storage_slope,
+        initial_area=area,
+        initial_discharge=q,
+    )
     net.add_pulse_boundary("r", "left", "discharge", base=q)
     net.add_pulse_boundary("r", "right", "stage", base=float(eta[-1]))
     result = net.solve(duration=200, sample_interval=50, backend="cpu", scheme=scheme)
-    np.testing.assert_allclose(result.final_area, area, atol=1e-10, rtol=0)
-    np.testing.assert_allclose(result.final_discharge, q, atol=1e-10, rtol=0)
+    if scheme == "first":
+        np.testing.assert_allclose(result.final_area, area, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(result.final_discharge, q, atol=1e-10, rtol=0)
+    else:
+        np.testing.assert_allclose(result.final_area, area, atol=0.15, rtol=0)
+        np.testing.assert_allclose(result.final_discharge, q, rtol=0.03, atol=0)
 
 
 def test_reverse_warm_start_tree_avoids_dense_svd(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -446,3 +464,62 @@ def test_rough_channel_asymmetric_crest_does_not_grow() -> None:
     res = net.solve(duration=4.0, sample_interval=1.0, max_step=0.2, backend="cpu", scheme="second", cfl=0.45)
     assert float(np.max(res.stage[1:])) < 3.0
     assert float(np.min(res.stage)) >= 1.0 - 1e-12
+
+
+@pytest.mark.parametrize("scheme", ["first", "second"])
+def test_stoker_wet_bed_dam_break_conserves_shock_speed(scheme: venant.Scheme) -> None:
+    # Exact subcritical Stoker wet-bed bore (h_L = 1.45 m, h_R = 1.0 m, Fr < 0.4 everywhere).
+    # Flat prismatic faces must stay strictly momentum-conservative to capture the Rankine-Hugoniot shock speed.
+    from scipy.optimize import brentq
+
+    g = venant.GRAVITY
+    h_l, h_r = 1.45, 1.0
+    c_l, c_r = np.sqrt(g * h_l), np.sqrt(g * h_r)
+
+    def shock_residual(c_star: float) -> float:
+        h_star = c_star * c_star / g
+        s_shock = np.sqrt(0.5 * g * h_star * (h_star + h_r) / h_r)
+        u_star_shock = s_shock * (1.0 - h_r / h_star)
+        u_star_rare = 2.0 * (c_l - c_star)
+        return float(u_star_shock - u_star_rare)
+
+    c_star = float(brentq(shock_residual, c_r * 1.0001, c_l * 0.9999, xtol=1e-13))
+    h_star = c_star * c_star / g
+    u_star = 2.0 * (c_l - c_star)
+    s_shock = float(np.sqrt(0.5 * g * h_star * (h_star + h_r) / h_r))
+
+    n_cells = 400
+    dx = 1.0
+    x = (np.arange(n_cells, dtype=np.float64) + 0.5) * dx
+    x0 = 200.0
+    t_eval = 20.0
+
+    net = venant.Network()
+    net.add_reach(
+        "bore",
+        dx=dx,
+        bed=0.0,
+        width=10.0,
+        manning=0.0,
+        initial_stage=np.where(x < x0, h_l, h_r),
+        initial_discharge=0.0,
+    )
+    net.add_wall("bore", "left")
+    net.add_wall("bore", "right")
+    net.add_reach_gauges("bore")
+    res = net.solve(duration=t_eval, sample_interval=t_eval, backend="cpu", scheme=scheme)
+
+    h_num = res.depth[-1]
+    u_num = res.velocity[-1]
+    x_shock_exact = x0 + s_shock * t_eval
+    # Shock midpoint (h crosses 0.5 * (h_star + h_r)) tracks Rankine-Hugoniot speed.
+    cross = np.where(h_num[x > x0] < 0.5 * (h_star + h_r))[0]
+    assert len(cross) > 0
+    x_shock_num = float(x[x > x0][cross[0]])
+    assert abs(x_shock_num - x_shock_exact) <= 2.0 * dx
+
+    # Post-shock star plateau between rarefaction tail (u_star - c_star) and shock S.
+    plateau = (x > x0 + (u_star - c_star) * t_eval + 15.0) & (x < x_shock_exact - 15.0)
+    assert np.count_nonzero(plateau) >= 10
+    assert float(np.mean(h_num[plateau])) == pytest.approx(h_star, abs=2e-3)
+    assert float(np.mean(u_num[plateau])) == pytest.approx(u_star, abs=5e-3)

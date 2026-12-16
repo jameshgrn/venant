@@ -72,8 +72,8 @@ def torch_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tu
     torch = import_module("torch")
     names = _inputs(case, parameters)
     values = tuple(parameters.values())
-    if not all(t.is_floating_point() and t.device == values[0].device for t in values):
-        raise ValueError("provide floating tensors on the same device")
+    if not all(t.is_floating_point() and t.device == values[0].device and t.dtype == values[0].dtype for t in values):
+        raise ValueError("provide floating tensors with a common dtype on the same device")
 
     class Solve(torch.autograd.Function):
         @staticmethod

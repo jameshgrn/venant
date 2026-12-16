@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from importlib.metadata import PackageNotFoundError, version as _package_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -11,7 +12,7 @@ import numpy as np
 from ._adjoint import VJPResult, case_value_and_grad, case_vjp, ensemble_vjp, network_vjp, value_and_grad
 from ._bundle import load_network, save_network, schema_spec
 from ._core import (
-    AUTO_METAL_MIN_CELLS,
+    AUTO_GPU_MIN_CELLS,
     BOUNDARY_DTYPE,
     BOUNDARY_SAMPLE_DTYPE,
     CELL_DTYPE,
@@ -49,13 +50,21 @@ from ._time import coerce_duration_seconds, coerce_series_times, parse_epoch
 if TYPE_CHECKING:
     import pyarrow as pa
 
+try:
+    __version__ = _package_version("venant")
+except PackageNotFoundError:
+    __version__ = "0+unknown"
+
 __all__ = [
+    "__version__",
+    "Backend",
+    "Scheme",
     "VJPResult",
     "case_value_and_grad",
     "case_vjp",
     "ensemble_vjp",
     "value_and_grad",
-    "AUTO_METAL_MIN_CELLS",
+    "AUTO_GPU_MIN_CELLS",
     "BOUNDARY_DTYPE",
     "BOUNDARY_SAMPLE_DTYPE",
     "CELL_DTYPE",
@@ -137,7 +146,6 @@ class _LateralSpec:
     duration: float
     first_sample: int
     sample_count: int
-    sample_slot: int | None
     cells: tuple[int, ...]
     scales: tuple[float, ...]
 
@@ -157,12 +165,83 @@ def _lerp_gauge_series(
     return np.where(weights == 1.0, b, a + weights * (b - a))
 
 
+def _build_gauge_stations(gauges: list[_GaugeSpec], cells: np.ndarray) -> tuple[GaugeStation, ...]:
+    return tuple(
+        GaugeStation(
+            name=g.name,
+            bed_m=(
+                float(cells["bed"][g.left_cell])
+                if g.right_cell is None
+                else _lerp_scalar(float(cells["bed"][g.left_cell]), float(cells["bed"][g.right_cell]), g.weight)
+            ),
+            width_m=(
+                float(cells["width"][g.left_cell])
+                if g.right_cell is None
+                else _lerp_scalar(float(cells["width"][g.left_cell]), float(cells["width"][g.right_cell]), g.weight)
+            ),
+            side_slope=(
+                float(cells["side_slope"][g.left_cell])
+                if g.right_cell is None
+                else _lerp_scalar(
+                    float(cells["side_slope"][g.left_cell]), float(cells["side_slope"][g.right_cell]), g.weight
+                )
+            ),
+            location=GaugeLocation(reach=g.reach, distance_m=g.distance_m),
+            storage_depth_m=(
+                float(cells["storage_depth"][g.left_cell])
+                if g.right_cell is None
+                else _lerp_scalar(
+                    float(cells["storage_depth"][g.left_cell]), float(cells["storage_depth"][g.right_cell]), g.weight
+                )
+            ),
+            storage_slope=(
+                float(cells["storage_slope"][g.left_cell])
+                if g.right_cell is None
+                else _lerp_scalar(
+                    float(cells["storage_slope"][g.left_cell]), float(cells["storage_slope"][g.right_cell]), g.weight
+                )
+            ),
+        )
+        for g in gauges
+    )
+
+
+def _interpolate_gauge_outputs(
+    gauges: list[_GaugeSpec],
+    raw_stage: np.ndarray,
+    raw_discharge: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    stage = np.ascontiguousarray(raw_stage, dtype=np.float64)
+    discharge = np.ascontiguousarray(raw_discharge, dtype=np.float64)
+    if not gauges or not any(g.right_cell is not None for g in gauges):
+        return stage, discharge
+    left_idx = np.empty(len(gauges), dtype=np.intp)
+    right_idx = np.empty(len(gauges), dtype=np.intp)
+    weights = np.empty(len(gauges), dtype=np.float64)
+    cursor = 0
+    for i, g in enumerate(gauges):
+        left_idx[i] = cursor
+        if g.right_cell is None:
+            right_idx[i] = cursor
+            weights[i] = 0.0
+            cursor += 1
+        else:
+            right_idx[i] = cursor + 1
+            weights[i] = g.weight
+            cursor += 2
+    return (
+        _lerp_gauge_series(stage, left_idx, right_idx, weights),
+        _lerp_gauge_series(discharge, left_idx, right_idx, weights),
+    )
+
+
 class Network:
     """Builder for multi-reach river networks with junctions, boundaries, and gauges."""
 
     def __init__(self, *, epoch: Any = None) -> None:
         self.epoch: np.datetime64 | None = parse_epoch(epoch) if epoch is not None else None
         self._reaches: dict[str, _ReachInfo] = {}
+        self._reach_indices: dict[str, int] = {}
         self._cells: list[np.ndarray] = []
         self._initial: list[np.ndarray] = []
         self._links: list[np.ndarray] = []
@@ -310,6 +389,7 @@ class Network:
         edges = np.concatenate(([0.0], np.cumsum(dx_arr)))
         centers = edges[:-1] + 0.5 * dx_arr
 
+        self._reach_indices[name] = len(self._cells)
         self._reaches[name] = _ReachInfo(
             first=first,
             count=count,
@@ -459,8 +539,7 @@ class Network:
         if reach not in self._reaches:
             raise ValueError(f"unknown reach {reach!r}")
         info = self._reaches[reach]
-        reach_idx = list(self._reaches.keys()).index(reach)
-        reach_dx = self._cells[reach_idx]["dx"]
+        reach_dx = self._cells[self._reach_indices[reach]]["dx"]
 
         if name is None:
             k = len(self._lateral_sources)
@@ -559,7 +638,6 @@ class Network:
                 duration=values[3],
                 first_sample=0,
                 sample_count=0,
-                sample_slot=None,
                 cells=cells,
                 scales=scales,
             )
@@ -604,7 +682,6 @@ class Network:
         samples["time"] = t_arr
         samples["value"] = v_arr
         self._boundary_samples.append(samples)
-        sample_slot = len(self._boundary_samples) - 1
         self._boundary_sample_count += len(t_arr)
 
         self._lateral_sources.append(
@@ -621,7 +698,6 @@ class Network:
                 duration=0.0,
                 first_sample=first_sample,
                 sample_count=len(t_arr),
-                sample_slot=sample_slot,
                 cells=cells,
                 scales=scales,
             )
@@ -930,80 +1006,6 @@ class Network:
         return network_vjp(self, **options)
 
     def _interpolate_result(self, case: Case, raw: Result) -> Result:
-        stations = tuple(
-            GaugeStation(
-                name=g.name,
-                bed_m=(
-                    float(case.cells["bed"][g.left_cell])
-                    if g.right_cell is None
-                    else _lerp_scalar(
-                        float(case.cells["bed"][g.left_cell]),
-                        float(case.cells["bed"][g.right_cell]),
-                        g.weight,
-                    )
-                ),
-                width_m=(
-                    float(case.cells["width"][g.left_cell])
-                    if g.right_cell is None
-                    else _lerp_scalar(
-                        float(case.cells["width"][g.left_cell]),
-                        float(case.cells["width"][g.right_cell]),
-                        g.weight,
-                    )
-                ),
-                side_slope=(
-                    float(case.cells["side_slope"][g.left_cell])
-                    if g.right_cell is None
-                    else _lerp_scalar(
-                        float(case.cells["side_slope"][g.left_cell]),
-                        float(case.cells["side_slope"][g.right_cell]),
-                        g.weight,
-                    )
-                ),
-                location=GaugeLocation(reach=g.reach, distance_m=g.distance_m),
-                storage_depth_m=(
-                    float(case.cells["storage_depth"][g.left_cell])
-                    if g.right_cell is None
-                    else _lerp_scalar(
-                        float(case.cells["storage_depth"][g.left_cell]),
-                        float(case.cells["storage_depth"][g.right_cell]),
-                        g.weight,
-                    )
-                ),
-                storage_slope=(
-                    float(case.cells["storage_slope"][g.left_cell])
-                    if g.right_cell is None
-                    else _lerp_scalar(
-                        float(case.cells["storage_slope"][g.left_cell]),
-                        float(case.cells["storage_slope"][g.right_cell]),
-                        g.weight,
-                    )
-                ),
-            )
-            for g in self._gauges
-        )
-        if not self._gauges:
-            return replace(raw, stations=stations, epoch=self.epoch)
-
-        has_interpolation = any(g.right_cell is not None for g in self._gauges)
-        if not has_interpolation:
-            return replace(raw, stations=stations, epoch=self.epoch)
-
-        left_idx = np.empty(len(self._gauges), dtype=np.intp)
-        right_idx = np.empty(len(self._gauges), dtype=np.intp)
-        weights = np.empty(len(self._gauges), dtype=np.float64)
-        cursor = 0
-        for i, g in enumerate(self._gauges):
-            left_idx[i] = cursor
-            if g.right_cell is None:
-                right_idx[i] = cursor
-                weights[i] = 0.0
-                cursor += 1
-            else:
-                right_idx[i] = cursor + 1
-                weights[i] = g.weight
-                cursor += 2
-
-        stage = _lerp_gauge_series(raw.stage, left_idx, right_idx, weights)
-        discharge = _lerp_gauge_series(raw.discharge, left_idx, right_idx, weights)
+        stations = _build_gauge_stations(self._gauges, case.cells)
+        stage, discharge = _interpolate_gauge_outputs(self._gauges, raw.stage, raw.discharge)
         return replace(raw, stage=stage, discharge=discharge, stations=stations, epoch=self.epoch)
