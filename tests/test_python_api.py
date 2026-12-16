@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -489,7 +490,9 @@ def test_alternating_cpu_tile_counts() -> None:
     net.add_wall("r", "right")
     case = net.to_case()
     ref = venant.solve(case, duration=24, sample_interval=12, backend="cpu", scheme="second", cpu_threads=1)
-    for n in (2, 4, 2, 5, 3):
+    for idx, n in enumerate((2, 4, 2, 5, 3)):
+        if idx == 2:
+            time.sleep(0.015)
         out = venant.solve(case, duration=24, sample_interval=12, backend="cpu", scheme="second", cpu_threads=n)
         np.testing.assert_array_equal(out.final_area, ref.final_area)
         np.testing.assert_array_equal(out.final_discharge, ref.final_discharge)

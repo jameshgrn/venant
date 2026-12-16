@@ -59,29 +59,65 @@ void run_tiles(std::size_t count, Function function) {
 
 #else
 
-// One producer and one consumer per cache line. A worker cannot miss a
-// generation because the producer waits for its individual acknowledgement.
+// One producer and one consumer per cache line. Separate parked flags for
+// worker and caller avoid unconditional atomic::notify_one() waiter-pool
+// contention while active solve steps spin in user space.
 class WorkerPool {
     enum : unsigned { idle, running, stop };
+    static constexpr unsigned kSpinBeforePark = 262144;
+
     struct alignas(64) Worker {
         std::atomic<unsigned> phase{idle};
+        std::atomic<bool> worker_parked{false};
+        std::atomic<bool> main_parked{false};
         std::thread thread;
 
-        void signal(unsigned next) {
-            phase.store(next,std::memory_order_release);
-            phase.notify_one();
+        void signal_worker(unsigned next) {
+            phase.store(next, std::memory_order_seq_cst);
+            if (worker_parked.load(std::memory_order_seq_cst)) {
+                phase.notify_one();
+            }
         }
 
-        void await_change(unsigned old) {
-            for (unsigned spin=0; spin<2048; ++spin) {
-                if (phase.load(std::memory_order_acquire) != old) return;
+        unsigned await_work() {
+            for (unsigned spin = 0; spin < kSpinBeforePark; ++spin) {
+                const unsigned cur = phase.load(std::memory_order_acquire);
+                if (cur != idle) return cur;
 #if defined(__x86_64__)
                 __builtin_ia32_pause();
 #elif defined(__aarch64__)
                 asm volatile("yield");
 #endif
             }
-            phase.wait(old,std::memory_order_acquire);
+            worker_parked.store(true, std::memory_order_seq_cst);
+            if (phase.load(std::memory_order_seq_cst) == idle) {
+                phase.wait(idle, std::memory_order_acquire);
+            }
+            worker_parked.store(false, std::memory_order_relaxed);
+            return phase.load(std::memory_order_acquire);
+        }
+
+        void signal_done() {
+            phase.store(idle, std::memory_order_seq_cst);
+            if (main_parked.load(std::memory_order_seq_cst)) {
+                phase.notify_one();
+            }
+        }
+
+        void await_done() {
+            for (unsigned spin = 0; spin < kSpinBeforePark; ++spin) {
+                if (phase.load(std::memory_order_acquire) != running) return;
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield");
+#endif
+            }
+            main_parked.store(true, std::memory_order_seq_cst);
+            if (phase.load(std::memory_order_seq_cst) == running) {
+                phase.wait(running, std::memory_order_acquire);
+            }
+            main_parked.store(false, std::memory_order_relaxed);
         }
     };
 
@@ -94,17 +130,16 @@ public:
     template<class Function>
     void dispatch(std::size_t count, Function& function) {
         std::lock_guard<std::mutex> serial(dispatch_mutex_);
-        while (workers_.size() < count-1) {
-            const auto index = workers_.size()+1;
+        while (workers_.size() < count - 1) {
+            const auto index = workers_.size() + 1;
             workers_.push_back(std::make_unique<Worker>());
             auto* w = workers_.back().get();
             try {
-                w->thread = std::thread([this,w,index] {
+                w->thread = std::thread([this, w, index] {
                     for (;;) {
-                        w->await_change(idle);
-                        if (w->phase.load(std::memory_order_relaxed) == stop) return;
-                        call_(context_,index);
-                        w->signal(idle);
+                        if (w->await_work() == stop) return;
+                        call_(context_, index);
+                        w->signal_done();
                     }
                 });
             } catch (...) {
@@ -114,13 +149,13 @@ public:
         }
         context_ = &function;
         call_ = [](void* ctx, std::size_t tile) { (*static_cast<Function*>(ctx))(tile); };
-        for (std::size_t i=0; i<count-1; ++i) workers_[i]->signal(running);
+        for (std::size_t i = 0; i < count - 1; ++i) workers_[i]->signal_worker(running);
         function(0);
-        for (std::size_t i=0; i<count-1; ++i) workers_[i]->await_change(running);
+        for (std::size_t i = 0; i < count - 1; ++i) workers_[i]->await_done();
     }
 
     ~WorkerPool() {
-        for (auto& w : workers_) w->signal(stop);
+        for (auto& w : workers_) w->signal_worker(stop);
         for (auto& w : workers_) w->thread.join();
     }
 
