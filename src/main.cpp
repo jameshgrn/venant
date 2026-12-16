@@ -324,7 +324,8 @@ void benchmark(const Arguments& args, const std::vector<double>& times) {
             (args.backend == Backend::metal || args.backend == Backend::cuda ||
              args.backend == Backend::cuda_fp64)
                 ? args.backend
-                : (venant::cuda_available() ? Backend::cuda : Backend::metal);
+                : default_gpu_backend();
+        const bool has_active_gpu = active_gpu != Backend::cpu;
         const std::string_view gpu_label =
             active_gpu == Backend::cuda ? "CUDA" :
             active_gpu == Backend::cuda_fp64 ? "CUDA FP64" : "Metal";
@@ -345,9 +346,11 @@ void benchmark(const Arguments& args, const std::vector<double>& times) {
                 return result;
             };
             if (args.backend == Backend::both || args.backend == Backend::all) {
-                const auto gpu = run(active_gpu, gpu_times);
                 const auto cpu = run(Backend::cpu, cpu_times);
-                compare(cpu, gpu, times, input.gauges.size(), args.options.sample_interval);
+                if (has_active_gpu) {
+                    const auto gpu = run(active_gpu, gpu_times);
+                    compare(cpu, gpu, times, input.gauges.size(), args.options.sample_interval);
+                }
                 if (args.backend == Backend::all) {
                     const auto fp32 = run(Backend::cpu_fp32, cpu_fp32_times);
                     compare(cpu, fp32, times, input.gauges.size(), args.options.sample_interval);

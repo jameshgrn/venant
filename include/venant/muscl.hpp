@@ -129,7 +129,8 @@ VENANT_HD inline T hydraulic_slope(T a, T b, T dl, T dr, T scale) {
     const T l = a / dl, r = b / dr;
     if (l * r <= T(0)) return T(0);
     using S = typename detail::AdTraits<T>::scalar;
-    const T eps = T(1e-6) * scale / (dl + dr);
+    const T floor_coeff = sizeof(S) == 4 ? T(1e-5) : T(1e-11);
+    const T eps = floor_coeff * scale / (dl + dr);
     const S s = detail::larger(
         detail::larger(detail::fabs(detail::AdTraits<T>::value(l)),
                        detail::fabs(detail::AdTraits<T>::value(r))),
