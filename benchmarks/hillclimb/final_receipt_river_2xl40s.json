@@ -1,0 +1,207 @@
+{
+  "round": "v1",
+  "platform": "cuda",
+  "evaluator_sha256": "9284d0283f9038b460c60a0673b236738cfd1b5f7cd347f6af9210c1f663d583",
+  "timestamp_unix": 1797388157.819,
+  "eval_wall_s": 41.642,
+  "quick_mode": false,
+  "hard_gates": {
+    "readonly_zones": {
+      "pass": true,
+      "paper_untouched": true,
+      "evaluator_untouched": true,
+      "detail": ""
+    },
+    "cell_32b_budget": {
+      "pass": true,
+      "cell_fp64_bytes": 64,
+      "static_assert_32b": true
+    },
+    "build_test_lint": {
+      "pass": true,
+      "cmake_build": true,
+      "ctest_cpu": true,
+      "ctest_cuda": true,
+      "pytest_core": true,
+      "ruff": true,
+      "ty": true,
+      "seconds": 22.122,
+      "failure_tail": ""
+    },
+    "c_property_and_mass": {
+      "pass": true,
+      "cpu_stage_drift_m": 1.7763568394002505e-15,
+      "gpu_stage_drift_m": 8.583068846768072e-07,
+      "cpu_vol_residual": 6.694292280539059e-17,
+      "gpu_vol_residual": 1.858013963684028e-15
+    },
+    "cuda_and_hardware": {
+      "pass": true,
+      "visible_gpu_count": 2,
+      "gpus": [
+        "0, NVIDIA L40S, 46068 MiB",
+        "1, NVIDIA L40S, 46068 MiB"
+      ],
+      "zmm_avx512_insns": 1493,
+      "ymm_avx2_insns": 1820,
+      "fma_packed_insns": 0
+    },
+    "all_passed": true
+  },
+  "speed": {
+    "w1_gpu_2nd_262k_s": 0.047548,
+    "w1_steps": 705,
+    "w2_gpu_2nd_branched_4k_s": 0.075854,
+    "w2_steps": 1649,
+    "w3_cpu_2nd_branched_32k_s": 0.27842,
+    "w3_steps": 422,
+    "w4_ensemble_256_delta_wall_s": 0.053083,
+    "w4_gpu_s": 0.037944,
+    "w5_warm_start_4k_s": 0.005285,
+    "w8_gpu_vjp_4k_s": 0.078023,
+    "w6_cuda_2nd_2m_s": 0.214479,
+    "w6_steps": 233,
+    "w7_dual_l40s_ensemble_512_wall_s": 0.079686,
+    "w7_gpu_s": 0.050291
+  },
+  "accuracy": {
+    "a1_bernoulli_2nd_stage_err_m": 0.00471158,
+    "a1_bernoulli_2nd_q_rel_err": 0.00465449,
+    "a1_detail_cpu_2nd_m": 0.00418001,
+    "a1_detail_cpu_1st_m": 0.00265203,
+    "a2_simple_wave_stage_rmse_m": 0.00373133,
+    "a3_ritter_stage_rmse_m": 0.02351734,
+    "a4_junction_coarse_err": 0.00852205
+  },
+  "x_regime": {
+    "score": 40.0,
+    "max_score": 40.0,
+    "cases": {
+      "r1_dry_tributary_steady": {
+        "pass": true
+      },
+      "r2_dry_tributary_flash_inflow": {
+        "pass": true
+      },
+      "r3_tributary_draining_dry": {
+        "pass": true
+      },
+      "r4_supercritical_tributary_junction": {
+        "pass": true
+      },
+      "r5_supercritical_open_ports": {
+        "pass": true
+      },
+      "r6_tidal_mudflat_port_drying": {
+        "pass": true
+      },
+      "r7_ensemble_fault_isolation": {
+        "pass": true,
+        "healthy_parity_diff_m": 4.76837158203125e-07
+      },
+      "r8_regime_transition_continuity": {
+        "pass": true
+      }
+    }
+  },
+  "x_differentiable": {
+    "implemented": true,
+    "score": 63.82,
+    "max_score": 85.0,
+    "details": {
+      "d1_first_order_fd": {
+        "worst_rel_err": 2.3547082970561248e-07,
+        "fields": {
+          "bed": 1.242930357004544e-08,
+          "manning": 2.3547082970561248e-07,
+          "width": 1.7324742304488532e-09,
+          "initial_area": 3.3546863193782724e-08,
+          "boundary_samples": 1.477103516483646e-09,
+          "source_base": 2.2243580510289907e-07
+        },
+        "points": 10.0
+      },
+      "d2_second_order_junction_fd": {
+        "worst_rel_err": 0.0009861099490869288,
+        "fields": {
+          "bed": 4.980161749199792e-08,
+          "manning": 1.3220107487967115e-07,
+          "width": 5.687034745044649e-06,
+          "initial_area": 0.0009861099490869288
+        },
+        "points": 5.443
+      },
+      "d3_wet_dry_thin_film_fd": {
+        "worst_rel_err": 0.005808773547652773,
+        "fields": {
+          "bed": 0.005808773547652773,
+          "manning": 5.1206827036254265e-08,
+          "width": 0.0026274441894446852,
+          "initial_area": 0.004828591061073904,
+          "source_base": 1.021278898045979e-08
+        },
+        "points": 3.464
+      },
+      "d4_gpu_4k_vjp_parity_and_speed": {
+        "backend": "cuda",
+        "gpu_vs_cpu_rel_l2": 0.00014962258516973867,
+        "forward_s": 0.02261,
+        "vjp_s": 0.07771,
+        "vjp_over_forward_ratio": 3.436,
+        "points": 14.925
+      },
+      "d5_variational_bathymetry_inversion": {
+        "prior_bed_rmse_m": 0.3586,
+        "posterior_bed_rmse_m": 0.0475,
+        "bed_rmse_reduction_frac": 0.8675,
+        "manning_rmse_reduction_frac": 0.713,
+        "seconds": 1.218,
+        "points": 14.987
+      },
+      "d6_api_and_bridge": {
+        "pass": true,
+        "points": 5.0
+      },
+      "d7_batched_ensemble_vjp": {
+        "max_member_rel_err": 0.0,
+        "sequential_16_s": 0.7211,
+        "batched_16_s": 0.0491,
+        "batch_speedup_x": 14.695,
+        "points": 10.0
+      }
+    }
+  },
+  "comparison": {
+    "eligible_to_keep": true,
+    "hard_gates_passed": true,
+    "no_speed_regression": true,
+    "no_accuracy_regression": true,
+    "no_regime_regression": true,
+    "single_gpu_geomean_x": 1.0575,
+    "cpu_speed_x": 0.8206,
+    "speed_geomean_x": 1.0324,
+    "accuracy_geomean_x": 1.0805,
+    "speed_points": 3.189,
+    "accuracy_points": 7.74,
+    "x_points_delta": 9.467,
+    "x_raw_score": 103.82,
+    "total_hillclimb_score": 20.396,
+    "speed_ratios": {
+      "w1_gpu_2nd_262k_s": 1.0956,
+      "w2_gpu_2nd_branched_4k_s": 1.0418,
+      "w3_cpu_2nd_branched_32k_s": 0.8206,
+      "w4_ensemble_256_delta_wall_s": 1.0665,
+      "w5_warm_start_4k_s": 1.0023,
+      "w6_cuda_2nd_2m_s": 1.036,
+      "w7_dual_l40s_ensemble_512_wall_s": 1.0781,
+      "w8_gpu_vjp_4k_s": 1.1574
+    },
+    "accuracy_ratios": {
+      "a1_bernoulli_2nd_stage_err_m": 1.1452,
+      "a1_bernoulli_2nd_q_rel_err": 1.2711,
+      "a2_simple_wave_stage_rmse_m": 0.9904,
+      "a3_ritter_stage_rmse_m": 0.9844,
+      "a4_junction_coarse_err": 1.0239
+    }
+  }
+}
