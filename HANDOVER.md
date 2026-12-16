@@ -36,8 +36,8 @@
 
 - **Round 1 (`hillclimb-v0` [`22b577f`] $\to$ `e5233e0`)**:
   - `benchmarks/hillclimb/SUMMARY_round1.md`, `benchmarks/hillclimb/ledger_round1.jsonl`, `benchmarks/hillclimb/round1_receipt_metal.json` (`+179.760`), `benchmarks/hillclimb/round1_receipt_river_2xl40s.json` (`+196.493`).
-- **Round 2 + Linux `WorkerPool` Closeout (`hillclimb-v1` [`864f150`] $\to$ `57f2eb7`)**:
-  - `benchmarks/hillclimb/SUMMARY.md`, `benchmarks/hillclimb/ledger.jsonl`, `benchmarks/hillclimb/final_receipt_metal.json` (`+28.845` over `v1`), `benchmarks/hillclimb/final_receipt_river_2xl40s.json` (`+35.867` over `v1`, SLURM job `9596`).
+- **Round 2 + Linux `WorkerPool` + Claude Opus Review Hardening (`hillclimb-v1` [`864f150`] $\to$ `971ac4e`)**:
+  - `benchmarks/hillclimb/SUMMARY.md`, `benchmarks/hillclimb/ledger.jsonl`, `benchmarks/hillclimb/final_receipt_metal.json` (`+23.649` over `v1`, `67.12/85` differentiability), `benchmarks/hillclimb/final_receipt_river_2xl40s.json` (`+37.325` over `v1`, `68.48/85` differentiability, SLURM job `9597`).
 
 ---
 

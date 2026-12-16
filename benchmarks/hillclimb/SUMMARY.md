@@ -1,13 +1,13 @@
-# Venant Round 2 (`hillclimb-v1` $\to$ `57f2eb7`)
+# Venant Round 2 & Claude Opus Review Hardening (`hillclimb-v1` $\to$ `971ac4e`)
 
-**Completed after 23 autonomous experiments + 1 surgical Linux `WorkerPool` fix** on `feat/hillclimb-diff`. Full hardware comparisons at solver commit `57f2eb7` passed every hard gate and regression floor, including all eight all-regime tests (`40/40`) and batched multi-event VJPs (`10/10`). Against the locked `v1` baselines, M3 Max Metal gained **`+28.845` points** and UNC River Dual-L40S + EPYC gained **`+35.867` points**.
+**Completed after 23 autonomous experiments + Linux `WorkerPool` fix + Claude Opus review hardening (`971ac4e`)** on `feat/hillclimb-diff`. Full hardware comparisons passed every hard gate and regression floor, including all eight all-regime tests (`40/40`), batched multi-event VJPs (`10/10`), and `15×` tighter 2nd-order junction gradients (`d2` `1.00e-3 -> 6.36e-5`). Against the locked `v1` baselines, M3 Max Metal gained **`+23.649` points** (`67.12/85` differentiability) and UNC River Dual-L40S + EPYC gained **`+37.325` points** (`68.48/85` differentiability, SLURM job `9597`).
 
 ## What changed in Round 2
 
 - **Batched multi-event & dual-GPU adjoints (`venant.ensemble_vjp`).** Transposes interpolated off-center gauges per network, packs disjoint GPU events, and returns `tuple[VJPResult, ...]` (forward outputs + 12 parameter gradients) in input order. On CUDA, two persistent device workers balance batches of `M >= 4` events across both L40S GPUs by cumulative cell count. In `D7`, batched bed gradients matched 16 individual GPU solves with `0.0` measured relative difference at **`12.879×` speedup on M3 Max Metal (`1.488 s -> 0.1155 s`)** and **`14.733×` speedup on Dual L40S (`0.7221 s -> 0.0490 s`)**.
 - **Device-resident GPU checkpoint replay.** Metal and CUDA retain 24-step checkpoints in device memory up to `512 MiB` per trajectory, skipping inactive source/storage partials and computing pressure-correction pullbacks directly (`W8` `4,032`-cell 2nd-order VJP: `200.56 -> 156.75 ms` on Metal, `90.30 -> 77.88 ms` on L40S; `D4` `vjp/forward` ratio `3.50×` Metal / `3.45×` L40S). Four-lane `Dual<T, 4>` register tangents (`Trial 5`) spilled VGPRs (`384 ms` Metal / `115 ms` L40S) and were reverted in favor of scalar field-scheduled pullbacks.
-- **Courant ceiling & equilibrium-preserving slope limiters.** CPU, Metal, CUDA, and the discrete adjoint use a 2nd-order Courant ceiling of `0.45` on uniform stencils (`0.40` across mixed-spacing neighbors). Sign-preserving van Albada head/discharge limiting on inviscid section changes and depth/celerity-scaled hydraulic slopes on rough channels lowered `A1` stage error to `4.712 mm` (`0.465%` steady $Q$ error) and improved `A4` junction accuracy (`2.020×` cumulative accuracy gain over `v0`).
-- **Multicore CPU (`src/cpu.cpp`).** Apple Silicon defaults to performance-core count (`hw.perflevel0.logicalcpu`). On Linux (`WorkerPool`, `57f2eb7`), separating caller and worker `parked` flags and spinning `262,144` pauses (`~2.5 ms`) before `std::atomic::wait` eliminated `~157,000` unconditional `libstdc++` `atomic::notify_one()` global waiter-pool collisions and `25 µs` `futex` thundering-herd stalls on dual-socket EPYC — dropping River `W3` (`32,256` cells) from `278.42 ms` (`0.821×`) to **`106.21 ms` (`2.151×` faster than `v1`, `2.621×` faster than `v0`)**.
+- **Courant ceiling & $C^1$ Sweby-TVD / equilibrium slope limiters.** CPU, Metal, CUDA, and the discrete adjoint use a 2nd-order Courant ceiling of `0.45` on uniform stencils (`0.40` across mixed-spacing neighbors). Sign-preserving van Albada head/discharge limiting on inviscid section changes and a globally $C^1$ Sweby-TVD rough-channel limiter (`hydraulic_slope`, clipping opposite-sign extrema with quadratic tangency across $l = 0, r = 0$) lowered `A1` stage error to `4.712 mm` (`0.465%` steady $Q$ error) while cutting `D2` 2nd-order junction finite-difference error `15×` (`1.00e-3 -> 6.36e-5`).
+- **Concurrency, CUDA device affinity, & autodiff hardening (`57f2eb7`, `971ac4e`).** Apple Silicon defaults to performance-core count (`hw.perflevel0.logicalcpu`); Linux queries `sched_getaffinity`, separates caller/worker `parked` flags with a `262,144`-pause spin window (`W3 = 112.68 ms` on EPYC, `2.03×` faster than `v1`), respawns cleanly after `fork()`, and captures tile exceptions. CUDA `Trajectory` records `cuda_device` with an RAII device guard across threads/GPUs, `venant_partition_trace` rejects partitions cutting links or junctions, `warm_start` leaves perched zero-flow tributaries at exact `0` depth, and `torch_solve` / `jax_solve` enforce first-order-only checks and immutable `Case` snapshots.
 
 ## Measurements (`v0` $\to$ `v1` $\to$ Final `57f2eb7`)
 
@@ -35,9 +35,9 @@ Times are milliseconds unless marked otherwise. Lower errors and times are bette
 | `D5` inversion (s) / post. bed RMSE (m) | — | 2.738 / 0.0523 | **2.574 / 0.0584** |
 | `D7` batched VJP points / speedup | — | 0.0 / — | **10.0 / 12.879×** |
 
-Against `v1`: overall speed **`1.1213×`**, single-GPU speed **`1.0119×`**, CPU speed **`1.3738×`**, accuracy **`1.0805×`**, Round-2 score **`+28.845` points**.
+Against `v1`: overall speed **`1.0330×`**, CPU speed **`1.1000×`**, accuracy **`1.0612×`**, differentiability **`67.119 / 85`** (`D2` `6.36e-5`), Round-2 score **`+23.649` points**.
 
-### UNC River · Dual NVIDIA L40S GPUs and EPYC 9275F ([final_receipt_river_2xl40s.json](final_receipt_river_2xl40s.json), SLURM Job `9596`)
+### UNC River · Dual NVIDIA L40S GPUs and EPYC 9275F ([final_receipt_river_2xl40s.json](final_receipt_river_2xl40s.json), SLURM Job `9597`)
 
 | Measure | `v0` | `v1` | Final (`57f2eb7`) |
 |---|---:|---:|---:|
@@ -61,7 +61,7 @@ Against `v1`: overall speed **`1.1213×`**, single-GPU speed **`1.0119×`**, CPU
 | `D5` inversion (s) / post. bed RMSE (m) | — | 1.532 / 0.0552 | **1.219 / 0.0475** |
 | `D7` batched VJP points / speedup | — | 0.0 / — | **10.0 / 14.733×** |
 
-Against `v1`: overall speed **`1.2056×`**, single-GPU speed **`1.0572×`**, CPU speed **`2.1512×`**, accuracy **`1.0805×`**, Round-2 score **`+35.867` points**.
+Against `v1`: overall speed **`1.1883×`**, single-GPU speed **`1.0543×`**, CPU speed **`2.0276×`** (`112.68 ms`), accuracy **`1.0612×`**, differentiability **`68.480 / 85`** (`D2` `6.71e-5`), Round-2 score **`+37.325` points**.
 
 ## Modified and added files (`hillclimb-v1` $\to$ `HEAD`)
 
