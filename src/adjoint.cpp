@@ -309,7 +309,7 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
     replay.parameters();
     StepWork<Var> work(trace);
     const auto& opts = trace.options;
-    const double cfl = work.second ? std::min(opts.cfl,0.40) : opts.cfl;
+    const double cfl = work.second ? std::min(opts.cfl,second_order_cfl(c)) : opts.cfl;
     std::vector<std::vector<State<double>>> window(Trajectory::window + 1);
     double time_bar = 0.;
     for (auto block = trace.checkpoints.size(); block-- > 0;) {

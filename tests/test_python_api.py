@@ -493,3 +493,29 @@ def test_alternating_cpu_tile_counts() -> None:
         out = venant.solve(case, duration=24, sample_interval=12, backend="cpu", scheme="second", cpu_threads=n)
         np.testing.assert_array_equal(out.final_area, ref.final_area)
         np.testing.assert_array_equal(out.final_discharge, ref.final_discharge)
+
+
+@pytest.mark.parametrize("backend", ["cpu", "metal", "cuda", "cuda-fp64"])
+def test_stationary_second_order_courant_limit(backend: venant.Backend) -> None:
+    net = venant.Network()
+    net.add_reach("r", dx=20, cells=33, bed=0, width=5, initial_stage=2)
+    net.add_wall("r", "left")
+    net.add_wall("r", "right")
+    for requested in (0.25, 0.45, 0.5):
+        try:
+            out = net.solve(duration=100, sample_interval=100, cfl=requested, scheme="second", backend=backend)
+        except RuntimeError as exc:
+            if "unavailable" in str(exc) or "no Metal device" in str(exc) or "no CUDA device" in str(exc):
+                pytest.skip(str(exc))
+            raise
+        assert out.steps == np.ceil(100 * np.sqrt(2 * venant.GRAVITY) / (20 * min(requested, 0.45)))
+        np.testing.assert_array_equal(out.final_area, 10)
+
+    mixed = venant.Network()
+    for name, dx in (("a", 20), ("b", 40)):
+        mixed.add_reach(name, dx=dx, cells=8, bed=0, width=5, initial_stage=2)
+    mixed.add_link("a", "b")
+    mixed.add_wall("a", "left")
+    mixed.add_wall("b", "right")
+    out = mixed.solve(duration=100, sample_interval=100, scheme="second", backend=backend)
+    assert out.steps == np.ceil(100 * np.sqrt(2 * venant.GRAVITY) / (20 * 0.40))

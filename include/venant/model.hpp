@@ -22,6 +22,15 @@ struct Case {
 
 struct Trajectory;
 
+// On equally spaced stencils the 2.15 face transport bound leaves
+// headroom at CFL 0.45. Retain the more conservative limit wherever a
+// shorter neighbor constrains the local step, including across junctions.
+inline double second_order_cfl(const Case& input) {
+    for (const auto& cell : input.cells)
+        if (cell.cfl_dx != cell.dx) return 0.40;
+    return 0.45;
+}
+
 struct Options {
     double duration = 72.0 * 3600.0;
     double sample_interval = 900.0;

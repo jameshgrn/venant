@@ -422,7 +422,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         }
         const float cfl = positive_float(options.cfl);
         *contents<DeviceOptions>(buffers[options_slot]) = {
-            second_order ? std::min(cfl, 0.40f) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
+            second_order ? std::min(cfl, float(second_order_cfl(input))) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
             as_index(input.boundaries.size()), as_index(input.junctions.size()), as_index(input.gauges.size()),
             interval_count, as_index(update_groups), as_index(input.sources.size())
         };

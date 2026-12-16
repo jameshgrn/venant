@@ -180,7 +180,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     const auto times = sample_times(options);
     const auto count = cells.size();
     const bool second_order = scheme == Scheme::second_order;
-    const double effective_cfl = second_order ? std::min(options.cfl, 0.40) : options.cfl;
+    const double effective_cfl = second_order ? std::min(options.cfl, second_order_cfl(input)) : options.cfl;
     const auto requested = options.cpu_threads == 0 ? default_cpu_threads() :
                                                       options.cpu_threads;
     // Small networks run inline to keep dispatch overhead out of the time loop.

@@ -1257,7 +1257,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
 
     const T cfl = positive_scalar<T>(options.cfl);
     *static_cast<DeviceOptions<T>*>(h_ptr(off_options)) = {
-        second_order ? std::min(cfl, T(0.40)) : cfl,
+        second_order ? std::min(cfl, T(second_order_cfl(input))) : cfl,
         positive_scalar<T>(options.max_step),
         as_index(input.cells.size()),
         as_index(input.boundaries.size()),
