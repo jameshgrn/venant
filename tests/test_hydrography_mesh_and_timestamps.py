@@ -455,3 +455,38 @@ def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
             {"reach": ["only"], "length_m": [40.0], "bed": [0.0], "width": [10.0]},
             min_reach_length_m=float("nan"),
         )
+
+
+def test_from_hydrography_custom_active_geometry_column() -> None:
+    gdf_reaches = gpd.GeoDataFrame(
+        {
+            "reach": ["main"],
+            "slope": [2.0e-4],
+            "width": [20.0],
+            "manning": [0.03],
+            "geom": [LineString([(0.0, 0.0), (1000.0, 0.0)])],
+        },
+        geometry="geom",
+        crs="EPSG:32615",
+    )
+    gdf_gauges = gpd.GeoDataFrame(
+        {"name": ["mid"], "pt": [Point(500.0, 10.0)]},
+        geometry="pt",
+        crs="EPSG:32615",
+    )
+    net = venant.Network.from_hydrography(
+        gdf_reaches,
+        max_dx=250.0,
+        outlet_bed=0.0,
+        boundaries={
+            "reach": ["main", "main"],
+            "end": ["left", "right"],
+            "kind": ["discharge", "stage"],
+            "base": [20.0, 2.5],
+        },
+        gauges=gdf_gauges,
+        max_snap_distance_m=25.0,
+    )
+    assert net._reaches["main"].length == pytest.approx(1000.0)
+    assert len(net._gauges) == 1
+    assert net._gauges[0].distance_m == pytest.approx(500.0)

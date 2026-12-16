@@ -9,6 +9,7 @@ __pycache__/
 /notes/
 /.dgov/
 /.worktrees/
+/HANDOVER.md
 *.aux
 *.blg
 *.fdb_latexmk

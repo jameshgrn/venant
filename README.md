@@ -2,7 +2,7 @@
 
 An Apple-silicon Metal, NVIDIA CUDA (single- and multi-GPU), and multicore CPU solver and checkpointed discrete adjoint engine for unsteady 1D Saint-Venant open-channel flow on connected river networks.
 
-`venant` advances total wetted cross-sectional area $A(H)$ and signed discharge $Q$ using a single C++20 header physics core (`include/venant/physics.hpp`, `include/venant/muscl.hpp`) instantiated across CPU (`cpu` FP64, `cpu-fp32`), Apple Metal (`metal`, FP32 + Kahan compensation), and NVIDIA CUDA (`cuda` FP32 + Kahan, `cuda-fp64`). Cross-sections separate trapezoidal active conveyance from quadratic off-channel dead storage, support point and distributed lateral inflows or diversions, and handle dry beds, transcritical transitions, and three-way junctions without crashing while conserving mass.
+`venant` advances total wetted cross-sectional area $A(H)$ and signed discharge $Q$ using a single C++20 header physics core (`include/venant/physics.hpp`, `include/venant/muscl.hpp`) instantiated across CPU (`cpu` FP64, `cpu-fp32`), Apple Metal (`metal`, FP32 + Kahan compensation), and NVIDIA CUDA (`cuda` FP32 + Kahan, `cuda-fp64`). Cross-sections separate trapezoidal active conveyance from quadratic off-channel dead storage, support point and distributed lateral inflows or diversions, and handle dry beds, transcritical transitions, and three-way junctions without `NaN` failures while conserving mass.
 
 ## Build and test
 
@@ -48,7 +48,7 @@ See [AGENTS.md](AGENTS.md) for concise API usage examples and invariants.
 
 ## Numerics and verification
 
-- **First-order path**: Conservative finite-volume update with hydrostatic bed-step reconstruction, $C^1$-blended path-conservative Bernoulli / asymmetric two-wave HLL interface flux (including active compound dead storage via exact characteristic celerity $c_{\mathrm{eff}}$), and closed-form quadratic Manning drag.
+- **First-order path**: Conservative finite-volume update with hydrostatic bed-step reconstruction, Lipschitz-blended path-conservative Bernoulli (for subcritical non-prismatic transitions, including active compound dead storage via exact $c_{\mathrm{eff}}$) and conservative two-wave HLL (for flat prismatic faces, moving bores, and dry/sonic regimes), plus closed-form quadratic Manning drag. First order preserves subcritical moving Bernoulli equilibria on non-prismatic sections; second order converges at $O(\Delta x^2)$.
 - **Second-order path**: Globally $C^1$-smooth Sweby-TVD MUSCL reconstruction (`hydraulic_slope`) of stage and velocity paired with limited section geometry and stiffness-blended two-stage IMEX-RK2 time integration.
 - **GPU execution**: Metal and CUDA keep Kahan-compensated wetted-area state, adaptive CFL step selection, endpoint fluxes, water budgets, warp/SIMD-lane flux exchange, and hydrograph sampling on-device across batched command buffers / CUDA Graphs.
 - **Verification**: `venant verify` (first- and second-order) tests endpoint/CFL validation, discordant-bed junctions, steady Manning flow, compound storage, lateral inflows/diversions, still water over uneven geometry, Ritter dry-bed dam break, backwater reversal, spatial refinement, split/rejoin storage invariance, and CPU/GPU agreement. `venant_accuracy convergence` verifies smooth first- and second-order spatial convergence rates.
@@ -65,4 +65,4 @@ See [AGENTS.md](AGENTS.md) for concise API usage examples and invariants.
   - **Lower Mississippi replay & blind real-SWOT ES-MDA inversion (`2024–2025`, `392 km`)**: [benchmarks/lower_mississippi/README.md](benchmarks/lower_mississippi/README.md)
   - **December 2025 Willamette River Basin flood (`154` COMIDs, `283 km`)**: [benchmarks/willamette/README.md](benchmarks/willamette/README.md)
   - **Jan–Feb 2025 Northern Sacramento–San Joaquin Delta (`64` COMIDs, `173 km`)**: [benchmarks/sacramento_delta/README.md](benchmarks/sacramento_delta/README.md)
-- **Solver papers (pure 1D Saint-Venant GPU solver, Paper 1)**: [paper/arxiv/venant_arxiv.tex](paper/arxiv/venant_arxiv.tex) and [paper/joss/paper.md](paper/joss/paper.md). The `feat/venant-baseline` branch preserves the exact pre-v0.2 snapshot corresponding to Paper 1.
+- **Solver papers (pure 1D Saint-Venant GPU solver, Paper 1)**: [paper/arxiv/venant_arxiv.tex](paper/arxiv/venant_arxiv.tex) and [paper/joss/paper.md](paper/joss/paper.md). Pre-v0.2 Paper-1 solver provenance is preserved on branch `feat/venant-baseline` (commit `bb95cff`), and all Paper-1 TeX/Bib/figure PDFs on this branch remain identical to that snapshot.

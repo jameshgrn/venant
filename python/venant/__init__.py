@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 try:
     __version__ = _package_version("venant")
 except PackageNotFoundError:
-    __version__ = "0.2.0"
+    __version__ = "0+unknown"
 
 __all__ = [
     "__version__",

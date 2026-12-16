@@ -82,7 +82,7 @@ jobs:
       - name: Smoke-test minimal core install
         run: |
           uv sync --frozen --python 3.12 --no-dev
-          uv run --no-sync python -c "import venant; print(venant.__version__)"
+          uv run --no-sync python -c "import venant; n = venant.Network(); n.add_reach('r', cells=4, dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0); n.add_wall('r', 'left'); n.add_wall('r', 'right'); n.add_gauge('g', 'r', 50.0); r = n.solve(duration=30.0, sample_interval=15.0, backend='cpu'); assert r.stage.shape == (3, 1); print(venant.__version__, r.device)"
 
       - name: Sync Python test environment
         run: uv sync --frozen --python 3.12 --extra tabular --extra geo --group dev

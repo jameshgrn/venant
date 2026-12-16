@@ -317,15 +317,20 @@ def run_hard_gates(
                 ]
             )
     eval_sha = _sha256_file(EVALUATOR_PATH)
-    ok_eval = ok_lock
-    if baseline is not None and "evaluator_sha256" in baseline and eval_sha != baseline["evaluator_sha256"]:
-        # Allow post-hillclimb maintenance edits while still surfacing the hash difference.
-        out_paper = (out_paper + " (evaluator updated post-hillclimb)").strip()
+    eval_sha_matches = (
+        True if (baseline is None or "evaluator_sha256" not in baseline) else (eval_sha == baseline["evaluator_sha256"])
+    )
+    ok_eval = ok_lock and eval_sha_matches
     gates["readonly_zones"] = {
         "pass": bool(ok_paper and ok_eval),
         "paper_untouched": ok_paper,
         "evaluator_untouched": ok_eval,
-        "detail": "" if (ok_paper and ok_eval) else f"paper_ok={ok_paper}, eval_ok={ok_eval} ({out_paper})",
+        "evaluator_sha_matches": eval_sha_matches,
+        "detail": (
+            ""
+            if (ok_paper and ok_eval)
+            else f"paper_ok={ok_paper}, lock_ok={ok_lock}, sha_ok={eval_sha_matches} ({out_paper})"
+        ),
     }
 
     # Gate 2: Cell<T> 32B GPU / 64B host ABI budget

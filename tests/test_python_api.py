@@ -384,6 +384,12 @@ def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tm
     assert venant.resolve_backend("auto", cell_count=640, scheme="second", metallib=fake_metallib) == "metal"
     assert venant.resolve_backend("auto", cell_count=1023, scheme="first", metallib=fake_metallib) == "cpu"
     assert venant.resolve_backend("auto", cell_count=1024, scheme="first", metallib=fake_metallib) == "metal"
+    assert (
+        venant.resolve_backend("auto", cell_count=1024, scheme="first", metallib=tmp_path / "missing.metallib") == "cpu"
+    )
+    monkeypatch.setenv("VENANT_METALLIB", str(tmp_path / "missing.metallib"))
+    assert venant.resolve_backend("auto", cell_count=1024, scheme="first") == "cpu"
+    monkeypatch.delenv("VENANT_METALLIB", raising=False)
     assert venant.resolve_backend("cpu", cell_count=5000, scheme="second", metallib=fake_metallib) == "cpu"
     assert venant.resolve_backend("metal", cell_count=10, scheme="second", metallib=fake_metallib) == "metal"
     assert venant.resolve_backend("cuda", cell_count=10, scheme="second") == "cuda"

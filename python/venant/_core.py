@@ -154,8 +154,7 @@ assert _ACTUAL_ITEMSIZES == _EXPECTED_ITEMSIZES, (
     f"ABI struct size mismatch: {_ACTUAL_ITEMSIZES} != {_EXPECTED_ITEMSIZES}"
 )
 
-_PKG_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _PKG_DIR.parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _ERR_BUF_CAP = 1024
 
 
@@ -221,11 +220,10 @@ def _resolve_library_path() -> Path:
         candidates = ("venant_c.dll", "libvenant_c.dll")
     else:
         candidates = ("libvenant_c.so", "libvenant_c.dylib")
-    for directory in (_PKG_DIR, _REPO_ROOT / "build"):
-        for name in candidates:
-            candidate = directory / name
-            if candidate.is_file():
-                return candidate
+    for name in candidates:
+        candidate = _REPO_ROOT / "build" / name
+        if candidate.is_file():
+            return candidate
     expected = _REPO_ROOT / "build" / candidates[0]
     raise FileNotFoundError(
         f"C solver shared library not found at {expected}. Build it with `cmake --build build` or set VENANT_LIB."
@@ -239,9 +237,9 @@ def _resolve_metallib_path(metallib: str | Path | None) -> bytes | None:
     env_metallib = os.environ.get("VENANT_METALLIB")
     if env_metallib:
         return env_metallib.encode("utf-8")
-    for candidate in (_PKG_DIR / "venant.metallib", _REPO_ROOT / "build" / "venant.metallib"):
-        if candidate.is_file():
-            return os.fspath(candidate).encode("utf-8")
+    default_path = _REPO_ROOT / "build" / "venant.metallib"
+    if default_path.is_file():
+        return os.fspath(default_path).encode("utf-8")
     return None
 
 
@@ -627,8 +625,8 @@ def _metal_available() -> bool:
     try:
         lib = _get_library()
         _METAL_DEVICE_AVAILABLE = bool(lib.venant_backend_available(BACKENDS["metal"]))
-    except Exception:
-        _METAL_DEVICE_AVAILABLE = False
+    except OSError:
+        return False
     return _METAL_DEVICE_AVAILABLE
 
 
@@ -639,8 +637,8 @@ def _cuda_available() -> bool:
     try:
         lib = _get_library()
         _CUDA_DEVICE_AVAILABLE = bool(lib.venant_backend_available(BACKENDS["cuda"]))
-    except Exception:
-        _CUDA_DEVICE_AVAILABLE = False
+    except OSError:
+        return False
     return _CUDA_DEVICE_AVAILABLE
 
 
@@ -674,7 +672,8 @@ def resolve_backend(
         return "cuda"
     if not _metal_available():
         return "cpu"
-    if metallib is not None and not Path(metallib).is_file():
+    resolved_metallib = _resolve_metallib_path(metallib)
+    if resolved_metallib is None or not Path(resolved_metallib.decode("utf-8")).is_file():
         return "cpu"
     return "metal"
 

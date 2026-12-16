@@ -439,6 +439,26 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
     assert err_payload["ok"] is False
     assert err_payload["error_type"] == "FileNotFoundError"
 
+    linked_tables = {
+        "cells": [
+            {"reach": "up", "dx": 50.0, "bed": 0.2, "width": 10.0, "initial_stage": 2.2},
+            {"reach": "up", "dx": 50.0, "bed": 0.1, "width": 10.0, "initial_stage": 2.1},
+            {"reach": "dn", "dx": 50.0, "bed": 0.05, "width": 10.0, "initial_stage": 2.05},
+            {"reach": "dn", "dx": 50.0, "bed": 0.0, "width": 10.0, "initial_stage": 2.0},
+        ],
+        "links": [{"upstream_reach": "up", "downstream_reach": "dn"}],
+        "boundaries": [
+            {"reach": "up", "end": "left", "kind": "discharge", "base": 10.0},
+            {"reach": "dn", "end": "right", "kind": "stage", "base": 2.0},
+        ],
+        "sources": [{"reach": "up", "distance_m": 50.0, "base": 5.0, "name": "trib"}],
+        "gauges": [{"name": "out", "reach": "dn", "distance_m": 50.0}],
+        "epoch": "2025-01-01T00:00:00Z",
+    }
+    sql_q = (
+        "SELECT CAST(timestamp AT TIME ZONE 'UTC' AS VARCHAR) AS ts, discharge_m3_s "
+        "FROM res ORDER BY time_s DESC LIMIT 1"
+    )
     linked_resp = handle_mcp_message(
         {
             "jsonrpc": "2.0",
@@ -447,25 +467,11 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
             "params": {
                 "name": "venant_solve",
                 "arguments": {
-                    "tables": {
-                        "cells": [
-                            {"reach": "up", "dx": 50.0, "bed": 0.2, "width": 10.0, "initial_stage": 2.2},
-                            {"reach": "up", "dx": 50.0, "bed": 0.1, "width": 10.0, "initial_stage": 2.1},
-                            {"reach": "dn", "dx": 50.0, "bed": 0.05, "width": 10.0, "initial_stage": 2.05},
-                            {"reach": "dn", "dx": 50.0, "bed": 0.0, "width": 10.0, "initial_stage": 2.0},
-                        ],
-                        "links": [{"upstream_reach": "up", "downstream_reach": "dn"}],
-                        "boundaries": [
-                            {"reach": "up", "end": "left", "kind": "discharge", "base": 10.0},
-                            {"reach": "dn", "end": "right", "kind": "stage", "base": 2.0},
-                        ],
-                        "sources": [{"reach": "up", "distance_m": 50.0, "base": 1.5, "name": "trib"}],
-                        "gauges": [{"name": "out", "reach": "dn", "distance_m": 50.0}],
-                        "epoch": "2025-01-01T00:00:00Z",
-                    },
+                    "tables": linked_tables,
                     "duration": 60.0,
                     "sample_interval": 30.0,
                     "backend": "cpu",
+                    "sql": sql_q,
                 },
             },
         }
@@ -475,6 +481,29 @@ def test_mcp_protocol_and_tools(tmp_path: Path) -> None:
     linked_payload = json.loads(linked_resp["result"]["content"][0]["text"])
     assert linked_payload["ok"] is True
     assert linked_payload["gauges"] == ["out"]
+    assert linked_payload["query_rows"][0]["ts"].startswith("2025-01-01")
+
+    no_src_tables = {k: v for k, v in linked_tables.items() if k != "sources"}
+    no_src_resp = handle_mcp_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "venant_solve",
+                "arguments": {
+                    "tables": no_src_tables,
+                    "duration": 60.0,
+                    "sample_interval": 30.0,
+                    "backend": "cpu",
+                    "sql": sql_q,
+                },
+            },
+        }
+    )
+    assert no_src_resp is not None
+    no_src_payload = json.loads(no_src_resp["result"]["content"][0]["text"])
+    assert linked_payload["query_rows"][0]["discharge_m3_s"] > no_src_payload["query_rows"][0]["discharge_m3_s"]
 
 
 def test_mcp_and_cli_subprocess_stdio() -> None:
