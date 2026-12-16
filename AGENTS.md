@@ -19,9 +19,10 @@ cmake --build build --parallel
 # Fast targeted checks (do not run multi-minute accuracy sweeps routinely):
 ctest --test-dir build -L cpu --output-on-failure
 ctest --test-dir build -L metal --output-on-failure   # or -L cuda on Linux/NVIDIA
-uv run --no-sync pytest -q tests/test_python_api.py tests/test_adjoint.py tests/test_autodiff.py
+uv run --no-sync pytest -q -m "not metal and not cuda and not benchmark"
 uv run --no-sync ruff check python tests benchmarks
-uv run --no-sync ty check python tests
+uv run --no-sync ruff format --check python tests benchmarks
+uv run --no-sync ty check python tests benchmarks
 ```
 
 ## Python API (`python/venant`)
@@ -50,7 +51,8 @@ diags = net.inspect(duration=86400.0)
 assert not [d for d in diags if d.severity == "error"], diags
 
 res = net.solve(duration=86400.0, sample_interval=900.0, backend="auto", scheme="second")
-# Backends: "auto", "cpu", "metal" (Apple Silicon), "cuda" (FP32+Kahan), "cuda-fp64".
+# Forward backends: "auto", "cpu", "cpu-fp32", "metal" (Apple Silicon), "cuda" (FP32+Kahan), "cuda-fp64".
+# Adjoint backends: "auto", "cpu", "metal", "cuda", "cuda-fp64" ("cpu-fp32" is rejected for vjp/value_and_grad).
 
 # Zero-copy SQL query directly over Result via Arrow PyCapsule:
 con = duckdb.connect()
@@ -61,7 +63,7 @@ ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
 ### 2. Tabular & Hydrography Input (`Network.from_tables` / `Network.from_hydrography`)
 
 Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relations (with optional `epoch=...` or `timestamp` columns in `boundary_series` / `source_series` so `Result` / `EnsembleResult` carry UTC `timestamps`):
-- `Network.from_hydrography(reaches, max_dx=500.0, min_reach_length_m=0.0, ...)`: discretizes 1-row-per-reach tables (`reach`, `width`, `length_m` or metric `LineString` `geometry`, `from_node`/`to_node` or `to_reach`, optional `side_slope`, `manning`, `storage_depth`, `storage_slope`, and `slope` [topologically integrated from `outlet_bed`] or `up_bed`/`dn_bed` or `bed`), optionally coalesces short serial sliver reaches (`< min_reach_length_m`), and snaps `Point` / `(x, y)` `gauges`, `sources`, and `source_series` onto reach centerlines.
+- `Network.from_hydrography(reaches, max_dx=500.0, min_reach_length_m=0.0, max_snap_distance_m=..., ...)`: discretizes 1-row-per-reach tables (`reach`, `width`, `length_m` or metric `LineString` `geometry`, `from_node`/`to_node` or `to_reach`, optional `cells`, `dx`, `side_slope`, `manning`, `storage_depth`, `storage_slope`, `initial_stage`/`initial_depth`/`initial_discharge`, and `slope` [topologically integrated from `outlet_bed`] or `up_bed`/`dn_bed` or `bed`), optionally coalesces short serial sliver reaches (`< min_reach_length_m`), and snaps `Point` / `(x, y)` `gauges`, `sources`, and `source_series` onto reach centerlines.
 - `cells` (required for `from_tables`): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `storage_depth`, `storage_slope`, `initial_discharge`.
 - Topology (pass `reaches` **or** explicit `junctions`/`links`):
   - `reaches`: `reach` plus either (`from_node`, `to_node`) or directed `to_reach` (scalar, list, or multi-row edge list; degree-1 external ports, degree-2 cell-to-cell serial links, degree-3 junctions, degree-4+ auto-split into 3-way junctions).
@@ -133,7 +135,7 @@ uv run python -m venant schema
 uv run python -m venant inspect path/to/bundle --duration 86400
 uv run python -m venant warm-start path/to/bundle
 uv run python -m venant solve path/to/bundle --duration 86400 --sample-interval 900 \
-  --backend metal --scheme second --output out.parquet \
+  --backend auto --scheme second --output out.parquet \
   --sql "SELECT gauge, MAX(stage_m) AS peak_stage_m FROM res GROUP BY gauge"
 
 # Zero-dependency stdio MCP server (exposes venant_schema, venant_inspect,
