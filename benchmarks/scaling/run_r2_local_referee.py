@@ -126,8 +126,10 @@ def _matched_fv_steady_profile(
         y0 = b_tot0 * (c[0] + (u[0] if convective else 0.0))
         h_bc_l = max(1e-3, h[0] + (q_in - q[0]) / max(y0, 1e-3))
         a_bc_l = h_bc_l * (b0[0] + side[0] * h_bc_l)
-        dp_bc_l = G * (h[0] - h_bc_l) * (
-            0.5 * b0[0] * (h[0] + h_bc_l) + (side[0] / 3.0) * (h[0] ** 2 + h[0] * h_bc_l + h_bc_l**2)
+        dp_bc_l = (
+            G
+            * (h[0] - h_bc_l)
+            * (0.5 * b0[0] * (h[0] + h_bc_l) + (side[0] / 3.0) * (h[0] ** 2 + h[0] * h_bc_l + h_bc_l**2))
         )
         fq_bc_l = ((q_in * q_in / a_bc_l) if convective else 0.0) - dp_bc_l
 
@@ -137,8 +139,10 @@ def _matched_fv_steady_profile(
         yr = b_tot_r * (c[-1] - (u[-1] if convective else 0.0))
         q_bc_r = q[-1] + yr * (h[-1] - h_bc_r)
         a_bc_r = h_bc_r * (b0[-1] + side[-1] * h_bc_r)
-        dp_bc_r = G * (h_bc_r - h[-1]) * (
-            0.5 * b0[-1] * (h_bc_r + h[-1]) + (side[-1] / 3.0) * (h_bc_r**2 + h_bc_r * h[-1] + h[-1] ** 2)
+        dp_bc_r = (
+            G
+            * (h_bc_r - h[-1])
+            * (0.5 * b0[-1] * (h_bc_r + h[-1]) + (side[-1] / 3.0) * (h_bc_r**2 + h_bc_r * h[-1] + h[-1] ** 2))
         )
         fq_bc_r = ((q_bc_r * q_bc_r / a_bc_r) if convective else 0.0) + dp_bc_r
 
@@ -218,10 +222,26 @@ def run_matched_convective_ablation() -> dict[str, Any]:
 
         # Matched finite-volume convective=True vs convective=False
         eta_fv_sv, _, fr_fv = _matched_fv_steady_profile(
-            np.full(nc, dx_v), bed, bv, np.zeros(nc), np.full(nc, n_p), q_p, h_out_p, convective=True, duration_s=4 * 86400.0
+            np.full(nc, dx_v),
+            bed,
+            bv,
+            np.zeros(nc),
+            np.full(nc, n_p),
+            q_p,
+            h_out_p,
+            convective=True,
+            duration_s=4 * 86400.0,
         )
         eta_fv_li, _, _ = _matched_fv_steady_profile(
-            np.full(nc, dx_v), bed, bv, np.zeros(nc), np.full(nc, n_p), q_p, h_out_p, convective=False, duration_s=4 * 86400.0
+            np.full(nc, dx_v),
+            bed,
+            bv,
+            np.zeros(nc),
+            np.full(nc, n_p),
+            q_p,
+            h_out_p,
+            convective=False,
+            duration_s=4 * 86400.0,
         )
 
         # Production second-order venant
@@ -234,7 +254,9 @@ def run_matched_convective_ablation() -> dict[str, Any]:
             net.add_gauge(f"g{idx:04d}", "p", distance_m=float(xv))
         res_h = net.solve(duration=3 * 86400.0, sample_interval=3 * 86400.0, backend="metal", scheme="second")
         df_h = res_h.to_dataframe()
-        eta_hydro = df_h[df_h["time_s"] == df_h["time_s"].max()].sort_values("gauge")["stage_m"].to_numpy(dtype=np.float64)
+        eta_hydro = (
+            df_h[df_h["time_s"] == df_h["time_s"].max()].sort_values("gauge")["stage_m"].to_numpy(dtype=np.float64)
+        )
 
         pass_meshes[f"dx_{int(dx_v)}m"] = {
             "cells": nc,
@@ -277,10 +299,28 @@ def run_matched_convective_ablation() -> dict[str, Any]:
             else None
         )
         eta_sv, _, fr_sv = _matched_fv_steady_profile(
-            dx_lm, bed_lm, b_lm, m_lm, n_lm_arr, q_br, float(lm_meta["sea_navd88_m"]), exts, convective=True, duration_s=8 * 86400.0
+            dx_lm,
+            bed_lm,
+            b_lm,
+            m_lm,
+            n_lm_arr,
+            q_br,
+            float(lm_meta["sea_navd88_m"]),
+            exts,
+            convective=True,
+            duration_s=8 * 86400.0,
         )
         eta_li, _, _ = _matched_fv_steady_profile(
-            dx_lm, bed_lm, b_lm, m_lm, n_lm_arr, q_br, float(lm_meta["sea_navd88_m"]), exts, convective=False, duration_s=8 * 86400.0
+            dx_lm,
+            bed_lm,
+            b_lm,
+            m_lm,
+            n_lm_arr,
+            q_br,
+            float(lm_meta["sea_navd88_m"]),
+            exts,
+            convective=False,
+            duration_s=8 * 86400.0,
         )
         diff = eta_sv - eta_li
         lm_cases[label] = {
@@ -311,7 +351,15 @@ def run_observed_kahan_residuals_and_time_avg_fallback() -> dict[str, Any]:
         ):
             out_csv = tmp_p / f"{tag}.csv"
             proc = subprocess.run(
-                [str(venant_obs), str(REPO_ROOT / case_rel), str(metallib), str(out_csv), "second", "--backend", "metal"],
+                [
+                    str(venant_obs),
+                    str(REPO_ROOT / case_rel),
+                    str(metallib),
+                    str(out_csv),
+                    "second",
+                    "--backend",
+                    "metal",
+                ],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -360,7 +408,7 @@ def run_observed_kahan_residuals_and_time_avg_fallback() -> dict[str, Any]:
             "min_fallback_fraction": float(np.min(fracs)),
             "daily_fractions": [float(v) for v in fracs],
         }
-        print(f"[Fallback 17-snap] {name}: mean={np.mean(fracs)*100:.4f}% max={np.max(fracs)*100:.4f}%", flush=True)
+        print(f"[Fallback 17-snap] {name}: mean={np.mean(fracs) * 100:.4f}% max={np.max(fracs) * 100:.4f}%", flush=True)
 
     # Fix double-divided mass residual in bench-results/willamette/summary.json and local_review_results.json
     will_sum_p = REPO_ROOT / "bench-results/willamette/summary.json"
@@ -384,7 +432,9 @@ def run_observed_kahan_residuals_and_time_avg_fallback() -> dict[str, Any]:
     sac_td = loc["sacramento_nhd_validation"]["fp32_vs_fp64_tidal_delta"]
     if sac_td["metal_rel_vol_residual"] < 1e-18 and "metal_raw_vol_residual_m3" in sac_td:
         sac_td["metal_rel_vol_residual"] = abs(float(sac_td["metal_raw_vol_residual_m3"]))
-        sac_td["cpu_fp64_rel_vol_residual"] = abs(float(sac_td["cpu_fp64_rel_vol_residual"]) * float(sac_td["gross_boundary_volume_m3"]))
+        sac_td["cpu_fp64_rel_vol_residual"] = abs(
+            float(sac_td["cpu_fp64_rel_vol_residual"]) * float(sac_td["gross_boundary_volume_m3"])
+        )
     w_fp = loc["willamette_fp32_vs_fp64"]
     if w_fp["metal_rel_vol_residual"] < 1e-18 and "metal_raw_vol_residual_m3" in w_fp:
         w_fp["metal_rel_vol_residual"] = abs(float(w_fp["metal_raw_vol_residual_m3"]))
@@ -417,7 +467,9 @@ def run_m3_paired_lisflood_iqr() -> list[dict[str, Any]]:
             fix_dir.mkdir(parents=True, exist_ok=True)
             header = f"ncols {nx}\nnrows {ny}\nxllcorner 0\nyllcorner 0\ncellsize {dx}\nNODATA_value -9999\n"
             (fix_dir / "bed.asc").write_text(header + ("0 " * nx + "\n") * ny, encoding="utf-8")
-            (fix_dir / "start.asc").write_text(header + ("1 " * (nx // 2) + "0 " * (nx // 2) + "\n") * ny, encoding="utf-8")
+            (fix_dir / "start.asc").write_text(
+                header + ("1 " * (nx // 2) + "0 " * (nx // 2) + "\n") * ny, encoding="utf-8"
+            )
             (fix_dir / "r480.par").write_text(
                 f"resroot r\nDEMfile bed.asc\nstartfile start.asc\nfv1\nfpfric 0.0\nsim_time {sim_time}\n"
                 f"initial_tstep {dt}\nadaptoff\nmassint {sim_time}\nsaveint {sim_time}\nqoutput\noutput_precision 9\n",
@@ -438,18 +490,43 @@ def run_m3_paired_lisflood_iqr() -> list[dict[str, Any]]:
                 o480.mkdir(exist_ok=True)
                 o1.mkdir(exist_ok=True)
                 t0 = time.perf_counter()
-                subprocess.run([str(lf_bin), "-metal", "-dirroot", str(o480), "r480.par"], cwd=fix_dir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                subprocess.run(
+                    [str(lf_bin), "-metal", "-dirroot", str(o480), "r480.par"],
+                    cwd=fix_dir,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
                 w480 = time.perf_counter() - t0
                 t1 = time.perf_counter()
-                subprocess.run([str(lf_bin), "-metal", "-dirroot", str(o1), "r1.par"], cwd=fix_dir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                subprocess.run(
+                    [str(lf_bin), "-metal", "-dirroot", str(o1), "r1.par"],
+                    cwd=fix_dir,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
                 w1 = time.perf_counter() - t1
                 w480_l.append(w480)
                 w1_l.append(w1)
                 dwall_l.append(max(1e-4, (w480 - w1) * (480.0 / 479.0)))
             m480, i480 = _med_iqr(w480_l)
             mdw, idw = _med_iqr(dwall_l)
-            rows.append({"nx": nx, "cli_wall_median_s": m480, "cli_wall_iqr_s": i480, "dwall_480step_median_s": mdw, "dwall_480step_iqr_s": idw})
-            print(f"[M3 LISFLOOD IQR] NX={nx:5d} cli={m480:.4f}s (iqr={i480:.4f}s) dwall={mdw:.4f}s (iqr={idw:.4f}s)", flush=True)
+            rows.append(
+                {
+                    "nx": nx,
+                    "cli_wall_median_s": m480,
+                    "cli_wall_iqr_s": i480,
+                    "dwall_480step_median_s": mdw,
+                    "dwall_480step_iqr_s": idw,
+                }
+            )
+            print(
+                f"[M3 LISFLOOD IQR] NX={nx:5d} cli={m480:.4f}s (iqr={i480:.4f}s) dwall={mdw:.4f}s (iqr={idw:.4f}s)",
+                flush=True,
+            )
     return rows
 
 

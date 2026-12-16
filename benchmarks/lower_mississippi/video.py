@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -71,46 +72,60 @@ def render(out):
     profile, speeds, hydrograph = axes
     fig.text(0.10, 0.968, "Lower Mississippi · spring 2025 flood", color=INK, fontsize=16, va="top")
     date_label = fig.text(0.965, 0.969, "", color=INK, ha="right", va="top", fontsize=11)
-    floor = 5 * np.floor((ground.min() - 2.) / 5.)
+    floor = 5 * np.floor((ground.min() - 2.0) / 5.0)
     profile.fill_between(ground_km, floor, ground, color="#d8c8ae", linewidth=0)
     profile.fill_between([-hop - 27, -hop], floor, sea, color="#c6e5ef", linewidth=0)
     profile.plot(ground_km, ground, color=BROWN, lw=1.05, zorder=3, label="Surveyed thalweg")
-    stage_line, = profile.plot(surface_km, surface[0], color=BLUE, lw=1.85, zorder=4, label="Metal water surface")
-    gauge_dots = profile.scatter([upper, belle], [0., 0.], color=ORANGE, marker="o", s=18, zorder=5,
-                                 clip_on=False, label="USGS daily stage")
+    (stage_line,) = profile.plot(surface_km, surface[0], color=BLUE, lw=1.85, zorder=4, label="Metal water surface")
+    gauge_dots = profile.scatter(
+        [upper, belle], [0.0, 0.0], color=ORANGE, marker="o", s=18, zorder=5, clip_on=False, label="USGS daily stage"
+    )
     profile.hlines(sea, -hop - 27, -hop, color=BLUE, lw=1.3)
     profile.vlines(-hop, floor, sea, color=GRAY, ls=":", lw=0.7)
     profile.text(-hop - 13.5, sea + 2, f"Gulf\n{sea:.2f} m", ha="center", va="bottom", color=INK, fontsize=8)
-    profile.set(xlim=(upper + 10, -hop - 27), ylim=(floor, max(23., np.nanmax(stage) + 7.)))
+    profile.set(xlim=(upper + 10, -hop - 27), ylim=(floor, max(23.0, np.nanmax(stage) + 7.0)))
     profile.set_xticks([350, 300, 250, 200, 150, 100, 50, 0])
     style(profile, "Elevation (m NAVD88)")
     profile.legend(loc="lower left", bbox_to_anchor=(-0.011, 1.02), frameon=False, ncol=3)
-    for x, label, align in ((upper, "Baton Rouge", "left"), (belle, "Belle Chasse", "center"),
-                            (0., "Head of Passes", "center")):
-        profile.text(x, profile.get_ylim()[1] - 2., label, ha=align, va="top", fontsize=8.5, color=INK)
+    for x, label, align in (
+        (upper, "Baton Rouge", "left"),
+        (belle, "Belle Chasse", "center"),
+        (0.0, "Head of Passes", "center"),
+    ):
+        profile.text(x, profile.get_ylim()[1] - 2.0, label, ha=align, va="top", fontsize=8.5, color=INK)
 
     speeds.plot(r, early, color=GRAY, ls="--", lw=1.0, label="Early April median")
-    speed_line, = speeds.plot(r, speed[0], color=BLUE, lw=1.65, label="Replay velocity")
+    (speed_line,) = speeds.plot(r, speed[0], color=BLUE, lw=1.65, label="Replay velocity")
     for name, color in (("upper", "#deebef"), ("above_east_outlets", "#edf0ee"), ("delta", "#f2e6dc")):
         speeds.axvspan(*BANDS[name], color=color, alpha=0.8, zorder=0)
-    for x in (39., 16.5, 0.):
+    for x in (39.0, 16.5, 0.0):
         speeds.axvline(x, color=GRAY, ls=":", lw=0.7)
-    speeds.set(xlim=(145., -hop), ylim=(0, 1.06 * speed[:, r <= 145.].max()),
-               xlabel="River distance above Head of Passes (km)")
+    speeds.set(
+        xlim=(145.0, -hop),
+        ylim=(0, 1.06 * speed[:, r <= 145.0].max()),
+        xlabel="River distance above Head of Passes (km)",
+    )
     speeds.set_xticks([140, 120, 100, 80, 60, 40, 20, 0, -20])
     style(speeds, "Mean velocity (m/s)")
     speeds.legend(loc="lower left", bbox_to_anchor=(-0.011, 1.02), frameon=False, ncol=2)
-    speeds.text(39., 0.035 * speeds.get_ylim()[1], "Neptune + other outlets", ha="left", color=INK, fontsize=8)
-    speeds.text(0., 0.035 * speeds.get_ylim()[1], "Southwest Pass", ha="left", color=INK, fontsize=8)
+    speeds.text(39.0, 0.035 * speeds.get_ylim()[1], "Neptune + other outlets", ha="left", color=INK, fontsize=8)
+    speeds.text(0.0, 0.035 * speeds.get_ylim()[1], "Southwest Pass", ha="left", color=INK, fontsize=8)
 
     hydrograph.plot(inflow.noon, inflow.discharge_m3_s / 1000, color=INK, lw=1.6)
-    hydrograph.axvspan(pd.Timestamp(PHASES["early"][0]), pd.Timestamp(PHASES["early"][1]) + pd.Timedelta(days=1),
-                       color="#deebef", zorder=0)
-    hydrograph.axvspan(pd.Timestamp(PHASES["crest"][0]), pd.Timestamp(PHASES["crest"][1]) + pd.Timedelta(days=1),
-                       color="#f2e6dc", zorder=0)
+    hydrograph.axvspan(
+        pd.Timestamp(PHASES["early"][0]),
+        pd.Timestamp(PHASES["early"][1]) + pd.Timedelta(days=1),
+        color="#deebef",
+        zorder=0,
+    )
+    hydrograph.axvspan(
+        pd.Timestamp(PHASES["crest"][0]),
+        pd.Timestamp(PHASES["crest"][1]) + pd.Timedelta(days=1),
+        color="#f2e6dc",
+        zorder=0,
+    )
     cursor = hydrograph.axvline(dates[shown[0]], color=ORANGE, lw=1.25)
-    hydrograph.set(xlim=(dates[shown[0]], dates[shown[-1]]), ylim=(11., 38.),
-                   xlabel="Baton Rouge gauge · 2025")
+    hydrograph.set(xlim=(dates[shown[0]], dates[shown[-1]]), ylim=(11.0, 38.0), xlabel="Baton Rouge gauge · 2025")
     hydrograph.set_xticks(pd.date_range(dates[shown[0]].normalize(), dates[shown[-1]], freq="7D"))
     hydrograph.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
     style(hydrograph, "Inflow (10³ m³/s)")
@@ -122,8 +137,7 @@ def render(out):
         stage_line.set_ydata(surface[i])
         if water is not None:
             water.remove()
-        water = profile.fill_between(surface_km, displayed_ground, surface[i], color="#badde9",
-                                     linewidth=0, zorder=2)
+        water = profile.fill_between(surface_km, displayed_ground, surface[i], color="#badde9", linewidth=0, zorder=2)
         y = stages.loc[dates[i].normalize(), ["baton_rouge", "belle_chasse"]].to_numpy()
         gauge_dots.set_offsets(np.column_stack(([upper, belle], y)))
         speed_line.set_ydata(speed[i])

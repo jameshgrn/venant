@@ -12,7 +12,7 @@ from pyproj import Transformer
 import rasterio
 import requests
 from scipy.interpolate import LinearNDInterpolator
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 from shapely.geometry import LineString, Point
 
 
@@ -22,9 +22,8 @@ BR = (-91.1915556, 30.44566667)
 BELLE = (-89.97784705, 29.85715084)
 HOP = (-89.254722, 29.151111)
 JETTY = (-89.4075, 28.9322)
-SW_SHEETS = ("SW_08_SWP_20131105", "SW_09_SWP_20130830",
-             "SW_10_SWP_20130402", "SW_11_SWP_20130806")
-US_FOOT = 1200. / 3937.
+SW_SHEETS = ("SW_08_SWP_20131105", "SW_09_SWP_20130830", "SW_10_SWP_20130402", "SW_11_SWP_20130806")
+US_FOOT = 1200.0 / 3937.0
 
 
 def project(coords, crs_from=4326):
@@ -52,8 +51,9 @@ def route(project_dir, soundings):
     nodefile = project_dir / "data/derived/mississippi_v17c_nodes.geojson"
     with nodefile.open() as source:
         features = json.load(source)["features"]
-    rows = sorted((f["properties"] for f in features if f["properties"]["dist_out"] < 420_000),
-                  key=lambda f: f["dist_out"])
+    rows = sorted(
+        (f["properties"] for f in features if f["properties"]["dist_out"] < 420_000), key=lambda f: f["dist_out"]
+    )
     points = project([(r["lon"], r["lat"]) for r in rows])
     # Extend the final SWORD reach to the along-channel East Jetty station.
     # Track the deep surveyed fairway across successive transverse slices.
@@ -64,33 +64,44 @@ def route(project_dir, soundings):
     along = (soundings[:, :2] - start) @ axis
     across = (soundings[:, :2] - start) @ cross
     offshore = []
-    for s in np.arange(300., np.linalg.norm(end - start) + 1., 300.):
-        keep = (np.abs(along - s) <= 220.) & (np.abs(across) <= 550.) & (soundings[:, 2] < -10.)
+    for s in np.arange(300.0, np.linalg.norm(end - start) + 1.0, 300.0):
+        keep = (np.abs(along - s) <= 220.0) & (np.abs(across) <= 550.0) & (soundings[:, 2] < -10.0)
         if np.count_nonzero(keep) < 5:
             raise ValueError(f"insufficient deep channel soundings {s:.0f} m seaward of SWORD")
         offshore.append(start + s * axis + np.median(across[keep]) * cross)
     offshore = np.array(offshore)
     offset = (offshore - start) @ cross
     offset = np.convolve(np.pad(offset, (1, 1), mode="edge"), [0.25, 0.5, 0.25], mode="valid")
-    offshore = start + np.arange(1, len(offshore) + 1)[:, None] * 300. * axis + offset[:, None] * cross
+    offshore = start + np.arange(1, len(offshore) + 1)[:, None] * 300.0 * axis + offset[:, None] * cross
     line = LineString(np.vstack((offshore[::-1], points)))
-    stations = {name: line.project(Point(xy)) for name, xy in
-                zip(("baton_rouge", "belle_chasse", "head_of_passes"), project([BR, BELLE, HOP]))}
+    stations = {
+        name: line.project(Point(xy))
+        for name, xy in zip(("baton_rouge", "belle_chasse", "head_of_passes"), project([BR, BELLE, HOP]))
+    }
     return line, stations
 
 
 def sample_coned(vrt, xy):
     tree = ET.parse(vrt).getroot()
-    x0, dx, rx, y0, ry, dy = map(float, tree.findtext("GeoTransform").split(","))
-    if (dx, rx, ry, dy) != (1., 0., 0., -1.):
+    geotransform = tree.findtext("GeoTransform")
+    if geotransform is None:
+        raise ValueError("missing GeoTransform in CoNED VRT")
+    x0, dx, rx, y0, ry, dy = map(float, geotransform.split(","))
+    if (dx, rx, ry, dy) != (1.0, 0.0, 0.0, -1.0):
         raise ValueError("unexpected CoNED VRT pixel geometry")
-    tiles = {}
+    tiles: dict[tuple[int, int], str] = {}
     for source in tree.findall(".//ComplexSource"):
         rect = source.find("DstRect")
-        x, y, width, height = (int(rect.get(k)) for k in ("xOff", "yOff", "xSize", "ySize"))
+        filename = source.findtext("SourceFilename")
+        if rect is None or filename is None:
+            raise ValueError("incomplete ComplexSource entry in CoNED VRT")
+        rect_vals = [rect.get(k) for k in ("xOff", "yOff", "xSize", "ySize")]
+        if any(v is None for v in rect_vals):
+            raise ValueError("missing DstRect attributes in CoNED VRT")
+        x, y, width, height = (int(v) for v in rect_vals if v is not None)
         if x % 4096 or y % 4096 or max(width, height) > 4096:
             raise ValueError("unexpected CoNED tile layout")
-        tiles[(x // 4096, y // 4096)] = source.findtext("SourceFilename")
+        tiles[(x // 4096, y // 4096)] = filename
     cols = np.floor(xy[:, 0] - x0).astype(int)
     rows = np.floor(y0 - xy[:, 1]).astype(int)
     groups = {}
@@ -103,8 +114,12 @@ def sample_coned(vrt, xy):
         ids = np.array(indices)
         c, r = cols[ids] % 4096, rows[ids] % 4096
         url = BASE + tiles[key]
-        with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_HTTP_TIMEOUT="25",
-                          CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif", GDAL_HTTP_MAX_RETRY="2"):
+        with rasterio.Env(
+            GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+            GDAL_HTTP_TIMEOUT="25",
+            CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
+            GDAL_HTTP_MAX_RETRY="2",
+        ):
             with rasterio.open("/vsicurl/" + url) as image:
                 nr, nc = image.height // 4, image.width // 4
                 block = image.read(1, out_shape=(nr, nc), masked=True)
@@ -131,13 +146,13 @@ def sample(project_dir, out):
     soundings = southwest_soundings(project_dir)
     line, stations = route(project_dir, soundings)
     length = stations["baton_rouge"]
-    chainage = np.linspace(0., length, round(length / 500.) + 1)
+    chainage = np.linspace(0.0, length, round(length / 500.0) + 1)
     centers = np.array([line.interpolate(s).coords[0] for s in chainage])
-    upstream = np.array([line.interpolate(min(s + 260., line.length)).coords[0] for s in chainage])
-    downstream = np.array([line.interpolate(max(s - 260., 0.)).coords[0] for s in chainage])
+    upstream = np.array([line.interpolate(min(s + 260.0, line.length)).coords[0] for s in chainage])
+    downstream = np.array([line.interpolate(max(s - 260.0, 0.0)).coords[0] for s in chainage])
     direction = upstream - downstream
-    normal = direction[:, ::-1] * np.array([-1., 1.]) / np.linalg.norm(direction, axis=1)[:, None]
-    offset = np.arange(-1500., 1501., 5.)
+    normal = direction[:, ::-1] * np.array([-1.0, 1.0]) / np.linalg.norm(direction, axis=1)[:, None]
+    offset = np.arange(-1500.0, 1501.0, 5.0)
     xy = centers[:, None, :] + normal[:, None, :] * offset[None, :, None]
     flat = xy.reshape(-1, 2)
     elevations, tiles = sample_coned(vrt, flat)
@@ -147,17 +162,29 @@ def sample(project_dir, out):
     outer = (chainage < stations["head_of_passes"])[:, None] & (~survey.reshape(xy.shape[:2]))
     if outer.any():
         selected = np.flatnonzero(outer.ravel())
-        near, _ = cKDTree(soundings[:, :2]).query(flat[selected])
-        inside = selected[near <= 175.]
+        near, _ = KDTree(soundings[:, :2]).query(flat[selected])
+        inside = selected[near <= 175.0]
         elevations[inside] = LinearNDInterpolator(soundings[:, :2], soundings[:, 2])(flat[inside])
     source = np.where(survey, 1, np.where(np.isfinite(elevations), 2, 0))
-    np.savez_compressed(out / "transects.npz", chainage=chainage, offset=offset, xy=xy,
-                        elevation=elevations.reshape(xy.shape[:2]), source=source.reshape(xy.shape[:2]))
-    manifest = {"projection_epsg": 6344, "vertical_datum": "NAVD88", "chainage_m": stations,
-                "route": str(project_dir / "data/derived/mississippi_v17c_nodes.geojson"),
-                "coned_vrt": BASE + VRT, "coned_sampling_resolution_m": 4,
-                "coned_tiles": tiles, "southwest_raw_sheets": SW_SHEETS,
-                "southwest_raw_offset_ft": -2.97}
+    np.savez_compressed(
+        out / "transects.npz",
+        chainage=chainage,
+        offset=offset,
+        xy=xy,
+        elevation=elevations.reshape(xy.shape[:2]),
+        source=source.reshape(xy.shape[:2]),
+    )
+    manifest = {
+        "projection_epsg": 6344,
+        "vertical_datum": "NAVD88",
+        "chainage_m": stations,
+        "route": str(project_dir / "data/derived/mississippi_v17c_nodes.geojson"),
+        "coned_vrt": BASE + VRT,
+        "coned_sampling_resolution_m": 4,
+        "coned_tiles": tiles,
+        "southwest_raw_sheets": SW_SHEETS,
+        "southwest_raw_offset_ft": -2.97,
+    }
     (out / "survey.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"{len(chainage)} sampled transects over {length / 1000:.1f} km", flush=True)
 

@@ -229,9 +229,9 @@ def render_observed_rivers(repo_root: Path, out_dir: Path, artifact_dir: Path | 
 
     t_start = pd.Timestamp("2025-01-30T00:00:00Z")
     t_end = pd.Timestamp("2025-02-07T00:00:00Z")
-    rv_obs = df_sac_obs[(df_sac_obs["gauge"] == "USGS-11455420") & (df_sac_obs["timestamp"].between(t_start, t_end))].sort_values(
-        "timestamp"
-    )
+    rv_obs = df_sac_obs[
+        (df_sac_obs["gauge"] == "USGS-11455420") & (df_sac_obs["timestamp"].between(t_start, t_end))
+    ].sort_values("timestamp")
     rv_ens = df_sac_ens[(df_sac_ens["gauge"] == "USGS-11455420") & (df_sac_ens["timestamp"].between(t_start, t_end))]
     piv_rv = rv_ens.pivot(index="timestamp", columns="run_id", values="discharge_m3_s").reindex(rv_obs["timestamp"])
 
@@ -330,7 +330,9 @@ def render_observed_rivers(repo_root: Path, out_dir: Path, artifact_dir: Path | 
         ha="center",
         va="top",
     )
-    ax_d.text(17.5, 0.30, "$B_0: 850 \\rightarrow 380$ m\ncontraction", fontsize=6.7, color=C_INK, ha="center", va="bottom")
+    ax_d.text(
+        17.5, 0.30, "$B_0: 850 \\rightarrow 380$ m\ncontraction", fontsize=6.7, color=C_INK, ha="center", va="bottom"
+    )
     ax_d.set_xlim(0.0, 40.0)
     ax_d.set_ylim(0.18, 3.55)
     ax_d.set_xlabel("Distance along 40-km synthetic pass $x$ (km)")
@@ -351,8 +353,7 @@ def render_observed_rivers(repo_root: Path, out_dir: Path, artifact_dir: Path | 
 def main() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     out_dir = repo_root / "paper/arxiv"
-    artifact_dir = Path("/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01")
-    render_observed_rivers(repo_root, out_dir, artifact_dir)
+    render_observed_rivers(repo_root, out_dir, artifact_dir=None)
 
 
 if __name__ == "__main__":

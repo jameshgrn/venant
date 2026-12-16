@@ -91,10 +91,10 @@ def timed_command(command, directory, log_path, environment=None):
 
 def run_lisflood(args, fixture, output):
     env = {**os.environ, "OMP_NUM_THREADS": "1"}
-    wall, log = timed_command([args.lisflood, "-metal", "-v", "-dirroot", str(output), "ritter.par"],
-                              fixture, output / "run.log", env)
-    require("LISFLOOD-FP 8.3" in log and "Metal: Using GPU" in log and "Finished." in log,
-            output / "run.log")
+    wall, log = timed_command(
+        [args.lisflood, "-metal", "-v", "-dirroot", str(output), "ritter.par"], fixture, output / "run.log", env
+    )
+    require("LISFLOOD-FP 8.3" in log and "Metal: Using GPU" in log and "Finished." in log, output / "run.log")
     mass = (output / "r.mass").read_text().splitlines()[-1].split()
     terminal, steps = float(mass[0]), int(mass[3])
     if args.adaptive:
@@ -106,12 +106,18 @@ def run_lisflood(args, fixture, output):
     h = raster(sorted(output.glob("r-*.wd"))[-1])
     q = raster(sorted(output.glob("r-*.Qx"))[-1])
     transverse = raster(sorted(output.glob("r-*.Qy"))[-1])
-    row_spread = max(max(abs(a - b) for a, b in zip(field[0], row, strict=True))
-                     for field in (h, q) for row in field)
+    row_spread = max(max(abs(a - b) for a, b in zip(field[0], row, strict=True)) for field in (h, q) for row in field)
     require(row_spread < 1e-5, ("transverse row spread", row_spread))
     require(max(abs(value) for row in transverse for value in row) < 1e-5, "transverse discharge")
-    return {"backend": "LISFLOOD-FP 8.3 Metal FV1", "wall_s": wall, "solver_s": "", "gpu_s": "",
-            "simulated_s": terminal, "steps": steps, **analytic_error(h[NY // 2], q[NY // 2], terminal)}
+    return {
+        "backend": "LISFLOOD-FP 8.3 Metal FV1",
+        "wall_s": wall,
+        "solver_s": "",
+        "gpu_s": "",
+        "simulated_s": terminal,
+        "steps": steps,
+        **analytic_error(h[NY // 2], q[NY // 2], terminal),
+    }
 
 
 def run_venant(args, fixture, output):
@@ -122,14 +128,21 @@ def run_venant(args, fixture, output):
     wall, log = timed_command(command, fixture, output / "run.log")
     timings = re.search(r"solver_seconds=(\S+) gpu_seconds=(\S+) steps=(\d+)", log)
     require(timings is not None, output / "run.log")
+    assert timings is not None
     with profile.open() as source:
         data = list(csv.DictReader(source))
     require(len(data) == NX, (profile, len(data)))
     h = [float(row["depth_m"]) for row in data]
     q = [float(row["unit_discharge_m2_s"]) for row in data]
-    return {"backend": "venant Metal 1D", "wall_s": wall, "solver_s": float(timings[1]),
-            "gpu_s": float(timings[2]), "simulated_s": args.terminal,
-            "steps": int(timings[3]), **analytic_error(h, q, args.terminal)}
+    return {
+        "backend": "venant Metal 1D",
+        "wall_s": wall,
+        "solver_s": float(timings[1]),
+        "gpu_s": float(timings[2]),
+        "simulated_s": args.terminal,
+        "steps": int(timings[3]),
+        **analytic_error(h, q, args.terminal),
+    }
 
 
 def main():

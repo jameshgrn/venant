@@ -4,6 +4,9 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
+
+pytestmark = pytest.mark.benchmark
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -15,7 +18,6 @@ from benchmarks.sacramento_delta.sword_prior import (  # noqa: E402
     _isotonic_increasing,
     compute_metrics,
 )
-import pytest  # noqa: E402
 
 
 def test_apex_anchored_estuarine_depths_scales_monotonically_and_caps_estuary_flaring() -> None:

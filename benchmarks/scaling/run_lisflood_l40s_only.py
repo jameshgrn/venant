@@ -56,7 +56,9 @@ def _analytic_ritter_check(h: list[float], q: list[float], nx: int, dx: float, t
     q_l1 *= dx / (3.0 * c * terminal * c)
     mass_err = abs(sum(h) - nx / 2.0) / (nx / 2.0)
     if not (depth_l1 < 0.035 and q_l1 < 0.04 and mass_err < 2e-4):
-        raise RuntimeError(f"Ritter analytical gate failed (nx={nx}): depth_l1={depth_l1}, q_l1={q_l1}, mass={mass_err}")
+        raise RuntimeError(
+            f"Ritter analytical gate failed (nx={nx}): depth_l1={depth_l1}, q_l1={q_l1}, mass={mass_err}"
+        )
     return {
         "depth_l1_scaled": depth_l1,
         "discharge_l1_scaled": q_l1,
@@ -219,7 +221,9 @@ def main() -> int:
                     if h_scheme == "second":
                         cmd.append("--adaptive")
                     t0 = time.perf_counter()
-                    proc_h = subprocess.run(cmd, cwd=fix_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+                    proc_h = subprocess.run(
+                        cmd, cwd=fix_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True
+                    )
                     walls_h.append(time.perf_counter() - t0)
                     m_re = re.search(r"solver_seconds=(\S+)\s+gpu_seconds=(\S+)\s+steps=(\d+)", proc_h.stdout)
                     assert m_re is not None
