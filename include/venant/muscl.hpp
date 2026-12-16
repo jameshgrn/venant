@@ -108,6 +108,18 @@ VENANT_HD inline T equilibrium_slope(T a, T b, T dl, T dr) {
     return (l*r)*(l+r)/(l*l+r*r);
 }
 
+// A smooth van Albada mean for the transported slopes in rough
+// channels. Retain bounded geometry and the inviscid shock limiter.
+template<class T>
+VENANT_HD inline T hydraulic_slope(T a, T b, T dl, T dr, T scale, T manning) {
+    if (dl == T(0) || dr == T(0) || manning == T(0)) return limited_slope(a,b,dl,dr);
+    const T l = a/dl, r = b/dr;
+    const T eps = T(1e-4)*scale/(dl+dr);
+    const T l2 = l*l + eps*eps;
+    const T r2 = r*r + eps*eps;
+    return (l*r2+r*l2)/(l2+r2);
+}
+
 template<class T> struct Slopes {
     T bed;
     T width;
@@ -176,8 +188,10 @@ VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> 
         limited_slope(cell.width - left.width, right.width - cell.width, dxl, dxr),
         limited_slope(cell.side_slope - left.side_slope,
                       right.side_slope - cell.side_slope, dxl, dxr),
-        limited_slope(bed_left + (water.h - wl.h), bed_right + (wr.h - water.h), dxl, dxr),
-        limited_slope(water.u - wl.u, wr.u - water.u, dxl, dxr),
+        hydraulic_slope(bed_left + (water.h - wl.h), bed_right + (wr.h - water.h),
+                        dxl, dxr, water.h, cell.manning),
+        hydraulic_slope(water.u - wl.u, wr.u - water.u, dxl, dxr,
+                        detail::sqrt(detail::gravity<T>()*water.h), cell.manning),
     };
     // In an inviscid channel the stationary variables are total head and
     // discharge. Limit their slopes, then use the local subcritical inverse
