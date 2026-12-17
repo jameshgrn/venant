@@ -35,6 +35,12 @@ static_assert(sizeof(VenantBoundarySample) == 16 &&
 static_assert(sizeof(VenantLateralSource) == 56 &&
               sizeof(VenantLateralSource) == sizeof(venant::LateralSource<double>) &&
               alignof(VenantLateralSource) == alignof(venant::LateralSource<double>));
+static_assert(sizeof(VenantStructure) == 80 &&
+              sizeof(VenantStructure) == sizeof(venant::Structure<double>) &&
+              alignof(VenantStructure) == alignof(venant::Structure<double>));
+static_assert(sizeof(VenantStructureGrad) == 32 &&
+              sizeof(VenantStructureGrad) == sizeof(venant::StructureGrad) &&
+              alignof(VenantStructureGrad) == alignof(venant::StructureGrad));
 static_assert(sizeof(VenantSample) == 16 && sizeof(VenantSample) == sizeof(venant::Sample) &&
               alignof(VenantSample) == alignof(venant::Sample));
 
@@ -54,6 +60,10 @@ static_assert(std::is_trivially_copyable_v<VenantBoundarySample> &&
               std::is_trivially_copyable_v<venant::BoundarySample<double>>);
 static_assert(std::is_trivially_copyable_v<VenantLateralSource> &&
               std::is_trivially_copyable_v<venant::LateralSource<double>>);
+static_assert(std::is_trivially_copyable_v<VenantStructure> &&
+              std::is_trivially_copyable_v<venant::Structure<double>>);
+static_assert(std::is_trivially_copyable_v<VenantStructureGrad> &&
+              std::is_trivially_copyable_v<venant::StructureGrad>);
 static_assert(std::is_trivially_copyable_v<VenantSample> &&
               std::is_trivially_copyable_v<venant::Sample>);
 
@@ -149,6 +159,7 @@ int venant_compute_cfl_lengths(size_t cell_count, VenantCell* cells,
                               size_t link_count, const VenantLinks* links,
                               size_t port_count, const VenantPort* ports,
                               size_t junction_count, const VenantJunction* junctions,
+                              size_t structure_count, const VenantStructure* structures,
                               char* err_buf, size_t err_cap) {
     return guarded_call(err_buf, err_cap, [&]() {
         venant::Case input;
@@ -156,6 +167,7 @@ int venant_compute_cfl_lengths(size_t cell_count, VenantCell* cells,
         copy_array(input.links, links, link_count, "links");
         copy_array(input.ports, ports, port_count, "ports");
         copy_array(input.junctions, junctions, junction_count, "junctions");
+        copy_array(input.structures, structures, structure_count, "structures");
         venant::set_cfl_lengths(input);
         for (std::size_t i = 0; i < cell_count; ++i) {
             cells[i].cfl_dx = input.cells[i].cfl_dx;
@@ -221,6 +233,11 @@ int venant_partition_trace(void* trajectory, const uint32_t* ends, size_t count,
                 cell_event[tape.input.ports[j.ports[2]].cell] != e0)
                 throw std::invalid_argument("event partition cuts across 3-way junction");
         }
+        for (const auto& s : tape.input.structures) {
+            const auto e0 = cell_event[tape.input.ports[s.ports[0]].cell];
+            if (cell_event[tape.input.ports[s.ports[1]].cell] != e0)
+                throw std::invalid_argument("event partition cuts across hydraulic structure");
+        }
         tape.event_ends.assign(ends, ends + count);
     });
 }
@@ -271,6 +288,7 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         copy_array(input.boundary_samples, case_view->boundary_samples,
                    case_view->boundary_sample_count, "boundary_samples");
         copy_array(input.sources, case_view->sources, case_view->source_count, "sources");
+        copy_array(input.structures, case_view->structures, case_view->structure_count, "structures");
 
         venant::Options opts;
         opts.duration = options->duration;
@@ -412,12 +430,14 @@ void venant_release_trajectory(void* trajectory) {
 int venant_pullback(const void* trajectory, const double* stage, const double* discharge,
                     const double* final_area, const double* final_discharge,
                     VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
-                    double* source_bases, double* source_scales, char* err_buf, size_t err_cap) {
+                    double* source_bases, double* source_scales, VenantStructureGrad* structures,
+                    char* err_buf, size_t err_cap) {
     return guarded_call(err_buf, err_cap, [&] {
         if (!trajectory || !cells || !initial) throw std::invalid_argument("missing adjoint buffers");
         const auto& tape = *static_cast<const venant::Trajectory*>(trajectory);
         if ((!tape.input.boundaries.empty() && !boundaries) || (!tape.input.boundary_samples.empty() && !samples)
-            || (!tape.input.sources.empty() && (!source_bases || !source_scales)))
+            || (!tape.input.sources.empty() && (!source_bases || !source_scales))
+            || (!tape.input.structures.empty() && !structures))
             throw std::invalid_argument("missing forcing gradient buffers");
         const auto g = venant::pullback(tape, stage, discharge, final_area, final_discharge);
         if (!g.cells.empty()) std::memcpy(cells, g.cells.data(), g.cells.size() * sizeof(VenantCell));
@@ -426,5 +446,7 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
         if (!g.samples.empty()) std::copy(g.samples.begin(), g.samples.end(), samples);
         if (!g.bases.empty()) std::copy(g.bases.begin(), g.bases.end(), source_bases);
         if (!g.scales.empty()) std::copy(g.scales.begin(), g.scales.end(), source_scales);
+        if (!g.structures.empty())
+            std::memcpy(structures, g.structures.data(), g.structures.size() * sizeof(VenantStructureGrad));
     });
 }

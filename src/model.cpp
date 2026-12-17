@@ -48,6 +48,19 @@ void set_cfl_lengths(Case& input) {
             cell.cfl_dx = std::min(cell.cfl_dx, min_dx);
         }
     }
+    for (const auto& s : input.structures) {
+        if (s.ports[0] >= input.ports.size() || s.ports[1] >= input.ports.size()) {
+            continue;
+        }
+        const Index c0 = input.ports[s.ports[0]].cell;
+        const Index c1 = input.ports[s.ports[1]].cell;
+        if (c0 >= count || c1 >= count) {
+            continue;
+        }
+        const double min_dx = std::min(input.cells[c0].dx, input.cells[c1].dx);
+        input.cells[c0].cfl_dx = std::min(input.cells[c0].cfl_dx, min_dx);
+        input.cells[c1].cfl_dx = std::min(input.cells[c1].cfl_dx, min_dx);
+    }
 }
 
 std::vector<double> sample_times(const Options& options) {
@@ -143,13 +156,79 @@ void validate(const Case& input, const Options& options) {
             }
         }
     }
+    for (const auto& s : input.structures) {
+        const auto p0 = assign(s.ports[0]);
+        const auto p1 = assign(s.ports[1]);
+        if (s.kind > tide_gate_structure || !std::isfinite(s.crest) ||
+            !std::isfinite(s.width) || s.width <= 0 ||
+            !std::isfinite(s.discharge_coeff) || s.discharge_coeff <= 0 ||
+            !std::isfinite(s.base) || s.base < 0 ||
+            !std::isfinite(s.amplitude) || !std::isfinite(s.start) ||
+            !std::isfinite(s.duration) || s.duration < 0 ||
+            (s.amplitude != 0 && s.duration == 0) ||
+            (s.base + s.amplitude < 0)) {
+            throw std::invalid_argument("invalid inline hydraulic structure parameters");
+        }
+        if (input.cells[p0.cell].cfl_dx > input.cells[p1.cell].dx ||
+            input.cells[p1.cell].cfl_dx > input.cells[p0.cell].dx) {
+            throw std::invalid_argument("invalid structure CFL length");
+        }
+        if (s.sample_count == 0) continue;
+        const std::size_t first = s.first_sample;
+        const std::size_t length = s.sample_count;
+        if (s.kind == weir_structure || s.amplitude != 0 || length < 2 ||
+            input.boundary_samples.size() >= port_bit || first >= input.boundary_samples.size() ||
+            length > input.boundary_samples.size() - first) {
+            throw std::invalid_argument("invalid structure opening series span");
+        }
+        const auto end = first + length;
+        for (auto i = first; i < end; ++i) {
+            const auto sample = input.boundary_samples[i];
+            if (!std::isfinite(sample.time) || !std::isfinite(sample.value) || sample.value < 0 ||
+                (i != first && !(sample.time > input.boundary_samples[i - 1].time))) {
+                throw std::invalid_argument(
+                    "structure opening series needs finite non-negative openings and increasing times");
+            }
+        }
+        if (input.boundary_samples[first].time > 0 || input.boundary_samples[end - 1].time < options.duration) {
+            throw std::invalid_argument("structure opening series must cover the simulation time");
+        }
+    }
     for (const auto& boundary : input.boundaries) {
-        assign(boundary.port);
-        if (boundary.kind > wall_boundary || !std::isfinite(boundary.base) ||
+        const auto bport = assign(boundary.port);
+        if (boundary.kind > rating_boundary || !std::isfinite(boundary.base) ||
             !std::isfinite(boundary.amplitude) || !std::isfinite(boundary.start) ||
             !std::isfinite(boundary.duration) || boundary.duration < 0 ||
             (boundary.amplitude != 0 && boundary.duration == 0)) {
             throw std::invalid_argument("invalid boundary hydrograph");
+        }
+        if (boundary.kind == normal_boundary) {
+            if (input.cells[bport.cell].manning <= 0) {
+                throw std::invalid_argument("normal-depth boundary requires positive Manning roughness on port cell");
+            }
+            if (boundary.sample_count == 0 && (boundary.base <= 0 || boundary.base + boundary.amplitude <= 0)) {
+                throw std::invalid_argument("normal-depth boundary requires positive slope");
+            }
+        }
+        if (boundary.kind == rating_boundary) {
+            const std::size_t first = boundary.first_sample;
+            const std::size_t length = boundary.sample_count;
+            if (boundary.amplitude != 0 || length < 2 ||
+                input.boundary_samples.size() >= port_bit || first >= input.boundary_samples.size() ||
+                length > input.boundary_samples.size() - first) {
+                throw std::invalid_argument("rating-curve boundary requires at least 2 (stage, discharge) samples");
+            }
+            const auto end = first + length;
+            for (auto i = first; i < end; ++i) {
+                const auto sample = input.boundary_samples[i];
+                if (!std::isfinite(sample.time) || !std::isfinite(sample.value) || sample.value < 0 ||
+                    (i != first && (!(sample.time > input.boundary_samples[i - 1].time) ||
+                                    sample.value < input.boundary_samples[i - 1].value))) {
+                    throw std::invalid_argument(
+                        "rating-curve boundary requires strictly increasing stages and non-negative non-decreasing discharges");
+                }
+            }
+            continue;
         }
         if (boundary.sample_count == 0) continue;
         const std::size_t first = boundary.first_sample;
@@ -163,6 +242,7 @@ void validate(const Case& input, const Options& options) {
         for (auto i = first; i < end; ++i) {
             const auto sample = input.boundary_samples[i];
             if (!std::isfinite(sample.time) || !std::isfinite(sample.value) ||
+                (boundary.kind == normal_boundary && sample.value <= 0) ||
                 (i != first && !(sample.time > input.boundary_samples[i - 1].time))) {
                 throw std::invalid_argument("boundary series needs finite values and increasing times");
             }
@@ -230,12 +310,10 @@ const char* end_label(Index end) {
 }
 
 const char* kind_label(Index kind) {
-    if (kind == discharge_boundary) {
-        return "discharge";
-    }
-    if (kind == stage_boundary) {
-        return "stage";
-    }
+    if (kind == discharge_boundary) return "discharge";
+    if (kind == stage_boundary) return "stage";
+    if (kind == normal_boundary) return "normal";
+    if (kind == rating_boundary) return "rating";
     return "wall";
 }
 
@@ -297,7 +375,7 @@ std::pair<Cell<T>, State<T>> port_face_state(const std::vector<Cell<T>>& cells,
         has_right, has_right ? cells[link.right] : cell,
         has_right ? states[link.right] : st);
     const auto face = endpoint_face(port, recon);
-    return {face_geometry(face), face_state(face)};
+    return {face_geometry(face, cell.manning), face_state(face)};
 }
 
 template<class T>
@@ -312,10 +390,12 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
     std::vector<Cell<T>> cells;
     std::vector<State<T>> states;
     std::vector<Boundary<T>> boundaries;
+    std::vector<Structure<T>> structures;
     std::vector<BoundarySample<T>> samples;
     cells.reserve(cell_count);
     states.reserve(cell_count);
     boundaries.reserve(input.boundaries.size());
+    structures.reserve(input.structures.size());
     samples.reserve(input.boundary_samples.size());
 
     for (const auto& c : input.cells) {
@@ -331,6 +411,13 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
         boundaries.push_back({b.port, b.kind, static_cast<T>(b.base), static_cast<T>(b.amplitude),
                               static_cast<T>(b.start), static_cast<T>(b.duration),
                               b.first_sample, b.sample_count});
+    }
+    for (const auto& s : input.structures) {
+        structures.push_back({{s.ports[0], s.ports[1]}, s.kind, s.first_sample, s.sample_count,
+                              s.reserved, static_cast<T>(s.crest), static_cast<T>(s.width),
+                              static_cast<T>(s.discharge_coeff), static_cast<T>(s.base),
+                              static_cast<T>(s.amplitude), static_cast<T>(s.start),
+                              static_cast<T>(s.duration)});
     }
     for (const auto& pt : input.boundary_samples) {
         samples.push_back({static_cast<T>(pt.time), static_cast<T>(pt.value)});
@@ -376,7 +463,15 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
         const auto w = detail::water(cell, st);
         const T sign = detail::outward_sign<T>(port);
         const T k = detail::impedance(cell, st, w, sign);
+        if (boundary.kind == rating_boundary) {
+            return prefix + "produced nonfinite rating-curve flux" + suffix;
+        }
         const T prescribed = detail::forcing(boundary, time_t, samples_ptr);
+        if (boundary.kind == normal_boundary) {
+            return prefix + "produced nonfinite normal-depth flux (slope=" +
+                   fmt6(static_cast<double>(prescribed)) + ", manning=" +
+                   fmt6(static_cast<double>(cell.manning)) + ")" + suffix;
+        }
         if (boundary.kind == stage_boundary) {
             const T h = prescribed - cell.bed;
             return prefix + "prescribed depth=" + fmt6(static_cast<double>(h)) +
@@ -468,6 +563,28 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
                "; cells " + std::to_string(p1.cell) + ", " + std::to_string(p2.cell) + ", " +
                std::to_string(p3.cell) + ") produced nonfinite flux (" +
                details + ")" + suffix;
+    }
+
+    for (std::size_t idx = 0; idx < structures.size(); ++idx) {
+        const auto s = structures[idx];
+        if (s.ports[0] >= input.ports.size() || s.ports[1] >= input.ports.size()) {
+            continue;
+        }
+        const Port p1 = input.ports[s.ports[0]];
+        const Port p2 = input.ports[s.ports[1]];
+        if (p1.cell >= cell_count || p2.cell >= cell_count) {
+            continue;
+        }
+        const auto [c1, s1] = port_face_state(cells, states, input.links, p1, muscl_endpoint);
+        const auto [c2, s2] = port_face_state(cells, states, input.links, p2, muscl_endpoint);
+        const auto sflux = structure_flux(c1, s1, p1, c2, s2, p2, s, time_t, samples_ptr);
+        if (is_finite_flux(sflux.first) && is_finite_flux(sflux.second)) {
+            continue;
+        }
+        return "at t=" + fmt6(time_d) + " s: structure " + std::to_string(idx) +
+               " (ports " + std::to_string(s.ports[0]) + ", " + std::to_string(s.ports[1]) +
+               "; cells " + std::to_string(p1.cell) + ", " + std::to_string(p2.cell) +
+               ") produced nonfinite flux" + suffix;
     }
 
     return {};

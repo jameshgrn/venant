@@ -17,6 +17,7 @@ from ._core import (
     DRY_DEPTH,
     GRAVITY,
     STATE_DTYPE,
+    STRUCTURE_GRAD_DTYPE,
     Backend,
     Case,
     Result,
@@ -54,6 +55,10 @@ class VJPResult:
     d_boundary_samples: np.ndarray
     d_source_base: np.ndarray
     d_source_scale: np.ndarray
+    d_structure_crest: np.ndarray
+    d_structure_width: np.ndarray
+    d_structure_coeff: np.ndarray
+    d_structure_base: np.ndarray
 
 
 def _cotangent(x: Any, shape: tuple[int, ...], label: str) -> np.ndarray | None:
@@ -90,7 +95,7 @@ class _Recording:
         self.initial_area = case.initial["area"].copy()
         self.gauges = tuple(network._gauges) if network is not None else ()
         self.raw_count = len(case.gauges)
-        self.sizes = (len(case.boundaries), len(case.boundary_samples), len(case.sources))
+        self.sizes = (len(case.boundaries), len(case.boundary_samples), len(case.sources), len(case.structures))
         options.setdefault("scheme", "second")
         for key in ("duration", "sample_interval"):
             if key in options:
@@ -124,10 +129,11 @@ class _Recording:
         z = _cotangent(cf, self.initial_area.shape, "cotangent_final_discharge")
         cells = np.empty(len(self.initial_area), dtype=CELL_DTYPE)
         initial = np.empty(len(self.initial_area), dtype=STATE_DTYPE)
-        b, values, bases = (np.empty(n) for n in self.sizes)
+        b, values, bases = (np.empty(n) for n in self.sizes[:3])
         scales = np.empty_like(bases)
+        structs = np.empty(self.sizes[3], dtype=STRUCTURE_GRAD_DTYPE)
         err = ctypes.create_string_buffer(_ERR_BUF_CAP)
-        arrays = (s, q, a, z, cells, initial, b, values, bases, scales)
+        arrays = (s, q, a, z, cells, initial, b, values, bases, scales, structs)
         status = _get_library().venant_pullback(
             self.handle, *(None if x is None else _data_ptr(x) for x in arrays), err, len(err)
         )
@@ -149,6 +155,10 @@ class _Recording:
             values,
             bases,
             scales,
+            structs["crest"].copy(),
+            structs["width"].copy(),
+            structs["discharge_coeff"].copy(),
+            structs["base"].copy(),
         )
 
 
@@ -391,13 +401,14 @@ def ensemble_vjp(
         finally:
             recording.close()
         out = []
-        b = t = s = 0
+        b = t = s = u = 0
         raw = v.forward
         for j, c in enumerate(s_cases):
             cc, gg = slice(cells[j], cells[j + 1]), slice(gauges[j], gauges[j + 1])
             bb = slice(b, b + len(c.boundaries))
             tt = slice(t, t + len(c.boundary_samples))
             ss = slice(s, s + len(c.sources))
+            uu = slice(u, u + len(c.structures))
             forward = _unpack_member_result(
                 s_nets[j],
                 c.cells,
@@ -422,9 +433,13 @@ def ensemble_vjp(
                     v.d_boundary_samples[tt],
                     v.d_source_base[ss],
                     v.d_source_scale[ss],
+                    v.d_structure_crest[uu],
+                    v.d_structure_width[uu],
+                    v.d_structure_coeff[uu],
+                    v.d_structure_base[uu],
                 )
             )
-            b, t, s = bb.stop, tt.stop, ss.stop
+            b, t, s, u = bb.stop, tt.stop, ss.stop, uu.stop
         return tuple(out)
 
     if resolved in ("cuda", "cuda-fp64") and count >= 4 and _get_library().venant_cuda_device_count() >= 2:

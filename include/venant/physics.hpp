@@ -404,6 +404,314 @@ VENANT_HD inline LateralIncrement<T> resolve_lateral(Cell<T> cell, T u_streamwis
     return {da, u_streamwise * da, -a_available * cell.dx, true};
 }
 
+template<class T> VENANT_HD inline Cell<typename AdTraits<T>::scalar> primal_cell(Cell<T> c) {
+    return {AdTraits<T>::value(c.bed), AdTraits<T>::value(c.width), AdTraits<T>::value(c.side_slope),
+            AdTraits<T>::value(c.dx), AdTraits<T>::value(c.manning), AdTraits<T>::value(c.cfl_dx),
+            AdTraits<T>::value(c.storage_depth), AdTraits<T>::value(c.storage_slope)};
+}
+template<class T> VENANT_HD inline Water<typename AdTraits<T>::scalar> primal_water(Water<T> w) {
+    return {AdTraits<T>::value(w.h), AdTraits<T>::value(w.u)};
+}
+template<class S> VENANT_HD inline Cell<Dual<S>> const_dual_cell(Cell<S> c) {
+    return {{c.bed}, {c.width}, {c.side_slope}, {c.dx}, {c.manning}, {c.cfl_dx},
+            {c.storage_depth}, {c.storage_slope}};
+}
+template<class S> VENANT_HD inline Water<Dual<S>> const_dual_water(Water<S> w) {
+    return {{w.h}, {w.u}};
+}
+
+template<class T> VENANT_HD inline PortFlux<T> wall_port_flux(Cell<T> cell, Water<T> w, T sign) {
+    // The homogeneous flux with a mirror state gives zero mass flow.
+    const T a_conv = conveyance_area(cell, w.h);
+    const T q = w.u * a_conv;
+    const T speed = fabs(w.u) +
+                    (w.h > dry_depth<T>()
+                         ? wave_speed(a_conv, cell.width, cell.side_slope,
+                                      cell.storage_depth, cell.storage_slope, w.h, w.u)
+                         : T(0));
+    return {T(0), q * (w.u + sign * speed)};
+}
+
+template<class T>
+VENANT_HD inline PortFlux<T> discharge_port_flux(Cell<T> cell, State<T> state, Water<T> w,
+                                                 T sign, T k, T prescribed) {
+    const bool wet = w.h > dry_depth<T>();
+    if (k > T(0)) {
+        const T h = w.h + sign * (state.discharge - prescribed) / k;
+        if (h > dry_depth<T>() && h < T(2) * w.h &&
+            fabs(prescribed) <= conveyance_area(cell, h) * sqrt(gravity<T>() * h)) {
+            return open_port(cell, w, h, prescribed);
+        }
+    }
+    if (prescribed == T(0)) {
+        return wall_port_flux(cell, w, sign);
+    }
+    if (sign * prescribed > T(0)) {
+        if (!wet) return {T(0), T(0)};
+        const T capacity = conveyance_area(cell, w.h) * sqrt(gravity<T>() * w.h);
+        const T q = sign * smaller(sign * prescribed, capacity);
+        return {q, q * w.u};
+    }
+    const T hc = positive_cbrt(prescribed * prescribed /
+                               (gravity<T>() * cell.width * cell.width));
+    const T h = larger(w.h, larger(hc, T(10) * dry_depth<T>()));
+    return open_port(cell, w, h, prescribed);
+}
+
+template<class T> VENANT_HD inline T normal_outflow(Cell<T> cell, T h, T slope) {
+    if (!(h > dry_depth<T>()) || !(slope > T(0)) || !(cell.manning > T(0))) {
+        return T(0);
+    }
+    const T a = conveyance_area(cell, h);
+    const T p = cell.width + T(2) * h * sqrt(T(1) + cell.side_slope * cell.side_slope);
+    const T r = a / p;
+    return (a * positive_cbrt(r * r) * sqrt(slope)) / cell.manning;
+}
+
+template<class S> VENANT_HD inline S normal_outflow_dh(Cell<S> cell, S h, S slope) {
+    if (!(h > dry_depth<S>()) || !(slope > S(0)) || !(cell.manning > S(0))) {
+        return S(0);
+    }
+    const S q = normal_outflow(cell, h, slope);
+    const S a = conveyance_area(cell, h);
+    const S b = cell.width + S(2) * cell.side_slope * h;
+    const S dp = S(2) * sqrt(S(1) + cell.side_slope * cell.side_slope);
+    const S p = cell.width + dp * h;
+    return q * ((S(5) / S(3)) * (b / a) - (S(2) / S(3)) * (dp / p));
+}
+
+template<class S> VENANT_HD inline S solve_normal_root(Cell<S> cell, S h0, S k, S q_out, S slope) {
+    const S h_dry = dry_depth<S>();
+    const S f_dry = normal_outflow(cell, h_dry, slope) + k * (h_dry - h0) - q_out;
+    if (f_dry >= S(0)) {
+        return S(0);
+    }
+    S lo = h_dry;
+    S hi = larger(h0, S(10) * h_dry) + S(1);
+    for (int it = 0; it < 32; ++it) {
+        if (normal_outflow(cell, hi, slope) + k * (hi - h0) - q_out >= S(0)) break;
+        hi += hi - lo;
+    }
+    S h = smaller(larger(h0, lo), hi);
+    const S tol = (sizeof(S) == 4 ? S(1e-6) : S(1e-13)) * (fabs(q_out) + k * h0 + S(1));
+    for (int it = 0; it < 16; ++it) {
+        const S val = normal_outflow(cell, h, slope) + k * (h - h0) - q_out;
+        if (fabs(val) <= tol) break;
+        if (val < S(0)) lo = h;
+        else hi = h;
+        const S df = normal_outflow_dh(cell, h, slope) + k;
+        const S trial = df > S(0) ? h - val / df : S(0.5) * (lo + hi);
+        h = (trial > lo && trial < hi) ? trial : S(0.5) * (lo + hi);
+    }
+    return h;
+}
+
+template<class T, bool Active> struct NormalRootImpl {
+    VENANT_HD static inline T run(Cell<T> cell, T h0, T k, T q_out, T slope) {
+        return solve_normal_root(cell, h0, k, q_out, slope);
+    }
+};
+
+template<class T> struct NormalRootImpl<T, true> {
+    VENANT_HD static inline T run(Cell<T> cell, T h0, T k, T q_out, T slope) {
+        using S = typename AdTraits<T>::scalar;
+        const auto pc = primal_cell(cell);
+        const S ph0 = AdTraits<T>::value(h0);
+        const S pk = AdTraits<T>::value(k);
+        const S pq = AdTraits<T>::value(q_out);
+        const S ps = AdTraits<T>::value(slope);
+        const S h_star = solve_normal_root(pc, ph0, pk, pq, ps);
+        if (!(h_star > dry_depth<S>())) {
+            return T(0);
+        }
+        const T res = normal_outflow(cell, T(h_star), slope) + k * (T(h_star) - h0) - q_out;
+        const S df = normal_outflow_dh(pc, h_star, ps) + pk;
+        return AdTraits<T>::implicit_root(h_star, res, df);
+    }
+};
+
+template<class T>
+VENANT_HD inline PortFlux<T> normal_boundary_flux(Cell<T> cell, State<T> state, Water<T> w,
+                                                  T sign, T k, T slope) {
+    if (!(slope > T(0)) || !(cell.manning > T(0))) {
+        return wall_port_flux(cell, w, sign);
+    }
+    if (k > T(0)) {
+        const T q_out_i = sign * state.discharge;
+        const T h_star = NormalRootImpl<T, AdTraits<T>::active != 0>::run(cell, w.h, k, q_out_i, slope);
+        if (!(h_star > dry_depth<T>())) {
+            return {T(0), T(0)};
+        }
+        const T q_out = normal_outflow(cell, h_star, slope);
+        return discharge_port_flux(cell, state, w, sign, k, sign * q_out);
+    }
+    if (!(w.h > dry_depth<T>())) {
+        return {T(0), T(0)};
+    }
+    return discharge_port_flux(cell, state, w, sign, k, sign * normal_outflow(cell, w.h, slope));
+}
+
+template<class T>
+struct RatingEval {
+    T q_out;
+    Index lo;
+    Index hi;
+};
+
+template<class T, class SamplePtr>
+VENANT_HD inline RatingEval<T> eval_rating_curve(Cell<T> cell, State<T> state, Water<T> w,
+                                                 T sign, T k, Index first_sample, Index sample_count,
+                                                 SamplePtr samples) {
+    const Index lo0 = first_sample;
+    const Index hi0 = first_sample + sample_count - 1;
+    const T zi = cell.bed + w.h;
+    const T q_out_i = sign * state.discharge;
+    const T z_lo0 = T(samples[lo0].time);
+    const T q_lo0 = T(samples[lo0].value);
+    const T z_hi0 = T(samples[hi0].time);
+    const T q_hi0 = T(samples[hi0].value);
+    if (!(k > T(0))) {
+        if (!(w.h > dry_depth<T>())) {
+            return {T(0), lo0, lo0};
+        }
+        if (zi <= z_lo0) {
+            return {q_lo0, lo0, lo0};
+        }
+        if (zi >= z_hi0) {
+            const T za = T(samples[hi0 - 1].time);
+            const T qa = T(samples[hi0 - 1].value);
+            const T s = (q_hi0 - qa) / (z_hi0 - za);
+            return {q_hi0 + s * (zi - z_hi0), hi0 - 1, hi0};
+        }
+        Index lo = lo0;
+        Index hi = hi0;
+        while (hi - lo > 1) {
+            const Index mid = lo + (hi - lo) / 2;
+            if (zi < T(samples[mid].time)) hi = mid;
+            else lo = mid;
+        }
+        const T za = T(samples[lo].time);
+        const T qa = T(samples[lo].value);
+        const T zb = T(samples[hi].time);
+        const T qb = T(samples[hi].value);
+        const T frac = (zi - za) / (zb - za);
+        return {qa + frac * (qb - qa), lo, hi};
+    }
+
+    const T g_lo = q_lo0 + k * (z_lo0 - zi) - q_out_i;
+    if (g_lo >= T(0)) {
+        return {q_lo0, lo0, lo0};
+    }
+    const T g_hi = q_hi0 + k * (z_hi0 - zi) - q_out_i;
+    if (g_hi <= T(0)) {
+        const T za = T(samples[hi0 - 1].time);
+        const T qa = T(samples[hi0 - 1].value);
+        const T s = (q_hi0 - qa) / (z_hi0 - za);
+        const T z_star = (q_out_i + k * zi - q_hi0 + s * z_hi0) / (k + s);
+        const T q_star = q_hi0 + s * (z_star - z_hi0);
+        return {larger(T(0), q_star), hi0 - 1, hi0};
+    }
+    Index lo = lo0;
+    Index hi = hi0;
+    while (hi - lo > 1) {
+        const Index mid = lo + (hi - lo) / 2;
+        const T g_mid = T(samples[mid].value) + k * (T(samples[mid].time) - zi) - q_out_i;
+        if (g_mid >= T(0)) hi = mid;
+        else lo = mid;
+    }
+    const T za = T(samples[lo].time);
+    const T qa = T(samples[lo].value);
+    const T zb = T(samples[hi].time);
+    const T qb = T(samples[hi].value);
+    const T s = (qb - qa) / (zb - za);
+    const T z_star = (q_out_i + k * zi - qa + s * za) / (k + s);
+    const T q_star = qa + s * (z_star - za);
+    return {larger(T(0), q_star), lo, hi};
+}
+
+template<class T, class SamplePtr>
+VENANT_HD inline PortFlux<T> rating_boundary_flux(Cell<T> cell, State<T> state, Water<T> w,
+                                                  T sign, T k, Index first_sample, Index sample_count,
+                                                  SamplePtr samples) {
+    const auto eval = eval_rating_curve(cell, state, w, sign, k, first_sample, sample_count, samples);
+    return discharge_port_flux(cell, state, w, sign, k, sign * eval.q_out);
+}
+
+template<class T>
+VENANT_HD inline StructureFlux<T> structure_flux_with_opening(
+        Cell<T> a, State<T> a_state, Port a_port,
+        Cell<T> b, State<T> b_state, Port b_port,
+        Index kind, T crest, T width, T discharge_coeff, T opening) {
+    const auto wa = water(a, a_state);
+    const auto wb = water(b, b_state);
+    const T sa = outward_sign<T>(a_port);
+    const T sb = outward_sign<T>(b_port);
+    const T ka = impedance(a, a_state, wa, sa);
+    const T kb = impedance(b, b_state, wb, sb);
+
+    const T za = a.bed + wa.h;
+    const T zb = b.bed + wb.h;
+    const T h1 = larger(T(0), za - crest);
+    const T h2 = larger(T(0), zb - crest);
+    const T hu = larger(h1, h2);
+    const T h_dry = dry_depth<T>();
+
+    T q_ab = T(0);
+    const bool gate_closed = (kind == gate_structure) && !(opening > h_dry);
+    const bool flap_closed = (kind == tide_gate_structure) && !(za > zb);
+    if (hu > h_dry && !gate_closed && !flap_closed) {
+        const T sqrt2g = sqrt(T(2) * gravity<T>());
+        // Regularized Villemonte-3/8 bidirectional weir: exact free overflow and
+        // smooth finite slope across lake-at-rest (h1 == h2) using only sqrt.
+        const T h1_32 = h1 * sqrt(h1);
+        const T h2_32 = h2 * sqrt(h2);
+        const T hu_32 = hu * sqrt(hu);
+        const T u_s = (h1_32 - h2_32) / hu_32;
+        const T eps = T(1e-2);
+        const T r4 = sqrt(u_s * u_s + eps * eps);
+        const T r8 = sqrt(r4);
+        const T r16 = sqrt(r8);
+        const T r32 = sqrt(r16);
+        const T sub_factor = T(1.00003125) * u_s / (r8 * r32);
+        const T q_weir = (T(2) / T(3)) * discharge_coeff * sqrt2g * width * hu_32 * sub_factor;
+        q_ab = q_weir;
+
+        const bool use_orifice = (kind == gate_structure) ||
+                                 (kind == tide_gate_structure && opening > h_dry);
+        if (use_orifice && hu > opening) {
+            const T w_orif = smoothstep01((hu / opening - T(1)) * T(4));
+            const T dh_signed = (h1 >= h2)
+                ? (h1 - h2 * smoothstep01(h2 / opening))
+                : -(h2 - h1 * smoothstep01(h1 / opening));
+            const T eps_h = T(0.01) * larger(hu, T(0.05));
+            const T dh_reg = dh_signed / sqrt(sqrt(dh_signed * dh_signed + eps_h * eps_h));
+            const T q_orif = discharge_coeff * width * opening * sqrt2g * dh_reg;
+            q_ab = (T(1) - w_orif) * q_weir + w_orif * q_orif;
+        }
+    }
+
+    // Cap structure discharge by donor critical capacity so mass conservation holds identically.
+    if (q_ab > T(0)) {
+        if (!(wa.h > h_dry)) {
+            q_ab = T(0);
+        } else {
+            const T cap_a = conveyance_area(a, wa.h) * sqrt(gravity<T>() * wa.h);
+            q_ab = smaller(q_ab, cap_a);
+        }
+    } else if (q_ab < T(0)) {
+        if (!(wb.h > h_dry)) {
+            q_ab = T(0);
+        } else {
+            const T cap_b = conveyance_area(b, wb.h) * sqrt(gravity<T>() * wb.h);
+            q_ab = larger(q_ab, -cap_b);
+        }
+    }
+
+    const auto fa = discharge_port_flux(a, a_state, wa, sa, ka, sa * q_ab);
+    const auto fb = discharge_port_flux(b, b_state, wb, sb, kb, -sb * q_ab);
+    return {fa, fb};
+}
+
 } // namespace detail
 
 template<class T> VENANT_HD inline T cfl_rate(Cell<T> cell, State<T> state) {
@@ -427,23 +735,22 @@ VENANT_HD inline PortFlux<T> boundary_flux(Cell<T> cell, State<T> state, Port po
     const auto w = detail::water(cell, state);
     const T sign = detail::outward_sign<T>(port);
     if (boundary.kind == wall_boundary) {
-        // The homogeneous flux with a mirror state gives zero mass flow.
-        const T a_conv = conveyance_area(cell, w.h);
-        const T q = w.u * a_conv;
-        const T speed = detail::fabs(w.u) +
-                        (w.h > detail::dry_depth<T>()
-                             ? detail::wave_speed(a_conv, cell.width, cell.side_slope,
-                                                  cell.storage_depth, cell.storage_slope, w.h, w.u)
-                             : T(0));
-        return {T(0), q * (w.u + sign * speed)};
+        return detail::wall_port_flux(cell, w, sign);
     }
 
     const T k = detail::impedance(cell, state, w, sign);
-    const T prescribed = detail::forcing(boundary, time, samples);
     const bool wet = w.h > detail::dry_depth<T>();
     if (k == T(0) && wet && sign * w.u > T(0)) {
         // Both characteristics leave the domain.
         return {state.discharge, state.discharge * w.u};
+    }
+    if (boundary.kind == rating_boundary) {
+        return detail::rating_boundary_flux(cell, state, w, sign, k,
+                                            boundary.first_sample, boundary.sample_count, samples);
+    }
+    const T prescribed = detail::forcing(boundary, time, samples);
+    if (boundary.kind == normal_boundary) {
+        return detail::normal_boundary_flux(cell, state, w, sign, k, prescribed);
     }
     if (boundary.kind == stage_boundary) {
         const T h = detail::larger(T(0), prescribed - cell.bed);
@@ -458,22 +765,25 @@ VENANT_HD inline PortFlux<T> boundary_flux(Cell<T> cell, State<T> state, Port po
                                                   cell, detail::Water<T>{h, T(0)});
         return {sign * f.mass, f.left_momentum};
     }
-    if (k > T(0)) {
-        const T h = w.h + sign * (state.discharge - prescribed) / k;
-        if (h > detail::dry_depth<T>() && h < T(2) * w.h &&
-            detail::fabs(prescribed) <= conveyance_area(cell, h) * detail::sqrt(detail::gravity<T>() * h))
-            return detail::open_port(cell, w, h, prescribed);
-    }
-    if (sign * prescribed >= T(0)) {
-        if (!wet) return {T(0), T(0)};
-        const T capacity = conveyance_area(cell, w.h) * detail::sqrt(detail::gravity<T>() * w.h);
-        const T q = sign * detail::smaller(sign * prescribed, capacity);
-        return {q, q * w.u};
-    }
-    const T hc = detail::positive_cbrt(prescribed * prescribed /
-                                      (detail::gravity<T>() * cell.width * cell.width));
-    const T h = detail::larger(w.h, detail::larger(hc, T(10) * detail::dry_depth<T>()));
-    return detail::open_port(cell, w, h, prescribed);
+    return detail::discharge_port_flux(cell, state, w, sign, k, prescribed);
+}
+
+template<class T>
+VENANT_HD inline StructureFlux<T> structure_flux(
+        Cell<T> a, State<T> a_state, Port a_port,
+        Cell<T> b, State<T> b_state, Port b_port,
+        Structure<T> s, T time,
+#ifdef __METAL_VERSION__
+        device
+#endif
+        const BoundarySample<T>* samples) {
+    const T opening = s.kind == weir_structure
+        ? T(0)
+        : detail::eval_hydrograph(s.base, s.amplitude, s.start, s.duration,
+                                  s.first_sample, s.sample_count, time, samples);
+    return detail::structure_flux_with_opening(a, a_state, a_port, b, b_state, b_port,
+                                               s.kind, s.crest, s.width, s.discharge_coeff,
+                                               detail::larger(T(0), opening));
 }
 
 namespace detail {
@@ -499,22 +809,6 @@ template<class T> VENANT_HD inline PortFlux<T> pool_flux(Cell<T> cell, Water<T> 
     // an artificial momentum sink when the surfaces already match.
     const auto f = reconstructed_flux(cell, Water<T>{w.h, sign * w.u}, cell, Water<T>{h, sign * w.u});
     return {sign * f.mass, f.left_momentum};
-}
-
-template<class T> VENANT_HD inline Cell<typename AdTraits<T>::scalar> primal_cell(Cell<T> c) {
-    return {AdTraits<T>::value(c.bed), AdTraits<T>::value(c.width), AdTraits<T>::value(c.side_slope),
-            AdTraits<T>::value(c.dx), AdTraits<T>::value(c.manning), AdTraits<T>::value(c.cfl_dx),
-            AdTraits<T>::value(c.storage_depth), AdTraits<T>::value(c.storage_slope)};
-}
-template<class T> VENANT_HD inline Water<typename AdTraits<T>::scalar> primal_water(Water<T> w) {
-    return {AdTraits<T>::value(w.h), AdTraits<T>::value(w.u)};
-}
-template<class S> VENANT_HD inline Cell<Dual<S>> const_dual_cell(Cell<S> c) {
-    return {{c.bed}, {c.width}, {c.side_slope}, {c.dx}, {c.manning}, {c.cfl_dx},
-            {c.storage_depth}, {c.storage_slope}};
-}
-template<class S> VENANT_HD inline Water<Dual<S>> const_dual_water(Water<S> w) {
-    return {{w.h}, {w.u}};
 }
 
 template<class T> VENANT_HD inline JunctionFlux<T> finish_pool_junction(

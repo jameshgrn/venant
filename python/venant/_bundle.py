@@ -38,7 +38,7 @@ def save_network(network: Network, directory: str | Path) -> Path:
         pq.write_table(tbl, bundle_dir / f"{name}.parquet")
         row_counts[name] = int(tbl.num_rows)
 
-    for name in ("links", "sources", "source_series"):
+    for name in ("links", "sources", "source_series", "structures", "structure_series"):
         parquet_path = bundle_dir / f"{name}.parquet"
         if name in tables:
             tbl = tables[name]
@@ -99,6 +99,8 @@ def load_network(directory: str | Path) -> Network:
     links_path = bundle_dir / "links.parquet"
     sources_path = bundle_dir / "sources.parquet"
     source_series_path = bundle_dir / "source_series.parquet"
+    structures_path = bundle_dir / "structures.parquet"
+    structure_series_path = bundle_dir / "structure_series.parquet"
     return Network.from_tables(
         tables["cells"],
         junctions=tables["junctions"],
@@ -108,6 +110,8 @@ def load_network(directory: str | Path) -> Network:
         gauges=tables["gauges"],
         sources=pq.read_table(sources_path) if sources_path.is_file() else None,
         source_series=pq.read_table(source_series_path) if source_series_path.is_file() else None,
+        structures=pq.read_table(structures_path) if structures_path.is_file() else None,
+        structure_series=pq.read_table(structure_series_path) if structure_series_path.is_file() else None,
         epoch=manifest.get("epoch"),
     )
 
@@ -150,7 +154,7 @@ def schema_spec() -> dict[str, Any]:
             },
             "topology": (
                 "Every reach 'left' and 'right' endpoint must be assigned to a boundary, "
-                "a serial reach link, or a three-way junction."
+                "a serial reach link, a three-way junction, or an inline hydraulic structure."
             ),
         },
         "input_tables": {
@@ -257,31 +261,42 @@ def schema_spec() -> dict[str, Any]:
                 "constraints": "Must include both 'left' and 'right' reach ends.",
             },
             "boundaries": {
-                "description": "Wall and analytical cosine-pulse boundary conditions at open reach endpoints.",
+                "description": "Wall, normal-depth, and analytical cosine-pulse boundary conditions at open reach endpoints.",
                 "columns": {
                     "reach": {"type": "string", "required": True},
                     "end": {"type": "string", "required": True, "enum": ["left", "right"]},
-                    "kind": {"type": "string", "required": True, "enum": ["wall", "stage", "discharge"]},
-                    "base": {"type": "float64", "required": "required for stage/discharge pulse", "unit": "m or m3/s"},
-                    "amplitude": {"type": "float64", "required": False, "default": 0.0, "unit": "m or m3/s"},
+                    "kind": {
+                        "type": "string",
+                        "required": True,
+                        "enum": ["wall", "stage", "discharge", "normal", "rating"],
+                    },
+                    "base": {
+                        "type": "float64",
+                        "required": "required for stage/discharge/normal pulse",
+                        "unit": "m, m3/s, or m/m",
+                    },
+                    "amplitude": {"type": "float64", "required": False, "default": 0.0, "unit": "m, m3/s, or m/m"},
                     "start": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
                     "duration": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
                 },
             },
             "boundary_series": {
-                "description": "Piecewise-linear time-series boundary conditions at open reach endpoints.",
+                "description": (
+                    "Piecewise-linear time-series (stage/discharge) or stage-discharge rating-curve "
+                    "boundary conditions at open reach endpoints."
+                ),
                 "columns": {
                     "reach": {"type": "string", "required": True},
                     "end": {"type": "string", "required": True, "enum": ["left", "right"]},
                     "kind": {
                         "type": "string",
                         "required": "required unless provided in boundaries",
-                        "enum": ["stage", "discharge"],
+                        "enum": ["stage", "discharge", "rating"],
                     },
                     "time_s": {
                         "type": "float64|timestamp",
                         "required": "exactly one of time_s or timestamp",
-                        "unit": "s",
+                        "unit": "s (or stage m for kind='rating')",
                         "constraints": "strictly increasing, >= 2 rows per endpoint",
                     },
                     "timestamp": {
@@ -290,6 +305,52 @@ def schema_spec() -> dict[str, Any]:
                         "constraints": "strictly increasing UTC/ISO-8601 timestamps",
                     },
                     "value": {"type": "float64", "required": True, "unit": "m or m3/s"},
+                },
+            },
+            "structures": {
+                "description": "Optional inline hydraulic structures connecting two reach endpoints.",
+                "columns": {
+                    "name": {"type": "string", "required": False, "constraints": "unique when provided"},
+                    "kind": {"type": "string", "required": True, "enum": ["weir", "gate", "tide_gate"]},
+                    "upstream_reach": {"type": "string", "required": True},
+                    "upstream_end": {
+                        "type": "string",
+                        "required": False,
+                        "default": "right",
+                        "enum": ["left", "right"],
+                    },
+                    "downstream_reach": {"type": "string", "required": True},
+                    "downstream_end": {
+                        "type": "string",
+                        "required": False,
+                        "default": "left",
+                        "enum": ["left", "right"],
+                    },
+                    "crest": {"type": "float64", "required": True, "unit": "m"},
+                    "width": {"type": "float64", "required": True, "unit": "m", "constraints": "> 0"},
+                    "discharge_coeff": {"type": "float64", "required": False, "constraints": "> 0"},
+                    "opening": {"type": "float64", "required": False, "unit": "m", "constraints": ">= 0"},
+                    "amplitude": {"type": "float64", "required": False, "default": 0.0, "unit": "m"},
+                    "start": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
+                    "duration": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
+                },
+            },
+            "structure_series": {
+                "description": "Optional piecewise-linear gate opening schedules indexed by structure name.",
+                "columns": {
+                    "name": {"type": "string", "required": True},
+                    "time_s": {
+                        "type": "float64|timestamp",
+                        "required": "exactly one of time_s or timestamp",
+                        "unit": "s",
+                        "constraints": "strictly increasing, >= 2 rows per structure",
+                    },
+                    "timestamp": {
+                        "type": "timestamp[ns, tz=UTC]|string",
+                        "required": "exactly one of time_s or timestamp",
+                        "constraints": "strictly increasing UTC/ISO-8601 timestamps",
+                    },
+                    "opening": {"type": "float64", "required": True, "unit": "m", "constraints": ">= 0"},
                 },
             },
             "gauges": {

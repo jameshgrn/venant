@@ -15,9 +15,15 @@ from ._core import (
     BOUNDARY_SAMPLE_DTYPE,
     CELL_DTYPE,
     DISCHARGE_BOUNDARY,
+    DRY_DEPTH,
+    GATE_STRUCTURE,
+    GRAVITY,
     LEFT_END,
+    NORMAL_BOUNDARY,
+    RATING_BOUNDARY,
     RIGHT_END,
     STAGE_BOUNDARY,
+    TIDE_GATE_STRUCTURE,
     WALL_BOUNDARY,
     _check_status,
     _data_ptr,
@@ -325,9 +331,186 @@ def _evaluate_boundary_at(
     t0: float,
 ) -> float:
     _, kind_id, base, amplitude, start, duration, first_sample, sample_count = boundary
-    if kind_id == WALL_BOUNDARY:
+    if kind_id in (WALL_BOUNDARY, RATING_BOUNDARY):
         return 0.0
     return _evaluate_forcing_at(base, amplitude, start, duration, first_sample, sample_count, samples, t0)
+
+
+def _normal_stage_for_discharge(cell: np.void, slope: float, q_out: float) -> float:
+    bed = float(cell["bed"])
+    if q_out <= 0.0:
+        return bed
+    manning = float(cell["manning"])
+    if manning <= 0.0 or slope <= 0.0:
+        raise ValueError("warm_start normal boundary requires positive manning and slope")
+    width = float(cell["width"])
+    side = float(cell["side_slope"])
+    dp = 2.0 * float(np.hypot(1.0, side))
+    coeff = float(np.sqrt(slope)) / manning
+
+    def q_of_h(h: float) -> float:
+        if h <= 0.0:
+            return 0.0
+        a = h * (width + side * h)
+        p = width + dp * h
+        r = a / p
+        return a * (r ** (2.0 / 3.0)) * coeff
+
+    hi = 1.0
+    while q_of_h(hi) < q_out:
+        hi *= 2.0
+        if hi > 1e6:
+            raise ValueError("warm_start normal depth failed to bracket target discharge")
+    h_n = float(brentq(lambda h: q_of_h(h) - q_out, 0.0, hi, xtol=1e-13, rtol=1e-13))
+    dx_half = 0.5 * float(cell["dx"])
+    return bed + h_n - min(slope * dx_half, 0.25 * h_n)
+
+
+def _rating_stage_for_discharge(stages: np.ndarray, discharges: np.ndarray, q_out: float) -> float:
+    if q_out <= float(discharges[0]):
+        return float(stages[0])
+    if q_out >= float(discharges[-1]):
+        dq = float(discharges[-1] - discharges[-2])
+        dz = float(stages[-1] - stages[-2])
+        if dq > 0.0:
+            return float(stages[-1] + (q_out - float(discharges[-1])) * dz / dq)
+        return float(stages[-1])
+    hi = int(np.searchsorted(discharges, q_out, side="left"))
+    lo = max(0, hi - 1)
+    dq = float(discharges[hi] - discharges[lo])
+    if dq <= 0.0:
+        return float(stages[lo])
+    frac = (q_out - float(discharges[lo])) / dq
+    return float(stages[lo] + frac * (float(stages[hi]) - float(stages[lo])))
+
+
+def _smoothstep01(x: float) -> float:
+    t = min(max(x, 0.0), 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _structure_discharge(
+    kind: int,
+    crest: float,
+    width: float,
+    cd: float,
+    opening: float,
+    za: float,
+    zb: float,
+) -> float:
+    h1 = max(0.0, za - crest)
+    h2 = max(0.0, zb - crest)
+    hu = max(h1, h2)
+    if hu <= DRY_DEPTH:
+        return 0.0
+    if kind == GATE_STRUCTURE and opening <= DRY_DEPTH:
+        return 0.0
+    if kind == TIDE_GATE_STRUCTURE and za <= zb:
+        return 0.0
+    sqrt2g = float(np.sqrt(2.0 * GRAVITY))
+    h1_32 = h1 * float(np.sqrt(h1))
+    h2_32 = h2 * float(np.sqrt(h2))
+    hu_32 = hu * float(np.sqrt(hu))
+    u_s = (h1_32 - h2_32) / hu_32
+    r4 = float(np.sqrt(u_s * u_s + 1e-4))
+    r8 = float(np.sqrt(r4))
+    r16 = float(np.sqrt(r8))
+    r32 = float(np.sqrt(r16))
+    sub_factor = 1.00003125 * u_s / (r8 * r32)
+    q_weir = (2.0 / 3.0) * cd * sqrt2g * width * hu_32 * sub_factor
+    use_orifice = kind == GATE_STRUCTURE or (kind == TIDE_GATE_STRUCTURE and opening > DRY_DEPTH)
+    if use_orifice and hu > opening:
+        w_orif = _smoothstep01((hu / opening - 1.0) * 4.0)
+        dh_signed = (h1 - h2 * _smoothstep01(h2 / opening)) if h1 >= h2 else -(h2 - h1 * _smoothstep01(h1 / opening))
+        eps_h = 0.01 * max(hu, 0.05)
+        dh_reg = dh_signed / float(np.sqrt(np.sqrt(dh_signed * dh_signed + eps_h * eps_h)))
+        q_orif = cd * width * opening * sqrt2g * dh_reg
+        return (1.0 - w_orif) * q_weir + w_orif * q_orif
+    return q_weir
+
+
+def _invert_structure_head(
+    kind: int,
+    name: str,
+    crest: float,
+    width: float,
+    cd: float,
+    opening: float,
+    z_known: float,
+    from_end: int,
+    q_ab: float,
+) -> float:
+    if abs(q_ab) <= 1e-12:
+        return z_known
+    if kind == TIDE_GATE_STRUCTURE and q_ab < -1e-12:
+        raise ValueError(f"warm_start tide gate {name!r} blocks reverse steady flow ({q_ab:.3g} m^3/s)")
+    if kind == GATE_STRUCTURE and opening <= DRY_DEPTH:
+        raise ValueError(f"warm_start closed gate {name!r} cannot convey steady flow ({q_ab:.3g} m^3/s)")
+
+    if from_end == RIGHT_END:
+        zb = z_known
+        if q_ab > 0.0:
+            lo = max(crest, zb)
+            hi = lo + 1.0
+            while _structure_discharge(kind, crest, width, cd, opening, hi, zb) < q_ab:
+                hi += hi - lo
+                if hi - lo > 1e6:
+                    raise ValueError(f"warm_start failed to bracket headwater at structure {name!r}")
+            return float(
+                brentq(
+                    lambda za: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
+                    lo,
+                    hi,
+                    xtol=1e-12,
+                    rtol=1e-12,
+                )
+            )
+        q_min = _structure_discharge(kind, crest, width, cd, opening, crest, zb)
+        if q_min > q_ab + 1e-9 * abs(q_ab):
+            raise ValueError(f"warm_start tailwater at structure {name!r} cannot supply reverse flow {q_ab:.3g} m^3/s")
+        if abs(q_min - q_ab) <= 1e-9 * abs(q_ab):
+            return crest
+        return float(
+            brentq(
+                lambda za: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
+                crest,
+                zb,
+                xtol=1e-12,
+                rtol=1e-12,
+            )
+        )
+
+    za = z_known
+    if q_ab > 0.0:
+        q_max = _structure_discharge(kind, crest, width, cd, opening, za, crest)
+        if q_max < q_ab - 1e-9 * abs(q_ab):
+            raise ValueError(f"warm_start headwater at structure {name!r} cannot pass steady flow {q_ab:.3g} m^3/s")
+        if abs(q_max - q_ab) <= 1e-9 * abs(q_ab):
+            return crest
+        return float(
+            brentq(
+                lambda zb: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
+                crest,
+                za,
+                xtol=1e-12,
+                rtol=1e-12,
+            )
+        )
+    lo = max(crest, za)
+    hi = lo + 1.0
+    while _structure_discharge(kind, crest, width, cd, opening, za, hi) > q_ab:
+        hi += hi - lo
+        if hi - lo > 1e6:
+            raise ValueError(f"warm_start failed to bracket tailwater at structure {name!r}")
+    return float(
+        brentq(
+            lambda zb: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
+            lo,
+            hi,
+            xtol=1e-12,
+            rtol=1e-12,
+        )
+    )
 
 
 def _reach_cell_discharges(q_left: float, r_qlat: np.ndarray) -> np.ndarray:
@@ -427,37 +610,52 @@ def _evaluate_spanning_plan(
     tree_steps: list[tuple[int, int, int, int]],
     chords: list[int],
     reach_cells: list[np.ndarray],
-    reach_nodes: list[tuple[int, int]],
+    edge_nodes: list[tuple[int, int]],
     stage_seeds: dict[int, float],
     discharges: np.ndarray,
-    reach_qlats: list[np.ndarray],
+    edge_qlats: list[np.ndarray],
+    open_structures: list[tuple[int, str, float, float, float, float]] | tuple[()] = (),
 ) -> tuple[list[np.ndarray], np.ndarray]:
+    n_reaches = len(reach_cells)
     node_stage: dict[int, float] = dict(stage_seeds)
-    reach_stages: list[np.ndarray | None] = [None] * len(reach_cells)
+    reach_stages: list[np.ndarray | None] = [None] * n_reaches
 
-    for r_idx, from_end, u_node, v_node in tree_steps:
-        stages, z_v = _integrate_reach(
-            reach_cells[r_idx], from_end, node_stage[u_node], float(discharges[r_idx]), reach_qlats[r_idx]
-        )
-        reach_stages[r_idx] = stages
-        node_stage[v_node] = z_v
+    for e_idx, from_end, u_node, v_node in tree_steps:
+        if e_idx < n_reaches:
+            stages, z_v = _integrate_reach(
+                reach_cells[e_idx], from_end, node_stage[u_node], float(discharges[e_idx]), edge_qlats[e_idx]
+            )
+            reach_stages[e_idx] = stages
+            node_stage[v_node] = z_v
+        else:
+            kind, name, crest, width, cd, opening = open_structures[e_idx - n_reaches]
+            node_stage[v_node] = _invert_structure_head(
+                kind, name, crest, width, cd, opening, node_stage[u_node], from_end, float(discharges[e_idx])
+            )
 
     residuals = np.empty(len(chords), dtype=np.float64)
-    for m, r_idx in enumerate(chords):
-        n_left, n_right = reach_nodes[r_idx]
-        q_left = float(discharges[r_idx])
-        q_mid = q_left + 0.5 * float(np.sum(reach_qlats[r_idx]))
-        if q_mid >= 0.0:
-            stages, z_left_pred = _integrate_reach(
-                reach_cells[r_idx], RIGHT_END, node_stage[n_right], q_left, reach_qlats[r_idx]
+    for m, e_idx in enumerate(chords):
+        n_left, n_right = edge_nodes[e_idx]
+        q_left = float(discharges[e_idx])
+        if e_idx < n_reaches:
+            q_mid = q_left + 0.5 * float(np.sum(edge_qlats[e_idx]))
+            if q_mid >= 0.0:
+                stages, z_left_pred = _integrate_reach(
+                    reach_cells[e_idx], RIGHT_END, node_stage[n_right], q_left, edge_qlats[e_idx]
+                )
+                residuals[m] = z_left_pred - node_stage[n_left]
+            else:
+                stages, z_right_pred = _integrate_reach(
+                    reach_cells[e_idx], LEFT_END, node_stage[n_left], q_left, edge_qlats[e_idx]
+                )
+                residuals[m] = node_stage[n_right] - z_right_pred
+            reach_stages[e_idx] = stages
+        else:
+            kind, name, crest, width, cd, opening = open_structures[e_idx - n_reaches]
+            z_left_pred = _invert_structure_head(
+                kind, name, crest, width, cd, opening, node_stage[n_right], RIGHT_END, q_left
             )
             residuals[m] = z_left_pred - node_stage[n_left]
-        else:
-            stages, z_right_pred = _integrate_reach(
-                reach_cells[r_idx], LEFT_END, node_stage[n_left], q_left, reach_qlats[r_idx]
-            )
-            residuals[m] = node_stage[n_right] - z_right_pred
-        reach_stages[r_idx] = stages
 
     return [s for s in reach_stages if s is not None], residuals
 
@@ -483,17 +681,19 @@ def _tree_discharges(
 
 def _solve_discharge_and_stages(
     reach_cells: list[np.ndarray],
-    reach_nodes: list[tuple[int, int]],
-    stage_seeds: dict[int, float],
+    edge_nodes: list[tuple[int, int]],
+    stage_root_nodes: dict[int, float],
+    resolve_stage_seeds: Any,
     a_eq: np.ndarray,
     b_eq: np.ndarray,
-    reach_qlats: list[np.ndarray],
+    edge_qlats: list[np.ndarray],
+    open_structures: list[tuple[int, str, float, float, float, float]],
 ) -> tuple[np.ndarray, list[np.ndarray]]:
-    n_reaches = len(reach_cells)
+    n_edges = len(edge_nodes)
     if len(a_eq) == 0:
         rank = 0
-        q_part = np.zeros(n_reaches, dtype=np.float64)
-        vt = np.eye(n_reaches, dtype=np.float64)
+        q_part = np.zeros(n_edges, dtype=np.float64)
+        vt = np.eye(n_edges, dtype=np.float64)
     else:
         _, singular, vt = np.linalg.svd(a_eq, full_matrices=True)
         tol = max(a_eq.shape) * np.finfo(np.float64).eps * (float(singular[0]) if singular[0] > 0.0 else 1.0)
@@ -504,11 +704,18 @@ def _solve_discharge_and_stages(
         if res > 1e-6 * scale:
             raise ValueError(f"inconsistent steady discharge boundaries (residual {res:.3e})")
 
-    tree_steps, chords = _build_spanning_plan(reach_nodes, stage_seeds, q_part, reach_qlats)
-    nullity = n_reaches - rank
+    tree_steps, chords = _build_spanning_plan(edge_nodes, stage_root_nodes, q_part, edge_qlats)
+    nullity = n_edges - rank
     if nullity == 0:
         stages, _ = _evaluate_spanning_plan(
-            tree_steps, chords, reach_cells, reach_nodes, stage_seeds, q_part, reach_qlats
+            tree_steps,
+            chords,
+            reach_cells,
+            edge_nodes,
+            resolve_stage_seeds(q_part),
+            q_part,
+            edge_qlats,
+            open_structures,
         )
         return q_part, stages
 
@@ -524,7 +731,14 @@ def _solve_discharge_and_stages(
         def residual_vec(alpha: np.ndarray) -> np.ndarray:
             q_trial = q_part + null_basis.T @ alpha
             _, mismatch = _evaluate_spanning_plan(
-                plan_tree, plan_chords, reach_cells, reach_nodes, stage_seeds, q_trial, reach_qlats
+                plan_tree,
+                plan_chords,
+                reach_cells,
+                edge_nodes,
+                resolve_stage_seeds(q_trial),
+                q_trial,
+                edge_qlats,
+                open_structures,
             )
             return mismatch
 
@@ -549,9 +763,9 @@ def _solve_discharge_and_stages(
             q_scale = max(1.0, float(np.max(np.abs(q_part))), float(np.max(np.abs(b_eq))) if len(b_eq) else 1.0)
             null_vec = null_basis[0]
             candidates = [0.0, float(alpha_best[0])]
-            for r_idx in range(n_reaches):
-                if abs(float(null_vec[r_idx])) > 1e-12:
-                    candidates.append(float(-q_part[r_idx] / null_vec[r_idx]))
+            for e_idx in range(n_edges):
+                if abs(float(null_vec[e_idx])) > 1e-12:
+                    candidates.append(float(-q_part[e_idx] / null_vec[e_idx]))
             step = 0.05 * q_scale
             for _ in range(14):
                 candidates.extend((-step, step))
@@ -570,7 +784,7 @@ def _solve_discharge_and_stages(
 
     alpha_opt, res_opt = solve_with_plan(tree_steps, chords, np.zeros(nullity, dtype=np.float64))
     q_opt = q_part + null_basis.T @ alpha_opt
-    refined_tree, refined_chords = _build_spanning_plan(reach_nodes, stage_seeds, q_opt, reach_qlats)
+    refined_tree, refined_chords = _build_spanning_plan(edge_nodes, stage_root_nodes, q_opt, edge_qlats)
     if refined_tree != tree_steps:
         alpha_opt, res_opt = solve_with_plan(refined_tree, refined_chords, alpha_opt)
         q_opt = q_part + null_basis.T @ alpha_opt
@@ -580,7 +794,16 @@ def _solve_discharge_and_stages(
     if max_res > 1e-3:
         raise ValueError(f"steady network stage closure failed to converge (max residual {max_res:.3e} m)")
 
-    stages, _ = _evaluate_spanning_plan(tree_steps, chords, reach_cells, reach_nodes, stage_seeds, q_opt, reach_qlats)
+    stages, _ = _evaluate_spanning_plan(
+        tree_steps,
+        chords,
+        reach_cells,
+        edge_nodes,
+        resolve_stage_seeds(q_opt),
+        q_opt,
+        edge_qlats,
+        open_structures,
+    )
     return q_opt, stages
 
 
@@ -638,12 +861,49 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
         port_to_node[network._reaches[dn_name].left_port] = next_node
         next_node += 1
 
-    stage_seeds: dict[int, float] = {}
+    fixed_stage_seeds: dict[int, float] = {}
+    dynamic_stage_roots: list[tuple[int, int, int, int, Any]] = []
     rows: list[np.ndarray] = []
     rhs: list[float] = []
     n_reaches = len(network._reaches)
-
     prescribed: dict[int, float] = {}
+
+    open_structures: list[tuple[int, str, float, float, float, float]] = []
+    structure_edges: list[tuple[int, int]] = []
+    structure_port_links: list[tuple[int, int, int]] = []
+    for st in getattr(network, "_structures", ()):
+        opening_t0 = (
+            0.0
+            if st.kind == 0
+            else max(
+                0.0,
+                _evaluate_forcing_at(
+                    st.base,
+                    st.amplitude,
+                    st.start,
+                    st.duration,
+                    st.first_sample,
+                    st.sample_count,
+                    all_samples,
+                    t0_val,
+                ),
+            )
+        )
+        node_a = next_node
+        next_node += 1
+        node_b = next_node
+        next_node += 1
+        port_to_node[st.port_a] = node_a
+        port_to_node[st.port_b] = node_b
+        if st.kind == GATE_STRUCTURE and opening_t0 <= DRY_DEPTH:
+            prescribed[node_a] = 0.0
+            prescribed[node_b] = 0.0
+        else:
+            e_idx = n_reaches + len(open_structures)
+            open_structures.append((st.kind, st.name, st.crest, st.width, st.discharge_coeff, opening_t0))
+            structure_edges.append((node_a, node_b))
+            structure_port_links.append((st.port_a, st.port_b, e_idx))
+
     for boundary in network._boundaries:
         port, kind_id = boundary[0], boundary[1]
         r_idx, end_id = port_to_reach[port]
@@ -652,37 +912,74 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
         next_node += 1
         port_to_node[port] = node_id
         if kind_id == STAGE_BOUNDARY:
-            stage_seeds[node_id] = val
+            fixed_stage_seeds[node_id] = val
+        elif kind_id == NORMAL_BOUNDARY:
+            dynamic_stage_roots.append((node_id, kind_id, r_idx, end_id, val))
+        elif kind_id == RATING_BOUNDARY:
+            first_s, count_s = boundary[6], boundary[7]
+            span = all_samples[first_s : first_s + count_s]
+            dynamic_stage_roots.append((node_id, kind_id, r_idx, end_id, (span["time"], span["value"])))
         elif kind_id in (DISCHARGE_BOUNDARY, WALL_BOUNDARY):
             prescribed[node_id] = val if end_id == LEFT_END else -val
         else:
             raise ValueError(f"unsupported boundary kind id {kind_id}")
 
-    if not stage_seeds:
-        raise ValueError("warm_start requires at least one stage boundary")
+    stage_root_nodes: dict[int, float] = dict(fixed_stage_seeds)
+    for node_id, _, _, _, _ in dynamic_stage_roots:
+        stage_root_nodes[node_id] = 0.0
+
+    if not stage_root_nodes:
+        raise ValueError("warm_start requires at least one stage boundary (or normal/rating boundary)")
+
+    def resolve_stage_seeds(discharges_vec: np.ndarray) -> dict[int, float]:
+        seeds = dict(fixed_stage_seeds)
+        for node_id, kind_id, r_idx, end_id, payload in dynamic_stage_roots:
+            q_out = (
+                float(discharges_vec[r_idx]) + float(q_lat_total[r_idx])
+                if end_id == RIGHT_END
+                else -float(discharges_vec[r_idx])
+            )
+            if kind_id == NORMAL_BOUNDARY:
+                cell = network._cells[r_idx][-1 if end_id == RIGHT_END else 0]
+                seeds[node_id] = _normal_stage_for_discharge(cell, float(payload), q_out)
+            else:
+                z_tbl, q_tbl = payload
+                seeds[node_id] = _rating_stage_for_discharge(z_tbl, q_tbl, q_out)
+        return seeds
 
     reach_nodes = [(port_to_node[info.left_port], port_to_node[info.right_port]) for info in network._reaches.values()]
+    edge_nodes = reach_nodes + structure_edges
+    edge_qlats = reach_qlats + [np.zeros(1, dtype=np.float64) for _ in structure_edges]
+    edge_lat_total = np.concatenate((q_lat_total, np.zeros(len(structure_edges), dtype=np.float64)))
+    n_edges = len(edge_nodes)
 
-    # A forest with exactly one stage boundary per component has one
+    # A forest with exactly one stage/normal/rating root per component has one
     # non-root node for every edge. Other cases still need the rank check.
-    if next_node - len(stage_seeds) == n_reaches:
-        steps, chords = _build_spanning_plan(reach_nodes, stage_seeds, np.zeros(n_reaches), reach_qlats)
-        discharges = _tree_discharges(reach_nodes, steps, prescribed, q_lat_total)
+    if next_node - len(stage_root_nodes) == n_edges:
+        steps, chords = _build_spanning_plan(edge_nodes, stage_root_nodes, np.zeros(n_edges), edge_qlats)
+        discharges = _tree_discharges(edge_nodes, steps, prescribed, edge_lat_total)
         reach_stages, _ = _evaluate_spanning_plan(
-            steps, chords, network._cells, reach_nodes, stage_seeds, discharges, reach_qlats
+            steps,
+            chords,
+            network._cells,
+            edge_nodes,
+            resolve_stage_seeds(discharges),
+            discharges,
+            edge_qlats,
+            open_structures,
         )
     else:
         # Multiple stage roots and loops require a null-space solve.
         for r_idx, (left, right) in enumerate(reach_nodes):
             for node in (left, right):
                 if node in prescribed:
-                    row = np.zeros(n_reaches, dtype=np.float64)
+                    row = np.zeros(n_edges, dtype=np.float64)
                     row[r_idx] = 1.0
                     rows.append(row)
                     rhs.append(prescribed[node] if node == left else -prescribed[node] - float(q_lat_total[r_idx]))
 
         for p1, p2, p3 in network._junctions:
-            row = np.zeros(n_reaches, dtype=np.float64)
+            row = np.zeros(n_edges, dtype=np.float64)
             j_rhs = 0.0
             for port in (p1, p2, p3):
                 r_idx, end_id = port_to_reach[port]
@@ -697,20 +994,41 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
         for up_name, dn_name in getattr(network, "_serial_links", ()):
             up_idx, _ = port_to_reach[network._reaches[up_name].right_port]
             dn_idx, _ = port_to_reach[network._reaches[dn_name].left_port]
-            row = np.zeros(n_reaches, dtype=np.float64)
+            row = np.zeros(n_edges, dtype=np.float64)
             row[up_idx] += 1.0
             row[dn_idx] -= 1.0
             rows.append(row)
             rhs.append(-float(q_lat_total[up_idx]))
 
-        a_eq = np.vstack(rows) if rows else np.empty((0, n_reaches), dtype=np.float64)
+        for port_a, port_b, e_idx in structure_port_links:
+            for port, s_sign in ((port_a, -1.0), (port_b, 1.0)):
+                r_idx, end_id = port_to_reach[port]
+                row = np.zeros(n_edges, dtype=np.float64)
+                s_rhs = 0.0
+                if end_id == RIGHT_END:
+                    row[r_idx] += 1.0
+                    s_rhs -= float(q_lat_total[r_idx])
+                else:
+                    row[r_idx] -= 1.0
+                row[e_idx] += s_sign
+                rows.append(row)
+                rhs.append(s_rhs)
+
+        a_eq = np.vstack(rows) if rows else np.empty((0, n_edges), dtype=np.float64)
         b_eq = np.asarray(rhs, dtype=np.float64)
         discharges, reach_stages = _solve_discharge_and_stages(
-            network._cells, reach_nodes, stage_seeds, a_eq, b_eq, reach_qlats
+            network._cells,
+            edge_nodes,
+            stage_root_nodes,
+            resolve_stage_seeds,
+            a_eq,
+            b_eq,
+            edge_qlats,
+            open_structures,
         )
 
     for r_idx, (cells, stages, r_qlat) in enumerate(zip(network._cells, reach_stages, reach_qlats)):
-        depth = stages - cells["bed"]
+        depth = np.maximum(0.0, stages - cells["bed"])
         network._initial[r_idx]["area"] = total_area_from_depth(
             depth,
             cells["width"],

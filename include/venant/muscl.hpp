@@ -177,8 +177,8 @@ VENANT_HD inline bool safe_face(ReconstructedFace<T> face, detail::Water<T> cent
         detail::isfinite_val(face.pressure_correction);
 }
 
-template<class T> VENANT_HD inline Cell<T> face_geometry(ReconstructedFace<T> face) {
-    return {face.bed, face.width, face.side_slope, T(0), T(0), T(0),
+template<class T> VENANT_HD inline Cell<T> face_geometry(ReconstructedFace<T> face, T manning = T(0)) {
+    return {face.bed, face.width, face.side_slope, T(0), manning, T(0),
             face.storage_depth, face.storage_slope};
 }
 

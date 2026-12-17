@@ -65,6 +65,28 @@ typedef struct VenantLateralSource {
     uint32_t sample_count;
 } VenantLateralSource;
 
+typedef struct VenantStructure {
+    uint32_t ports[2];
+    uint32_t kind;
+    uint32_t first_sample;
+    uint32_t sample_count;
+    uint32_t reserved;
+    double crest;
+    double width;
+    double discharge_coeff;
+    double base;
+    double amplitude;
+    double start;
+    double duration;
+} VenantStructure;
+
+typedef struct VenantStructureGrad {
+    double crest;
+    double width;
+    double discharge_coeff;
+    double base;
+} VenantStructureGrad;
+
 typedef struct VenantSample {
     double stage;
     double discharge;
@@ -89,6 +111,8 @@ typedef struct VenantCaseView {
     size_t boundary_sample_count;
     const VenantLateralSource* sources;
     size_t source_count;
+    const VenantStructure* structures;
+    size_t structure_count;
 } VenantCaseView;
 
 enum VenantBackend {
@@ -134,6 +158,7 @@ int venant_compute_cfl_lengths(size_t cell_count, VenantCell* cells,
                               size_t link_count, const VenantLinks* links,
                               size_t port_count, const VenantPort* ports,
                               size_t junction_count, const VenantJunction* junctions,
+                              size_t structure_count, const VenantStructure* structures,
                               char* err_buf, size_t err_cap);
 
 // Integrate a single reach from a known end stage along signed centre discharges.
@@ -152,7 +177,8 @@ void venant_release_trajectory(void* trajectory);
 int venant_pullback(const void* trajectory, const double* stage, const double* discharge,
                     const double* final_area, const double* final_discharge,
                     VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
-                    double* source_bases, double* source_scales, char* err_buf, size_t err_cap);
+                    double* source_bases, double* source_scales, VenantStructureGrad* structures,
+                    char* err_buf, size_t err_cap);
 
 int venant_solve(const VenantCaseView* case_view,
                 const VenantSolveOptions* options,

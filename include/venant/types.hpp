@@ -26,6 +26,11 @@ enum : Index {
     discharge_boundary = 0,
     stage_boundary = 1,
     wall_boundary = 2,
+    normal_boundary = 3,
+    rating_boundary = 4,
+    weir_structure = 0,
+    gate_structure = 1,
+    tide_gate_structure = 2,
 };
 
 template<class T>
@@ -63,6 +68,22 @@ struct Port {
 
 struct Junction {
     Index ports[3];
+};
+
+template<class T>
+struct Structure {
+    Index ports[2];
+    Index kind;
+    Index first_sample = 0;
+    Index sample_count = 0;
+    Index reserved = 0;
+    T crest = T(0);
+    T width = T(0);
+    T discharge_coeff = T(0.6);
+    T base = T(0);
+    T amplitude = T(0);
+    T start = T(0);
+    T duration = T(0);
 };
 
 template<class T>
@@ -120,6 +141,12 @@ struct JunctionFlux {
     PortFlux<T> first;
     PortFlux<T> second;
     PortFlux<T> third;
+};
+
+template<class T>
+struct StructureFlux {
+    PortFlux<T> first;
+    PortFlux<T> second;
 };
 
 template<class T>

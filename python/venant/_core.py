@@ -28,6 +28,12 @@ RIGHT_END = 1
 DISCHARGE_BOUNDARY = 0
 STAGE_BOUNDARY = 1
 WALL_BOUNDARY = 2
+NORMAL_BOUNDARY = 3
+RATING_BOUNDARY = 4
+
+WEIR_STRUCTURE = 0
+GATE_STRUCTURE = 1
+TIDE_GATE_STRUCTURE = 2
 
 BACKENDS: dict[str, int] = {
     "metal": 0,
@@ -134,8 +140,34 @@ LATERAL_SOURCE_DTYPE = np.dtype(
     ],
     align=True,
 )
+STRUCTURE_DTYPE = np.dtype(
+    [
+        ("ports", np.uint32, (2,)),
+        ("kind", np.uint32),
+        ("first_sample", np.uint32),
+        ("sample_count", np.uint32),
+        ("reserved", np.uint32),
+        ("crest", np.float64),
+        ("width", np.float64),
+        ("discharge_coeff", np.float64),
+        ("base", np.float64),
+        ("amplitude", np.float64),
+        ("start", np.float64),
+        ("duration", np.float64),
+    ],
+    align=True,
+)
+STRUCTURE_GRAD_DTYPE = np.dtype(
+    [
+        ("crest", np.float64),
+        ("width", np.float64),
+        ("discharge_coeff", np.float64),
+        ("base", np.float64),
+    ],
+    align=True,
+)
 
-_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56)
+_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56, 80, 32)
 _ACTUAL_ITEMSIZES = tuple(
     dt.itemsize
     for dt in (
@@ -148,6 +180,8 @@ _ACTUAL_ITEMSIZES = tuple(
         BOUNDARY_SAMPLE_DTYPE,
         SAMPLE_DTYPE,
         LATERAL_SOURCE_DTYPE,
+        STRUCTURE_DTYPE,
+        STRUCTURE_GRAD_DTYPE,
     )
 )
 assert _ACTUAL_ITEMSIZES == _EXPECTED_ITEMSIZES, (
@@ -178,6 +212,8 @@ class _VenantCaseView(ctypes.Structure):
         ("boundary_sample_count", ctypes.c_size_t),
         ("sources", ctypes.c_void_p),
         ("source_count", ctypes.c_size_t),
+        ("structures", ctypes.c_void_p),
+        ("structure_count", ctypes.c_size_t),
     ]
 
 
@@ -268,6 +304,8 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
         ctypes.c_void_p,
         ctypes.c_size_t,
         ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
         ctypes.c_char_p,
         ctypes.c_size_t,
     ]
@@ -316,7 +354,7 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     lib.venant_partition_trace.restype = ctypes.c_int
     lib.venant_record.argtypes = [ctypes.POINTER(ctypes.c_void_p), *lib.venant_solve.argtypes]
     lib.venant_record.restype = ctypes.c_int
-    lib.venant_pullback.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_char_p, ctypes.c_size_t]
+    lib.venant_pullback.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_char_p, ctypes.c_size_t]
     lib.venant_pullback.restype = ctypes.c_int
     lib.venant_release_trajectory.argtypes = [ctypes.c_void_p]
     lib.venant_release_trajectory.restype = None
@@ -389,6 +427,7 @@ class Case:
     gauges: np.ndarray
     boundary_samples: np.ndarray
     sources: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=LATERAL_SOURCE_DTYPE))
+    structures: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=STRUCTURE_DTYPE))
 
     def __post_init__(self) -> None:
         self.cells = _contiguous_1d(self.cells, CELL_DTYPE, "cells")
@@ -400,9 +439,10 @@ class Case:
         self.gauges = _contiguous_1d(self.gauges, np.dtype(np.uint32), "gauges")
         self.boundary_samples = _contiguous_1d(self.boundary_samples, BOUNDARY_SAMPLE_DTYPE, "boundary_samples")
         self.sources = _contiguous_1d(self.sources, LATERAL_SOURCE_DTYPE, "sources")
+        self.structures = _contiguous_1d(self.structures, STRUCTURE_DTYPE, "structures")
 
     def compute_cfl_lengths(self) -> None:
-        """Populate `cells['cfl_dx']` from link and junction adjacency."""
+        """Populate `cells['cfl_dx']` from link, junction, and structure adjacency."""
         if not self.cells.flags.writeable:
             self.cells = self.cells.copy()
         lib = _get_library()
@@ -416,6 +456,8 @@ class Case:
             _data_ptr(self.ports),
             len(self.junctions),
             _data_ptr(self.junctions),
+            len(self.structures),
+            _data_ptr(self.structures),
             err_buf,
             _ERR_BUF_CAP,
         )
@@ -441,6 +483,8 @@ class Case:
             boundary_sample_count=len(self.boundary_samples),
             sources=_data_ptr(self.sources),
             source_count=len(self.sources),
+            structures=_data_ptr(self.structures),
+            structure_count=len(self.structures),
         )
 
 

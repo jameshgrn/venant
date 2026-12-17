@@ -715,6 +715,7 @@ def _resolve_table_epoch(
     primary_table: Any,
     boundary_series: Any,
     source_series: Any,
+    structure_series: Any = None,
 ) -> np.datetime64 | None:
     if epoch is not None:
         return parse_epoch(epoch)
@@ -733,6 +734,8 @@ def _resolve_table_epoch(
                 ("name", "reach", "distance_m", "start_m", "end_m"),
             )
         )
+    if structure_series is not None:
+        mins.extend(_series_table_group_min_timestamps(structure_series, "structure_series", ("name",)))
     if mins:
         return max(mins)
     return None
@@ -766,8 +769,10 @@ def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> No
             if key in boundary_rows:
                 raise ValueError(f"duplicate boundary entry for {key!r}")
             kind = b_kinds[i]
-            if kind not in ("wall", "stage", "discharge"):
-                raise ValueError(f"boundary {key!r} kind must be 'wall', 'stage', or 'discharge', got {kind!r}")
+            if kind not in ("wall", "stage", "discharge", "normal", "rating"):
+                raise ValueError(
+                    f"boundary {key!r} kind must be 'wall', 'stage', 'discharge', 'normal', or 'rating', got {kind!r}"
+                )
             amp = b_amp[i]
             start = b_start[i]
             dur = b_dur[i]
@@ -794,8 +799,10 @@ def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> No
             row_kind: str | None = None
             if s_kinds is not None:
                 row_kind = s_kinds[i]
-                if row_kind not in ("stage", "discharge"):
-                    raise ValueError(f"boundary_series {key!r} kind must be 'stage' or 'discharge', got {row_kind!r}")
+                if row_kind not in ("stage", "discharge", "rating"):
+                    raise ValueError(
+                        f"boundary_series {key!r} kind must be 'stage', 'discharge', or 'rating', got {row_kind!r}"
+                    )
             if key not in series_groups:
                 series_groups[key] = (row_kind, [], [])
             else:
@@ -829,13 +836,16 @@ def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> No
         t_arr = np.asarray(times_list, dtype=np.float64)
         v_arr = np.asarray(values_list, dtype=np.float64)
         order = np.argsort(t_arr, kind="stable")
-        net.add_series_boundary(
-            reach,
-            end,
-            cast(Literal["stage", "discharge"], resolved_kind),
-            times=t_arr[order],
-            values=v_arr[order],
-        )
+        if resolved_kind == "rating":
+            net.add_rating_boundary(reach, end, t_arr[order], v_arr[order])
+        else:
+            net.add_series_boundary(
+                reach,
+                end,
+                cast(Literal["stage", "discharge"], resolved_kind),
+                times=t_arr[order],
+                values=v_arr[order],
+            )
 
     for key, (b_kind, b_base, b_amp, b_start, b_dur) in boundary_rows.items():
         if key in series_groups:
@@ -846,8 +856,20 @@ def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> No
                 raise ValueError(f"wall boundary {key!r} must not specify non-zero pulse parameters")
             net.add_wall(reach, end)
             continue
+        if b_kind == "rating":
+            raise ValueError(f"rating boundary {key!r} requires rows in boundary_series")
         if b_base is None:
-            raise ValueError(f"pulse boundary {key!r} requires a finite 'base' value")
+            raise ValueError(f"{b_kind} boundary {key!r} requires a finite 'base' value")
+        if b_kind == "normal":
+            net.add_normal_boundary(
+                reach,
+                end,
+                slope=b_base,
+                amplitude=b_amp,
+                start=b_start,
+                duration=b_dur,
+            )
+            continue
         net.add_pulse_boundary(
             reach,
             end,
@@ -969,6 +991,141 @@ def _apply_sources(net: Network, sources: Any, source_series: Any) -> None:
             )
 
 
+def _apply_structures(net: Network, structures: Any, structure_series: Any) -> None:
+    series_map: dict[str, tuple[list[float], list[float]]] = {}
+    if structure_series is not None:
+        s_cols = _extract_columns(structure_series, "structure_series")
+        val_col = "opening" if "opening" in s_cols else "value"
+        _require_columns(s_cols, ("name", val_col), "structure_series")
+        n_s = _row_count(s_cols)
+        s_names = _as_str_list(s_cols["name"], "name", "structure_series")
+        s_times = _extract_series_time_seconds(s_cols, net.epoch, "structure_series")
+        s_vals = _as_float64_array(s_cols[val_col], val_col, "structure_series")
+        for i in range(n_s):
+            ts, vs = series_map.setdefault(s_names[i], ([], []))
+            ts.append(float(s_times[i]))
+            vs.append(float(s_vals[i]))
+
+    if structures is None:
+        if series_map:
+            raise ValueError("structure_series provided without a matching structures table")
+        return
+
+    cols = _extract_columns(structures, "structures")
+    _require_columns(cols, ("kind", "upstream_reach", "downstream_reach", "crest", "width"), "structures")
+    n_rows = _row_count(cols)
+    kinds = _as_str_list(cols["kind"], "kind", "structures")
+    up_reaches = _as_str_list(cols["upstream_reach"], "upstream_reach", "structures")
+    dn_reaches = _as_str_list(cols["downstream_reach"], "downstream_reach", "structures")
+    up_ends = (
+        _as_reach_end_list(cols["upstream_end"], "upstream_end", "structures")
+        if "upstream_end" in cols
+        else cast(list["ReachEnd"], ["right"] * n_rows)
+    )
+    dn_ends = (
+        _as_reach_end_list(cols["downstream_end"], "downstream_end", "structures")
+        if "downstream_end" in cols
+        else cast(list["ReachEnd"], ["left"] * n_rows)
+    )
+    crests = _as_float64_array(cols["crest"], "crest", "structures")
+    widths = _as_float64_array(cols["width"], "width", "structures")
+    cds = (
+        _as_optional_float_list(cols["discharge_coeff"], "discharge_coeff", "structures")
+        if "discharge_coeff" in cols
+        else [None] * n_rows
+    )
+    names = _as_optional_str_list(cols["name"], "name", "structures") if "name" in cols else [None] * n_rows
+    open_col = "opening" if "opening" in cols else ("base" if "base" in cols else None)
+    openings = (
+        _as_optional_float_list(cols[open_col], open_col, "structures") if open_col is not None else [None] * n_rows
+    )
+    amps = (
+        _as_optional_float_list(cols["amplitude"], "amplitude", "structures") if "amplitude" in cols else [0.0] * n_rows
+    )
+    starts = _as_optional_float_list(cols["start"], "start", "structures") if "start" in cols else [0.0] * n_rows
+    durs = _as_optional_float_list(cols["duration"], "duration", "structures") if "duration" in cols else [0.0] * n_rows
+
+    used_series: set[str] = set()
+    for i in range(n_rows):
+        kind = kinds[i]
+        name = names[i]
+        cd = cds[i]
+        if kind == "weir":
+            if name is not None and name in series_map:
+                raise ValueError(f"weir structure {name!r} cannot have an opening series")
+            net.add_weir(
+                up_reaches[i],
+                dn_reaches[i],
+                crest=float(crests[i]),
+                width=float(widths[i]),
+                discharge_coeff=0.58 if cd is None else cd,
+                upstream_end=up_ends[i],
+                downstream_end=dn_ends[i],
+                name=name,
+            )
+        elif kind == "gate":
+            if name is not None and name in series_map:
+                used_series.add(name)
+                t_list, v_list = series_map[name]
+                t_arr = np.asarray(t_list, dtype=np.float64)
+                v_arr = np.asarray(v_list, dtype=np.float64)
+                order = np.argsort(t_arr, kind="stable")
+                net.add_gate(
+                    up_reaches[i],
+                    dn_reaches[i],
+                    crest=float(crests[i]),
+                    width=float(widths[i]),
+                    discharge_coeff=0.61 if cd is None else cd,
+                    times=t_arr[order],
+                    openings=v_arr[order],
+                    upstream_end=up_ends[i],
+                    downstream_end=dn_ends[i],
+                    name=name,
+                )
+            else:
+                op = openings[i]
+                if op is None:
+                    raise ValueError(f"gate structure row {i} requires scalar opening/base or structure_series")
+                amp = amps[i]
+                st = starts[i]
+                dur = durs[i]
+                net.add_gate(
+                    up_reaches[i],
+                    dn_reaches[i],
+                    crest=float(crests[i]),
+                    width=float(widths[i]),
+                    opening=op,
+                    discharge_coeff=0.61 if cd is None else cd,
+                    amplitude=0.0 if amp is None else amp,
+                    start=0.0 if st is None else st,
+                    duration=0.0 if dur is None else dur,
+                    upstream_end=up_ends[i],
+                    downstream_end=dn_ends[i],
+                    name=name,
+                )
+        elif kind == "tide_gate":
+            if name is not None and name in series_map:
+                raise ValueError(f"tide_gate structure {name!r} cannot have an opening series")
+            op = openings[i]
+            net.add_tide_gate(
+                up_reaches[i],
+                dn_reaches[i],
+                crest=float(crests[i]),
+                width=float(widths[i]),
+                opening=0.0 if op is None else op,
+                discharge_coeff=0.60 if cd is None else cd,
+                upstream_end=up_ends[i],
+                downstream_end=dn_ends[i],
+                name=name,
+            )
+        else:
+            raise ValueError(f"structure row {i} kind must be 'weir', 'gate', or 'tide_gate', got {kind!r}")
+
+    unused = sorted(set(series_map) - used_series)
+    if unused:
+        raise ValueError(f"structure_series references unknown structure names: {unused}")
+
+
 def _apply_gauges(net: Network, gauges: Any) -> None:
     cols = _extract_columns(gauges, "gauges")
     has_name = "name" in cols
@@ -997,13 +1154,15 @@ def network_from_tables(
     gauges: Any = None,
     sources: Any = None,
     source_series: Any = None,
+    structures: Any = None,
+    structure_series: Any = None,
     epoch: Any = None,
 ) -> Network:
     """Build a validated `Network` from tabular inputs (dicts, DataFrames, Arrow, DuckDB)."""
     if reaches is not None and (junctions is not None or links is not None):
         raise ValueError("specify either reaches (node/pointer topology) or explicit junctions/links, not both")
 
-    resolved_epoch = _resolve_table_epoch(epoch, cells, boundary_series, source_series)
+    resolved_epoch = _resolve_table_epoch(epoch, cells, boundary_series, source_series, structure_series)
 
     cell_cols = _extract_columns(cells, "cells")
     _require_columns(cell_cols, ("reach", "dx", "bed", "width"), "cells")
@@ -1088,6 +1247,8 @@ def network_from_tables(
         if links is not None:
             _apply_links(net, links)
 
+    if structures is not None or structure_series is not None:
+        _apply_structures(net, structures, structure_series)
     _apply_boundaries(net, boundaries, boundary_series)
     _apply_sources(net, sources, source_series)
     if gauges is not None:
@@ -1101,7 +1262,16 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
     """Export a `Network` into PyArrow tables compatible with `Network.from_tables(**tables)`."""
     import pyarrow as pa
 
-    from ._core import DISCHARGE_BOUNDARY, STAGE_BOUNDARY, WALL_BOUNDARY
+    from ._core import (
+        DISCHARGE_BOUNDARY,
+        GATE_STRUCTURE,
+        NORMAL_BOUNDARY,
+        RATING_BOUNDARY,
+        STAGE_BOUNDARY,
+        TIDE_GATE_STRUCTURE,
+        WALL_BOUNDARY,
+        WEIR_STRUCTURE,
+    )
 
     reach_names: list[str] = []
     cell_indices: list[np.ndarray] = []
@@ -1179,6 +1349,8 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
         DISCHARGE_BOUNDARY: "discharge",
         STAGE_BOUNDARY: "stage",
         WALL_BOUNDARY: "wall",
+        NORMAL_BOUNDARY: "normal",
+        RATING_BOUNDARY: "rating",
     }
     all_samples = np.concatenate(network._boundary_samples) if network._boundary_samples else None
 
@@ -1247,6 +1419,64 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
                 "downstream_reach": pa.array([d for _, d in network._serial_links], type=pa.string()),
             }
         )
+    if network._structures:
+        st_kind_names = {
+            WEIR_STRUCTURE: "weir",
+            GATE_STRUCTURE: "gate",
+            TIDE_GATE_STRUCTURE: "tide_gate",
+        }
+        st_name, st_kind, st_up, st_up_end, st_dn, st_dn_end = [], [], [], [], [], []
+        st_crest, st_width, st_cd, st_open, st_amp, st_start, st_dur = [], [], [], [], [], [], []
+        sts_name: list[str] = []
+        sts_time: list[np.ndarray] = []
+        sts_val: list[np.ndarray] = []
+        for s in network._structures:
+            r_a, e_a = port_to_endpoint[s.port_a]
+            r_b, e_b = port_to_endpoint[s.port_b]
+            st_name.append(s.name)
+            st_kind.append(st_kind_names[s.kind])
+            st_up.append(r_a)
+            st_up_end.append(e_a)
+            st_dn.append(r_b)
+            st_dn_end.append(e_b)
+            st_crest.append(s.crest)
+            st_width.append(s.width)
+            st_cd.append(s.discharge_coeff)
+            st_open.append(None if s.sample_count > 0 else s.base)
+            st_amp.append(s.amplitude)
+            st_start.append(s.start)
+            st_dur.append(s.duration)
+            if s.sample_count > 0:
+                assert all_samples is not None
+                chunk = all_samples[s.first_sample : s.first_sample + s.sample_count]
+                sts_name.extend([s.name] * s.sample_count)
+                sts_time.append(chunk["time"])
+                sts_val.append(chunk["value"])
+        out["structures"] = pa.table(
+            {
+                "name": pa.array(st_name, type=pa.string()),
+                "kind": pa.array(st_kind, type=pa.string()),
+                "upstream_reach": pa.array(st_up, type=pa.string()),
+                "upstream_end": pa.array(st_up_end, type=pa.string()),
+                "downstream_reach": pa.array(st_dn, type=pa.string()),
+                "downstream_end": pa.array(st_dn_end, type=pa.string()),
+                "crest": pa.array(st_crest, type=pa.float64()),
+                "width": pa.array(st_width, type=pa.float64()),
+                "discharge_coeff": pa.array(st_cd, type=pa.float64()),
+                "opening": pa.array(st_open, type=pa.float64()),
+                "amplitude": pa.array(st_amp, type=pa.float64()),
+                "start": pa.array(st_start, type=pa.float64()),
+                "duration": pa.array(st_dur, type=pa.float64()),
+            }
+        )
+        if sts_name:
+            out["structure_series"] = pa.table(
+                {
+                    "name": pa.array(sts_name, type=pa.string()),
+                    "time_s": pa.array(np.concatenate(sts_time), type=pa.float64()),
+                    "opening": pa.array(np.concatenate(sts_val), type=pa.float64()),
+                }
+            )
     if not network._lateral_sources:
         return out
 
