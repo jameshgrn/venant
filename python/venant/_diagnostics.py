@@ -12,6 +12,8 @@ from ._core import (
     DISCHARGE_BOUNDARY,
     DRY_DEPTH,
     GRAVITY,
+    NORMAL_BOUNDARY,
+    RATING_BOUNDARY,
     RIGHT_END,
     STAGE_BOUNDARY,
     WALL_BOUNDARY,
@@ -30,8 +32,10 @@ DiagnosticCode = Literal[
     "supercritical_open_port",
     "near_critical_open_port",
     "stage_below_invert",
+    "invalid_normal_boundary",
     "boundary_series_coverage",
     "lateral_series_coverage",
+    "structure_series_coverage",
     "lateral_excess_withdrawal",
     "steep_bed_step",
     "junction_stage_mismatch",
@@ -143,6 +147,7 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
     bed = cells["bed"]
     width = cells["width"]
     side_slope = cells["side_slope"]
+    manning = cells["manning"]
     storage_depth = cells["storage_depth"]
     storage_slope = cells["storage_slope"]
     dx = cells["dx"]
@@ -185,7 +190,13 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
             )
         cell_idx = int(network._ports[port_id][0])
         reach_name, end_name, dist_m = port_meta[port_id]
-        kind_name = "stage" if kind == STAGE_BOUNDARY else "discharge"
+        kind_names = {
+            STAGE_BOUNDARY: "stage",
+            DISCHARGE_BOUNDARY: "discharge",
+            NORMAL_BOUNDARY: "normal",
+            RATING_BOUNDARY: "rating",
+        }
+        kind_name = kind_names.get(kind, "boundary")
         _inspect_open_port(
             diagnostics,
             port_id=port_id,
@@ -198,6 +209,22 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
             bed_m=float(bed[cell_idx]),
             froude=float(froude[cell_idx]),
         )
+
+        if kind == NORMAL_BOUNDARY and float(manning[cell_idx]) <= 0.0:
+            diagnostics.append(
+                Diagnostic(
+                    severity="error",
+                    code="invalid_normal_boundary",
+                    reach=reach_name,
+                    cell_index=cell_idx,
+                    distance_m=dist_m,
+                    message=(
+                        f"Normal-depth boundary {b_idx} at reach {reach_name!r} ({end_name} end, "
+                        f"cell {cell_idx}) has manning={float(manning[cell_idx]):g} <= 0"
+                    ),
+                    hint="Set a positive Manning roughness on the normal-depth boundary cell.",
+                )
+            )
 
         if kind == STAGE_BOUNDARY:
             if sample_count > 0:
@@ -223,7 +250,7 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                     )
                 )
 
-        if duration_f is not None and sample_count > 0:
+        if duration_f is not None and sample_count > 0 and kind != RATING_BOUNDARY:
             span = all_samples[first_sample : first_sample + sample_count]
             t_start = float(span["time"][0])
             t_end = float(span["time"][-1])
@@ -469,5 +496,29 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                     ),
                 )
             )
+
+    for st in getattr(network, "_structures", ()):
+        if duration_f is not None and st.sample_count > 0:
+            span = all_samples[st.first_sample : st.first_sample + st.sample_count]
+            t_start = float(span["time"][0])
+            t_end = float(span["time"][-1])
+            if t_start > 0.0 or t_end < duration_f:
+                reach_a, _, dist_a = port_meta[st.port_a]
+                diagnostics.append(
+                    Diagnostic(
+                        severity="error",
+                        code="structure_series_coverage",
+                        reach=reach_a,
+                        cell_index=int(network._ports[st.port_a][0]),
+                        distance_m=dist_a,
+                        message=(
+                            f"Structure {st.name!r} opening series covers [{t_start:g}, {t_end:g}] s, "
+                            f"which does not span [0, {duration_f:g}] s"
+                        ),
+                        hint=(
+                            f"Extend the structure opening series so times[0] <= 0.0 and times[-1] >= {duration_f:g}."
+                        ),
+                    )
+                )
 
     return tuple(diagnostics)

@@ -137,6 +137,7 @@ struct StepWork {
     std::vector<InterfaceFlux<T>> faces;
     std::vector<PortFlux<T>> ports;
     std::vector<Boundary<T>> bounds;
+    std::vector<Structure<T>> structs;
     std::vector<BoundarySample<T>> samples;
     std::vector<LateralSource<T>> sources;
     std::vector<T> lateral;
@@ -145,7 +146,7 @@ struct StepWork {
         : c(trace.input), second(trace.scheme == Scheme::second_order), cells(c.cells.size()),
           start(cells.size()), stage(cells.size()), finish(cells.size()), carry(cells.size()),
           recon(cells.size()), primitives(second ? cells.size() : 0), faces(cells.size()),
-          ports(c.ports.size()), bounds(c.boundaries.size()),
+          ports(c.ports.size()), bounds(c.boundaries.size()), structs(c.structures.size()),
           samples(c.boundary_samples.size()), sources(c.sources.size()), lateral(cells.size()) {}
 
     void parameters() {
@@ -158,6 +159,13 @@ struct StepWork {
             const auto& b = c.boundaries[i];
             bounds[i] = {b.port, b.kind, input<T>(b.base), T(b.amplitude), T(b.start), T(b.duration),
                          b.first_sample, b.sample_count};
+        }
+        for (std::size_t i = 0; i < structs.size(); ++i) {
+            const auto& s = c.structures[i];
+            structs[i] = {{s.ports[0], s.ports[1]}, s.kind, s.first_sample, s.sample_count,
+                          s.reserved, input<T>(s.crest), input<T>(s.width),
+                          input<T>(s.discharge_coeff), input<T>(s.base), T(s.amplitude),
+                          T(s.start), T(s.duration)};
         }
         for (std::size_t i = 0; i < samples.size(); ++i) {
             const auto& b = c.boundary_samples[i];
@@ -193,7 +201,7 @@ struct StepWork {
         auto endpoint = [&](Port p) -> End {
             if (!second) return {cells[p.cell], u[p.cell], T(0)};
             const auto f = endpoint_face(p, recon[p.cell]);
-            return {face_geometry(f), face_state(f), f.pressure_correction};
+            return {face_geometry(f, cells[p.cell].manning), face_state(f), f.pressure_correction};
         };
         for (const auto& b : bounds) {
             auto p = c.ports[b.port];
@@ -209,6 +217,14 @@ struct StepWork {
             ports[i] = {f.first.mass, f.first.momentum + a.correction};
             ports[k] = {f.second.mass, f.second.momentum + b.correction};
             ports[l] = {f.third.mass, f.third.momentum + d.correction};
+        }
+        for (const auto& s : structs) {
+            const auto [i, k] = s.ports;
+            auto p = c.ports[i], q = c.ports[k];
+            auto a = endpoint(p), b = endpoint(q);
+            const auto f = structure_flux(a.geom, a.state, p, b.geom, b.state, q, s, time, samples.data());
+            ports[i] = {f.first.mass, f.first.momentum + a.correction};
+            ports[k] = {f.second.mass, f.second.momentum + b.correction};
         }
         if (!sources.empty()) {
             std::fill(lateral.begin(), lateral.end(), T(0));
@@ -289,6 +305,12 @@ void accumulate(const StepWork<Var>& work, Adjoint& g) {
         g.bases[i] += work.sources[i].base.grad();
         g.scales[i] += work.sources[i].scale.grad();
     }
+    for (std::size_t i = 0; i < work.structs.size(); ++i) {
+        g.structures[i].crest += work.structs[i].crest.grad();
+        g.structures[i].width += work.structs[i].width.grad();
+        g.structures[i].discharge_coeff += work.structs[i].discharge_coeff.grad();
+        g.structures[i].base += work.structs[i].base.grad();
+    }
 }
 } // namespace
 
@@ -303,6 +325,7 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
     g.samples.resize(c.boundary_samples.size());
     g.bases.resize(c.sources.size());
     g.scales.resize(c.sources.size());
+    g.structures.resize(c.structures.size());
     for (std::size_t i = 0; i < n; ++i)
         g.initial[i] = {area_end ? area_end[i] : 0., discharge_end ? discharge_end[i] : 0.};
 

@@ -266,7 +266,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
              const std::vector<Cell<T>>& cells, std::vector<State<T>> current,
              const std::vector<Boundary<T>>& boundaries,
              const std::vector<BoundarySample<T>>& boundary_samples,
-             const std::vector<LateralSource<T>>& sources) {
+             const std::vector<LateralSource<T>>& sources,
+             const std::vector<Structure<T>>& structures) {
     const auto times = sample_times(options);
     const auto count = cells.size();
     const bool second_order = scheme == Scheme::second_order;
@@ -451,7 +452,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 const auto boundary = boundaries[i];
                 const auto port = input.ports[boundary.port];
                 const auto face = endpoint_face(port, reconstructions[port.cell]);
-                auto flux = boundary_flux(face_geometry(face), face_state(face), port,
+                auto flux = boundary_flux(face_geometry(face, cells[port.cell].manning),
+                                          face_state(face), port,
                                           boundary, forcing_time, boundary_samples.data());
                 flux.momentum += face.pressure_correction;
                 if (!is_finite_flux(flux)) {
@@ -483,6 +485,26 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 ports[junction.ports[0]] = flux.first;
                 ports[junction.ports[1]] = flux.second;
                 ports[junction.ports[2]] = flux.third;
+            }
+
+            const auto structure_count = structures.size();
+            for (auto i = tile * structure_count / tiles;
+                 i < (tile + 1) * structure_count / tiles; ++i) {
+                const auto st = structures[i];
+                const auto first = input.ports[st.ports[0]];
+                const auto second = input.ports[st.ports[1]];
+                const auto f1 = endpoint_face(first, reconstructions[first.cell]);
+                const auto f2 = endpoint_face(second, reconstructions[second.cell]);
+                auto flux = structure_flux(face_geometry(f1), face_state(f1), first,
+                                           face_geometry(f2), face_state(f2), second,
+                                           st, forcing_time, boundary_samples.data());
+                flux.first.momentum += f1.pressure_correction;
+                flux.second.momentum += f2.pressure_correction;
+                if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
+                    invalid_ports[tile] = 1;
+                }
+                ports[st.ports[0]] = flux.first;
+                ports[st.ports[1]] = flux.second;
             }
         });
         if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
@@ -669,6 +691,23 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         ports[junction.ports[1]] = flux.second;
                         ports[junction.ports[2]] = flux.third;
                     }
+
+                    const auto structure_count = structures.size();
+                    for (auto i = tile * structure_count / tiles;
+                         i < (tile + 1) * structure_count / tiles; ++i) {
+                        const auto st = structures[i];
+                        const auto first = input.ports[st.ports[0]];
+                        const auto second = input.ports[st.ports[1]];
+                        const auto flux = structure_flux(
+                            cells[first.cell], current[first.cell], first,
+                            cells[second.cell], current[second.cell], second,
+                            st, static_cast<T>(time), boundary_samples.data());
+                        if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
+                            invalid_ports[tile] = 1;
+                        }
+                        ports[st.ports[0]] = flux.first;
+                        ports[st.ports[1]] = flux.second;
+                    }
                 });
 
                 if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
@@ -753,7 +792,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
 
 Result solve_cpu(const Case& input, const Options& options, Scheme scheme) {
     return solve(input, options, scheme, input.cells, input.initial, input.boundaries,
-                 input.boundary_samples, input.sources);
+                 input.boundary_samples, input.sources, input.structures);
 }
 
 Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) {
@@ -762,10 +801,12 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     std::vector<Boundary<float>> boundaries;
     std::vector<BoundarySample<float>> samples;
     std::vector<LateralSource<float>> sources;
+    std::vector<Structure<float>> structures;
     cells.reserve(input.cells.size());
     initial.reserve(input.initial.size());
     boundaries.reserve(input.boundaries.size());
     sources.reserve(input.sources.size());
+    structures.reserve(input.structures.size());
     auto as_float = [](double value, const char* label) {
         const float out = static_cast<float>(value);
         if (!std::isfinite(out)) {
@@ -837,7 +878,24 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
             }
         }
     }
-    return solve(input, options, scheme, cells, std::move(initial), boundaries, samples, sources);
+    for (const auto& st : input.structures) {
+        structures.push_back({{st.ports[0], st.ports[1]}, st.kind, st.first_sample, st.sample_count,
+                              st.reserved, as_float(st.crest, "structure crest"),
+                              positive_float(st.width, "structure width"),
+                              positive_float(st.discharge_coeff, "structure discharge_coeff"),
+                              as_float(st.base, "structure opening base"),
+                              as_float(st.amplitude, "structure opening amplitude"),
+                              as_float(st.start, "structure opening start"),
+                              as_float(st.duration, "structure opening duration")});
+        for (Index j = 1; j < st.sample_count; ++j) {
+            const Index i = st.first_sample + j;
+            if (!(samples[i].time > samples[i - 1].time)) {
+                throw std::invalid_argument("structure opening series times are indistinguishable in FP32");
+            }
+        }
+    }
+    return solve(input, options, scheme, cells, std::move(initial), boundaries, samples, sources,
+                 structures);
 }
 
 } // namespace venant

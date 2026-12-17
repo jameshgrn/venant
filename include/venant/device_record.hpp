@@ -53,10 +53,13 @@ template<class T> struct Record {
     std::vector<Load<T>> loads;
     std::vector<State<T>> obs;
     std::vector<Frame<T>> initial;
+    std::vector<BoundarySample<T>> rating_samples;
+    std::vector<StructNode<T>> structs;
 
     Record(const Trajectory& tr, const Adjoint& gradient, const double* stage, const double* discharge)
         : trace(tr), nodes(tr.input.cells.size()), ends(tr.input.ports.size()),
-          ticks(tr.steps.size()), initial(tr.checkpoints.empty() ? 0 : nodes.size()) {
+          ticks(tr.steps.size()), initial(tr.checkpoints.empty() ? 0 : nodes.size()),
+          rating_samples(tr.input.boundary_samples.size()), structs(tr.input.structures.size()) {
         const Case& c = tr.input;
         if (nodes.size() > none/(Trajectory::window+1) || ticks.size() >= none)
             throw std::invalid_argument("adjoint grid exceeds device index range");
@@ -84,15 +87,38 @@ template<class T> struct Record {
                 if (discharge) y.discharge += T(discharge[t*c.gauges.size()+i]);
             }
         }
+        for (std::size_t i=0; i<c.boundary_samples.size(); ++i) {
+            rating_samples[i] = {T(c.boundary_samples[i].time), T(c.boundary_samples[i].value)};
+        }
+        for (std::size_t i=0; i<c.structures.size(); ++i) {
+            const auto& s = c.structures[i];
+            structs[i] = {s.kind, 0, T(s.crest), T(s.width), T(s.discharge_coeff), {T(0), T(0), T(0)}};
+        }
         for (Index i=0; i<ends.size(); ++i) {
             ends[i].port = c.ports[i];
-            ends[i].kind = none;
+            ends[i].kind = end_junction;
+            ends[i].force = none;
         }
         for (const auto& j : c.junctions)
             for (auto i : j.ports) std::copy(j.ports,j.ports+3,ends[i].ids);
+        for (Index sid=0; sid<c.structures.size(); ++sid) {
+            const auto& s = c.structures[sid];
+            for (auto i : s.ports) {
+                ends[i].kind = end_structure;
+                ends[i].ids[0] = s.ports[0];
+                ends[i].ids[1] = s.ports[1];
+                ends[i].ids[2] = sid;
+            }
+        }
         // Allocate each event's loads contiguously, including distributed
         // sources with multiple contributions in the same cell.
-        for (const auto& b : c.boundaries) ends[b.port].kind = b.kind;
+        for (const auto& b : c.boundaries) {
+            ends[b.port].kind = b.kind;
+            if (b.kind == rating_boundary) {
+                ends[b.port].ids[0] = b.first_sample;
+                ends[b.port].ids[1] = b.sample_count;
+            }
+        }
         for (const auto& s : c.sources) nodes[s.cell].source = 0;
         const T cfl = T(p.second ? std::min(tr.options.cfl,second_order_cfl(c)) : tr.options.cfl);
         Index begin = 0;
@@ -103,8 +129,21 @@ template<class T> struct Record {
                 for (Index side=0; side<2; ++side) {
                     const Index link = side ? nodes[i].links.right : nodes[i].links.left;
                     if (!(link & port_bit)) continue;
-                    auto& e = ends[link & ~port_bit];
-                    if (e.kind != none) e.force = p.count++;
+                    const Index pid = link & ~port_bit;
+                    auto& e = ends[pid];
+                    if (e.kind == rating_boundary) {
+                        e.force = p.count;
+                        p.count += 2;
+                    } else if (e.kind < end_structure) {
+                        e.force = p.count++;
+                    } else if (e.kind == end_structure && e.ids[0] == pid) {
+                        const auto& st = c.structures[e.ids[2]];
+                        if (st.kind != weir_structure) {
+                            const Index slot = p.count++;
+                            ends[e.ids[0]].force = slot;
+                            ends[e.ids[1]].force = slot;
+                        }
+                    }
                 }
                 if (nodes[i].source != none) nodes[i].source = p.count++;
             }
@@ -120,8 +159,16 @@ template<class T> struct Record {
             for (Index phase=0; phase<=p.second; ++phase) {
                 const T t = T(step.time)+phase*T(step.dt);
                 const auto base = (2*i+phase)*p.count;
-                for (const auto& b : c.boundaries)
-                    loads[base+ends[b.port].force] = forcing(b,c,t);
+                for (const auto& b : c.boundaries) {
+                    if (b.kind != rating_boundary) {
+                        loads[base+ends[b.port].force] = forcing(b,c,t);
+                    }
+                }
+                for (const auto& st : c.structures) {
+                    if (st.kind != weir_structure) {
+                        loads[base+ends[st.ports[0]].force] = forcing(st,c,t);
+                    }
+                }
                 for (const auto& s : c.sources) {
                     auto& load = loads[base+nodes[s.cell].source];
                     const auto f = forcing(s,c,t);
@@ -184,13 +231,31 @@ template<class T> struct Record {
             g.initial[i] = {b[0],b[1]};
             g.cells[i] = {b[2],b[3],b[4],0,b[5],0,b[6],b[7]};
         }
+        for (std::size_t j=0; j<c.structures.size(); ++j) {
+            g.structures[j] = {structs[j].bar[0], structs[j].bar[1], structs[j].bar[2], 0.0};
+        }
         for (std::size_t i=0; i<ticks.size(); ++i) {
             for (Index phase=0; phase<=p.second; ++phase) {
                 const auto base = (2*i+phase)*p.count;
                 const T t = T(trace.steps[i].time)+phase*ticks[i].dt;
                 for (std::size_t j=0; j<c.boundaries.size(); ++j) {
                     const auto& b = c.boundaries[j];
-                    forcing(b,c,t,loads[base+ends[b.port].force].bar,&g,&g.boundaries[j]);
+                    if (b.kind == rating_boundary) {
+                        const auto l0 = loads[base+ends[b.port].force];
+                        const auto l1 = loads[base+ends[b.port].force+1];
+                        const Index seg_lo = b.first_sample + static_cast<Index>(l0.value);
+                        const Index seg_hi = b.first_sample + static_cast<Index>(l1.value);
+                        if (seg_lo < g.samples.size()) g.samples[seg_lo] += l0.bar;
+                        if (seg_hi < g.samples.size()) g.samples[seg_hi] += l1.bar;
+                    } else {
+                        forcing(b,c,t,loads[base+ends[b.port].force].bar,&g,&g.boundaries[j]);
+                    }
+                }
+                for (std::size_t j=0; j<c.structures.size(); ++j) {
+                    const auto& st = c.structures[j];
+                    if (st.kind != weir_structure) {
+                        forcing(st,c,t,loads[base+ends[st.ports[0]].force].bar,&g,&g.structures[j].base);
+                    }
                 }
                 for (std::size_t j=0; j<c.sources.size(); ++j) {
                     const auto& s = c.sources[j];

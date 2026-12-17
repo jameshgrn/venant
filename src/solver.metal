@@ -11,7 +11,7 @@ enum BufferSlot : uint {
     partial_slot, interval_slot, volume_slot, gauge_slot, sample_slot, error_slot,
     rk_stage_slot, boundary_sample_slot,
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
-    source_bits_slot, source_span_slot, source_slot,
+    source_bits_slot, source_span_slot, source_slot, structure_slot,
     rk_phase_slot
 };
 
@@ -25,6 +25,7 @@ struct DeviceOptions {
     uint intervals;
     uint partials;
     uint sources;
+    uint structures;
 };
 
 struct Clock {
@@ -163,6 +164,7 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
                             device const Boundary<float>* boundaries [[buffer(boundary_slot)]],
                             device const BoundarySample<float>* samples [[buffer(boundary_sample_slot)]],
                             device const Junction* junctions [[buffer(junction_slot)]],
+                            device const Structure<float>* structures [[buffer(structure_slot)]],
                             device const State<float>* input [[buffer(state_in_slot)]],
                             device PortFlux<float>* fluxes [[buffer(flux_slot)]],
                             constant DeviceOptions& options [[buffer(options_slot)]],
@@ -202,6 +204,18 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
         fluxes[junction.ports[0]] = flux.first;
         fluxes[junction.ports[1]] = flux.second;
         fluxes[junction.ports[2]] = flux.third;
+    } else if (gid - options.boundaries - options.junctions < options.structures) {
+        const auto st = structures[gid - options.boundaries - options.junctions];
+        const auto first = ports[st.ports[0]];
+        const auto second = ports[st.ports[1]];
+        const auto flux = structure_flux(cells[first.cell], input[first.cell], first,
+                                         cells[second.cell], input[second.cell], second,
+                                         st, clock.forcing_time, samples);
+        if (!finite_flux(flux.first) || !finite_flux(flux.second)) {
+            atomic_fetch_or_explicit(&errors, invalid_flux, memory_order_relaxed);
+        }
+        fluxes[st.ports[0]] = flux.first;
+        fluxes[st.ports[1]] = flux.second;
     }
 }
 
@@ -458,7 +472,7 @@ kernel void save_state(device const State<float>* u [[buffer(state_in_slot)]],
 
 kernel void restore_state(constant reverse::Launch& p [[buffer(0)]],
                           device reverse::Frame<float>* frames [[buffer(2)]],
-                          device const float* page [[buffer(8)]],
+                          device const float* page [[buffer(10)]],
                           uint i [[thread_position_in_grid]]) {
     if (i < p.n) {
         frames[i].u = State<float>{page[3*i],page[3*i+1]};
@@ -474,8 +488,11 @@ kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
               device reverse::Load<float>* loads [[buffer(4)]], \
               device const reverse::Tick<float>* ticks [[buffer(5)]], \
               device const State<float>* obs [[buffer(6)]], \
-              device reverse::Event<float>* time_bar [[buffer(7)]], uint i [[thread_position_in_grid]]) { \
-    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar}; \
+              device reverse::Event<float>* time_bar [[buffer(7)]], \
+              device const BoundarySample<float>* rating_samples [[buffer(8)]], \
+              device reverse::StructNode<float>* structs [[buffer(9)]], \
+              uint i [[thread_position_in_grid]]) { \
+    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar,rating_samples,structs}; \
     BODY \
 }
 

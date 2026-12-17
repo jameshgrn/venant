@@ -38,6 +38,7 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
                          device const Boundary<float>* boundaries [[buffer(boundary_slot)]],
                          device const BoundarySample<float>* samples [[buffer(boundary_sample_slot)]],
                          device const Junction* junctions [[buffer(junction_slot)]],
+                         device const Structure<float>* structures [[buffer(structure_slot)]],
                          device const State<float>* input [[buffer(state_in_slot)]],
                          device PortFlux<float>* fluxes [[buffer(flux_slot)]],
                          constant DeviceOptions& options [[buffer(options_slot)]],
@@ -55,7 +56,8 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
         const auto port = ports[boundary.port];
         const auto face = endpoint(port, cells, links, input);
         const float time = clock.forcing_time + (phase == 0 ? 0.0f : dt);
-        const auto flux = boundary_flux(venant::face_geometry(face), venant::face_state(face),
+        const auto flux = boundary_flux(venant::face_geometry(face, cells[port.cell].manning),
+                                        venant::face_state(face),
                                         port, boundary, time, samples);
         store_port_flux(boundary.port, flux, face.pressure_correction, fluxes, errors);
         // The RK combination uses both endpoint mass fluxes with equal weight.
@@ -78,6 +80,18 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
         store_port_flux(junction.ports[0], flux.first, f1.pressure_correction, fluxes, errors);
         store_port_flux(junction.ports[1], flux.second, f2.pressure_correction, fluxes, errors);
         store_port_flux(junction.ports[2], flux.third, f3.pressure_correction, fluxes, errors);
+    } else if (gid - options.boundaries - options.junctions < options.structures) {
+        const auto st = structures[gid - options.boundaries - options.junctions];
+        const auto first = ports[st.ports[0]];
+        const auto second = ports[st.ports[1]];
+        const auto f1 = endpoint(first, cells, links, input);
+        const auto f2 = endpoint(second, cells, links, input);
+        const float time = clock.forcing_time + (phase == 0 ? 0.0f : dt);
+        const auto flux = structure_flux(venant::face_geometry(f1), venant::face_state(f1), first,
+                                         venant::face_geometry(f2), venant::face_state(f2), second,
+                                         st, time, samples);
+        store_port_flux(st.ports[0], flux.first, f1.pressure_correction, fluxes, errors);
+        store_port_flux(st.ports[1], flux.second, f2.pressure_correction, fluxes, errors);
     }
 }
 

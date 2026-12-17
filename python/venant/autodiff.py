@@ -26,6 +26,10 @@ _FIELDS = {
     "boundary_samples": ("boundary_samples", "value"),
     "source_base": ("sources", "base"),
     "source_scale": ("sources", "scale"),
+    "structure_crest": ("structures", "crest"),
+    "structure_width": ("structures", "width"),
+    "structure_coeff": ("structures", "discharge_coeff"),
+    "structure_base": ("structures", "base"),
 }
 
 
@@ -60,6 +64,7 @@ def _snapshot_case(case: Case) -> Case:
         gauges=case.gauges.copy(),
         boundary_samples=case.boundary_samples.copy(),
         sources=case.sources.copy(),
+        structures=case.structures.copy(),
     )
 
 

@@ -20,6 +20,7 @@ from ._core import (
     PORT_BIT,
     PORT_DTYPE,
     STATE_DTYPE,
+    STRUCTURE_DTYPE,
     WALL_BOUNDARY,
     Backend,
     Case,
@@ -347,6 +348,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
     junc_parts: list[np.ndarray] = []
     bound_parts: list[np.ndarray] = []
     source_parts: list[np.ndarray] = []
+    struct_parts: list[np.ndarray] = []
     sample_parts: list[np.ndarray] = []
     gauge_parts: list[np.ndarray] = []
 
@@ -385,6 +387,13 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
             src_k["first_sample"] = np.where(has_series, src_k["first_sample"] + so, src_k["first_sample"])
             source_parts.append(src_k)
 
+        if len(case.structures):
+            st_k = case.structures.copy()
+            st_k["ports"] += po
+            has_series = st_k["sample_count"] > 0
+            st_k["first_sample"] = np.where(has_series, st_k["first_sample"] + so, st_k["first_sample"])
+            struct_parts.append(st_k)
+
         if len(case.boundary_samples):
             sample_parts.append(case.boundary_samples)
 
@@ -401,6 +410,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         gauges=np.concatenate(gauge_parts) if gauge_parts else np.empty(0, dtype=np.uint32),
         boundary_samples=np.concatenate(sample_parts) if sample_parts else np.empty(0, dtype=BOUNDARY_SAMPLE_DTYPE),
         sources=np.concatenate(source_parts) if source_parts else np.empty(0, dtype=LATERAL_SOURCE_DTYPE),
+        structures=np.concatenate(struct_parts) if struct_parts else np.empty(0, dtype=STRUCTURE_DTYPE),
     )
     return packed, c_off, g_off
 
@@ -471,6 +481,7 @@ def solve_ensemble(
             len(c.gauges),
             len(c.boundary_samples),
             len(c.sources),
+            len(c.structures),
         )
         for c in cases
     }
@@ -615,6 +626,7 @@ def sweep_ensemble(
     links, ports = repeat(base.links), repeat(base.ports)
     boundaries, junctions = repeat(base.boundaries), repeat(base.junctions)
     sources, samples = repeat(base.sources), repeat(base.boundary_samples)
+    structures = repeat(base.structures)
     runs = np.arange(n_runs, dtype=np.uint32)[:, None]
     co = runs * n
     po = runs * len(base.ports)
@@ -622,9 +634,10 @@ def sweep_ensemble(
         links[col] += np.where((base.links[col] & _PORT_BIT_U32) != 0, po, co)
     ports["cell"] += co
     junctions["ports"] += po[:, :, None]
+    structures["ports"] += po[:, :, None]
     boundaries["port"] += po
     sources["cell"] += co
-    for rows in (boundaries, sources):
+    for rows in (boundaries, sources, structures):
         rows["first_sample"] += (rows["sample_count"] > 0) * (runs * len(base.boundary_samples))
 
     for name, info in base_network._reaches.items():
@@ -676,6 +689,7 @@ def sweep_ensemble(
         gauges=(base.gauges + co).ravel(),
         boundary_samples=samples.ravel(),
         sources=sources.ravel(),
+        structures=structures.ravel(),
     )
     raw = solve(
         packed,

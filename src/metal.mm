@@ -19,7 +19,7 @@ enum BufferSlot : Index {
     partial_slot, interval_slot, volume_slot, gauge_slot, sample_slot, error_slot,
     rk_stage_slot, boundary_sample_slot,
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
-    source_bits_slot, source_span_slot, source_slot,
+    source_bits_slot, source_span_slot, source_slot, structure_slot,
     buffer_count, rk_phase_slot = buffer_count
 };
 
@@ -33,6 +33,7 @@ struct DeviceOptions {
     Index intervals;
     Index partials;
     Index sources;
+    Index structures;
 };
 
 struct Clock {
@@ -66,8 +67,9 @@ static_assert(sizeof(Cell<float>) == 32 && sizeof(State<float>) == 8);
 static_assert(sizeof(Links) == 8 && sizeof(Port) == 8 && sizeof(Junction) == 12);
 static_assert(sizeof(Boundary<float>) == 32 && sizeof(BoundarySample<float>) == 8);
 static_assert(sizeof(LateralSource<float>) == 36 && sizeof(SourceSpan) == 12);
+static_assert(sizeof(Structure<float>) == 52);
 static_assert(sizeof(PortFlux<float>) == 8);
-static_assert(sizeof(DeviceOptions) == 36 && sizeof(Clock) == 24);
+static_assert(sizeof(DeviceOptions) == 40 && sizeof(Clock) == 24);
 static_assert(sizeof(Interval) == 8 && sizeof(Volume) == 16 && sizeof(DeviceSample) == 8);
 
 std::string error_text(NSError* error) {
@@ -302,7 +304,8 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         const NSUInteger update_payload = update_width - update_width / [update threadExecutionWidth];
         const NSUInteger initial_width = threadgroup_width(initial);
         const NSUInteger sample_width = second_order ? threadgroup_width(sample) : initial_width;
-        const NSUInteger endpoint_groups = groups_for(input.boundaries.size() + input.junctions.size(), endpoint_width);
+        const NSUInteger endpoint_groups = groups_for(
+            input.boundaries.size() + input.junctions.size() + input.structures.size(), endpoint_width);
         const NSUInteger update_groups = groups_for(input.cells.size(), update_payload);
         const NSUInteger initial_groups = groups_for(input.gauges.size(), initial_width);
         const NSUInteger sample_groups = groups_for(input.gauges.size(), sample_width);
@@ -342,6 +345,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         buffers[boundary_sample_slot] = buffer<BoundarySample<float>>(
             device, input.boundary_samples.size(), @"Boundary time series");
         buffers[junction_slot] = upload(device, input.junctions, @"Junctions");
+        buffers[structure_slot] = buffer<Structure<float>>(device, input.structures.size(), @"Hydraulic structures");
         buffers[state_in_slot] = buffer<State<float>>(device, input.cells.size(), @"State A");
         buffers[state_out_slot] = buffer<State<float>>(device, input.cells.size(), @"State B");
         buffers[flux_slot] = buffer<PortFlux<float>>(device, input.ports.size(), @"Endpoint fluxes");
@@ -416,6 +420,20 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         }
         buffers[source_span_slot] = upload(device, source_spans, @"Lateral source spans");
         buffers[source_slot] = upload(device, sorted_sources, @"Lateral sources");
+        auto* structures = contents<Structure<float>>(buffers[structure_slot]);
+        for (std::size_t i = 0; i < input.structures.size(); ++i) {
+            const auto& st = input.structures[i];
+            structures[i] = {{st.ports[0], st.ports[1]}, st.kind, st.first_sample, st.sample_count,
+                             st.reserved, as_float(st.crest), positive_float(st.width),
+                             positive_float(st.discharge_coeff), as_float(st.base),
+                             as_float(st.amplitude), as_float(st.start), as_float(st.duration)};
+            for (Index j = 1; j < st.sample_count; ++j) {
+                const Index index = st.first_sample + j;
+                if (!(boundary_samples[index].time > boundary_samples[index - 1].time)) {
+                    throw std::invalid_argument("structure opening series times are indistinguishable in Metal FP32");
+                }
+            }
+        }
         auto* intervals = contents<Interval>(buffers[interval_slot]);
         for (Index i = 0; i < interval_count; ++i) {
             intervals[i] = {as_float(times[i]), positive_float(times[i + 1] - times[i])};
@@ -424,7 +442,8 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         *contents<DeviceOptions>(buffers[options_slot]) = {
             second_order ? std::min(cfl, float(second_order_cfl(input))) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
             as_index(input.boundaries.size()), as_index(input.junctions.size()), as_index(input.gauges.size()),
-            interval_count, as_index(update_groups), as_index(input.sources.size())
+            interval_count, as_index(update_groups), as_index(input.sources.size()),
+            as_index(input.structures.size())
         };
         auto* clock = contents<Clock>(buffers[clock_slot]);
         auto* errors = contents<Index>(buffers[error_slot]);
@@ -625,8 +644,11 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+1),@"Replay");
         auto loads = upload(device,r.loads,@"Forcing");
         auto time = upload(device,r.events,@"Clock adjoints");
+        auto rsamples = upload(device,r.rating_samples,@"Rating samples");
+        auto structs = upload(device,r.structs,@"Structure adjoints");
         id<MTLBuffer> buffers[] = {nodes,frames,upload(device,r.ends,@"Ports"),loads,
-                                   upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),time};
+                                   upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),
+                                   time,rsamples,structs};
         auto restore = pipeline(device,library,@"restore_state");
         NSMutableArray<id<MTLCommandBuffer>>* pending = [NSMutableArray array];
         auto drain = [&] {
@@ -644,10 +666,10 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
             commands = [queue commandBuffer];
             enc = [commands computeCommandEncoder];
             if (!enc) throw std::runtime_error("failed to encode Metal reverse step");
-            for (unsigned i=0; i<7; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:1+i];
+            for (unsigned i=0; i<9; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:1+i];
             if (checkpoint) {
                 [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
-                [enc setBuffer:(__bridge id<MTLBuffer>)checkpoint->page.get() offset:checkpoint->offset atIndex:8];
+                [enc setBuffer:(__bridge id<MTLBuffer>)checkpoint->page.get() offset:checkpoint->offset atIndex:10];
                 dispatch(enc,restore,groups_for(r.p.n,128),128);
             }
         }, [&](reverse::Pass pass, Index count) {
@@ -662,6 +684,8 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         drain();
         std::copy_n(contents<reverse::Node<float>>(nodes),r.nodes.size(),r.nodes.data());
         std::copy_n(contents<reverse::Load<float>>(loads),r.loads.size(),r.loads.data());
+        if (!r.structs.empty())
+            std::copy_n(contents<reverse::StructNode<float>>(structs),r.structs.size(),r.structs.data());
         r.collect(g);
     }
 }

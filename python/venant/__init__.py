@@ -18,18 +18,25 @@ from ._core import (
     CELL_DTYPE,
     DISCHARGE_BOUNDARY,
     DRY_DEPTH,
+    GATE_STRUCTURE,
     GRAVITY,
     JUNCTION_DTYPE,
     LATERAL_SOURCE_DTYPE,
     LEFT_END,
     LINKS_DTYPE,
+    NORMAL_BOUNDARY,
     PORT_BIT,
     PORT_DTYPE,
+    RATING_BOUNDARY,
     RIGHT_END,
     SAMPLE_DTYPE,
     STAGE_BOUNDARY,
     STATE_DTYPE,
+    STRUCTURE_DTYPE,
+    STRUCTURE_GRAD_DTYPE,
+    TIDE_GATE_STRUCTURE,
     WALL_BOUNDARY,
+    WEIR_STRUCTURE,
     Backend,
     Case,
     GaugeLocation,
@@ -70,18 +77,25 @@ __all__ = [
     "CELL_DTYPE",
     "DISCHARGE_BOUNDARY",
     "DRY_DEPTH",
+    "GATE_STRUCTURE",
     "GRAVITY",
     "JUNCTION_DTYPE",
     "LATERAL_SOURCE_DTYPE",
     "LEFT_END",
     "LINKS_DTYPE",
+    "NORMAL_BOUNDARY",
     "PORT_BIT",
     "PORT_DTYPE",
+    "RATING_BOUNDARY",
     "RIGHT_END",
     "SAMPLE_DTYPE",
     "STAGE_BOUNDARY",
     "STATE_DTYPE",
+    "STRUCTURE_DTYPE",
+    "STRUCTURE_GRAD_DTYPE",
+    "TIDE_GATE_STRUCTURE",
     "WALL_BOUNDARY",
+    "WEIR_STRUCTURE",
     "Case",
     "Diagnostic",
     "EnsembleResult",
@@ -148,6 +162,23 @@ class _LateralSpec:
     sample_count: int
     cells: tuple[int, ...]
     scales: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _StructureSpec:
+    name: str
+    port_a: int
+    port_b: int
+    kind: int
+    crest: float
+    width: float
+    discharge_coeff: float
+    base: float
+    amplitude: float
+    start: float
+    duration: float
+    first_sample: int
+    sample_count: int
 
 
 def _lerp_scalar(left_val: float, right_val: float, weight: float) -> float:
@@ -256,6 +287,8 @@ class Network:
         self._gauge_names: set[str] = set()
         self._lateral_sources: list[_LateralSpec] = []
         self._lateral_names: set[str] = set()
+        self._structures: list[_StructureSpec] = []
+        self._structure_names: set[str] = set()
         self._cell_count = 0
 
     def add_reach(
@@ -525,6 +558,275 @@ class Network:
         self._boundary_samples.append(samples)
         self._boundary_sample_count += len(t_arr)
         self._boundaries.append((port, kind_id, 0.0, 0.0, 0.0, 0.0, first_sample, len(t_arr)))
+
+    def add_normal_boundary(
+        self,
+        reach: str,
+        end: ReachEnd,
+        slope: float,
+        *,
+        amplitude: float = 0.0,
+        start: float = 0.0,
+        duration: float = 0.0,
+    ) -> None:
+        """Attach a Manning normal-depth (friction-slope) boundary condition at a reach endpoint."""
+        values = (float(slope), float(amplitude), float(start), float(duration))
+        if not all(np.isfinite(values)):
+            raise ValueError("normal boundary parameters must be finite")
+        if values[0] <= 0.0 or (values[1] < 0.0 and values[0] + values[1] <= 0.0):
+            raise ValueError("normal boundary slope must be positive")
+        if values[3] < 0.0 or (values[1] != 0.0 and values[3] == 0.0):
+            raise ValueError("normal boundary pulse duration must be >= 0 (and > 0 when amplitude != 0)")
+        port = self._claim_port(reach, end)
+        self._boundaries.append((port, NORMAL_BOUNDARY, *values, 0, 0))
+
+    def add_rating_boundary(
+        self,
+        reach: str,
+        end: ReachEnd,
+        stages: Any,
+        discharges: Any,
+    ) -> None:
+        """Attach a piecewise-linear stage-discharge rating curve at a reach endpoint."""
+        z_arr = np.asarray(stages, dtype=np.float64)
+        q_arr = np.asarray(discharges, dtype=np.float64)
+        if z_arr.ndim != 1 or q_arr.ndim != 1 or z_arr.shape != q_arr.shape:
+            raise ValueError("rating curve stages and discharges must be 1D arrays of equal length")
+        if len(z_arr) < 2:
+            raise ValueError("rating curve requires at least 2 (stage, discharge) points")
+        if not (np.isfinite(z_arr).all() and np.isfinite(q_arr).all()):
+            raise ValueError("rating curve stages and discharges must be finite")
+        if not (np.diff(z_arr) > 0.0).all():
+            raise ValueError("rating curve stages must be strictly increasing")
+        if (q_arr < 0.0).any() or (np.diff(q_arr) < 0.0).any():
+            raise ValueError("rating curve outward discharges must be non-negative and non-decreasing")
+
+        port = self._claim_port(reach, end)
+        first_sample = self._boundary_sample_count
+        samples = np.empty(len(z_arr), dtype=BOUNDARY_SAMPLE_DTYPE)
+        samples["time"] = z_arr
+        samples["value"] = q_arr
+        self._boundary_samples.append(samples)
+        self._boundary_sample_count += len(z_arr)
+        self._boundaries.append((port, RATING_BOUNDARY, 0.0, 0.0, 0.0, 0.0, first_sample, len(z_arr)))
+
+    def _resolve_structure_name(self, name: str | None, prefix: str) -> str:
+        if name is None:
+            k = len(self._structures)
+            resolved = f"{prefix}_{k}"
+            while resolved in self._structure_names:
+                k += 1
+                resolved = f"{prefix}_{k}"
+            return resolved
+        if not isinstance(name, str) or not name or name in self._structure_names:
+            raise ValueError(f"invalid or duplicate structure name {name!r}")
+        return name
+
+    def _add_structure(
+        self,
+        upstream_reach: str,
+        downstream_reach: str,
+        *,
+        upstream_end: ReachEnd,
+        downstream_end: ReachEnd,
+        kind: int,
+        prefix: str,
+        crest: float,
+        width: float,
+        discharge_coeff: float,
+        base: float,
+        amplitude: float,
+        start: float,
+        duration: float,
+        times: Any = None,
+        openings: Any = None,
+        name: str | None = None,
+    ) -> str:
+        port_a = self._resolve_port(upstream_reach, upstream_end)
+        port_b = self._resolve_port(downstream_reach, downstream_end)
+        if port_a == port_b:
+            raise ValueError("structure endpoints must be distinct")
+        if port_a in self._assigned_ports:
+            raise ValueError(f"endpoint ({upstream_reach!r}, {upstream_end!r}) is already assigned")
+        if port_b in self._assigned_ports:
+            raise ValueError(f"endpoint ({downstream_reach!r}, {downstream_end!r}) is already assigned")
+
+        crest_f = float(crest)
+        width_f = float(width)
+        cd_f = float(discharge_coeff)
+        if not (np.isfinite(crest_f) and np.isfinite(width_f) and np.isfinite(cd_f)):
+            raise ValueError("structure crest, width, and discharge_coeff must be finite")
+        if width_f <= 0.0:
+            raise ValueError(f"structure width must be positive, got {width_f}")
+        if cd_f <= 0.0:
+            raise ValueError(f"structure discharge_coeff must be positive, got {cd_f}")
+
+        resolved_name = self._resolve_structure_name(name, prefix)
+
+        first_sample = 0
+        sample_count = 0
+        samples: np.ndarray | None = None
+        if times is not None or openings is not None:
+            if times is None or openings is None:
+                raise ValueError("gate opening series requires both times and openings")
+            if amplitude != 0.0 or start != 0.0 or duration != 0.0:
+                raise ValueError("cannot combine gate opening series with pulse amplitude/start/duration")
+            t_arr = coerce_series_times(times, self.epoch, label="gate opening times")
+            o_arr = np.asarray(openings, dtype=np.float64)
+            if t_arr.ndim != 1 or o_arr.ndim != 1 or t_arr.shape != o_arr.shape:
+                raise ValueError("gate opening times and openings must be 1D arrays of equal length")
+            if len(t_arr) < 2:
+                raise ValueError("gate opening series requires at least 2 samples")
+            if not (np.isfinite(t_arr).all() and np.isfinite(o_arr).all()):
+                raise ValueError("gate opening times and openings must be finite")
+            if not (np.diff(t_arr) > 0.0).all():
+                raise ValueError("gate opening times must be strictly increasing")
+            if (o_arr < 0.0).any():
+                raise ValueError("gate openings must be non-negative")
+            first_sample = self._boundary_sample_count
+            sample_count = len(t_arr)
+            samples = np.empty(sample_count, dtype=BOUNDARY_SAMPLE_DTYPE)
+            samples["time"] = t_arr
+            samples["value"] = o_arr
+            base_f = amp_f = start_f = dur_f = 0.0
+        else:
+            base_f = float(base)
+            amp_f = float(amplitude)
+            start_f = float(start)
+            dur_f = float(duration)
+            if not all(np.isfinite((base_f, amp_f, start_f, dur_f))):
+                raise ValueError("structure opening parameters must be finite")
+            if base_f < 0.0 or (amp_f < 0.0 and base_f + amp_f < 0.0):
+                raise ValueError("structure opening must be non-negative")
+            if dur_f < 0.0 or (amp_f != 0.0 and dur_f == 0.0):
+                raise ValueError("structure opening pulse duration must be >= 0 (and > 0 when amplitude != 0)")
+
+        self._assigned_ports.add(port_a)
+        self._assigned_ports.add(port_b)
+        self._structure_names.add(resolved_name)
+        if samples is not None:
+            self._boundary_samples.append(samples)
+            self._boundary_sample_count += sample_count
+        self._structures.append(
+            _StructureSpec(
+                name=resolved_name,
+                port_a=port_a,
+                port_b=port_b,
+                kind=kind,
+                crest=crest_f,
+                width=width_f,
+                discharge_coeff=cd_f,
+                base=base_f,
+                amplitude=amp_f,
+                start=start_f,
+                duration=dur_f,
+                first_sample=first_sample,
+                sample_count=sample_count,
+            )
+        )
+        return resolved_name
+
+    def add_weir(
+        self,
+        upstream_reach: str,
+        downstream_reach: str,
+        *,
+        crest: float,
+        width: float,
+        discharge_coeff: float = 0.58,
+        upstream_end: ReachEnd = "right",
+        downstream_end: ReachEnd = "left",
+        name: str | None = None,
+    ) -> str:
+        """Connect two reaches across a bidirectional broad-/sharp-crested inline weir."""
+        return self._add_structure(
+            upstream_reach,
+            downstream_reach,
+            upstream_end=upstream_end,
+            downstream_end=downstream_end,
+            kind=WEIR_STRUCTURE,
+            prefix="weir",
+            crest=crest,
+            width=width,
+            discharge_coeff=discharge_coeff,
+            base=0.0,
+            amplitude=0.0,
+            start=0.0,
+            duration=0.0,
+            name=name,
+        )
+
+    def add_gate(
+        self,
+        upstream_reach: str,
+        downstream_reach: str,
+        *,
+        crest: float,
+        width: float,
+        opening: float | None = None,
+        discharge_coeff: float = 0.61,
+        amplitude: float = 0.0,
+        start: float = 0.0,
+        duration: float = 0.0,
+        times: Any = None,
+        openings: Any = None,
+        upstream_end: ReachEnd = "right",
+        downstream_end: ReachEnd = "left",
+        name: str | None = None,
+    ) -> str:
+        """Connect two reaches across an inline sluice or radial gate with fixed or scheduled opening."""
+        has_series = times is not None or openings is not None
+        if (opening is not None) == has_series:
+            raise ValueError("add_gate requires either scalar opening or (times, openings) series, not both")
+        return self._add_structure(
+            upstream_reach,
+            downstream_reach,
+            upstream_end=upstream_end,
+            downstream_end=downstream_end,
+            kind=GATE_STRUCTURE,
+            prefix="gate",
+            crest=crest,
+            width=width,
+            discharge_coeff=discharge_coeff,
+            base=0.0 if opening is None else float(opening),
+            amplitude=amplitude,
+            start=start,
+            duration=duration,
+            times=times,
+            openings=openings,
+            name=name,
+        )
+
+    def add_tide_gate(
+        self,
+        upstream_reach: str,
+        downstream_reach: str,
+        *,
+        crest: float,
+        width: float,
+        opening: float = 0.0,
+        discharge_coeff: float = 0.60,
+        upstream_end: ReachEnd = "right",
+        downstream_end: ReachEnd = "left",
+        name: str | None = None,
+    ) -> str:
+        """Connect two reaches across a one-way tide flap gate blocking flow from downstream to upstream."""
+        return self._add_structure(
+            upstream_reach,
+            downstream_reach,
+            upstream_end=upstream_end,
+            downstream_end=downstream_end,
+            kind=TIDE_GATE_STRUCTURE,
+            prefix="tide_gate",
+            crest=crest,
+            width=width,
+            discharge_coeff=discharge_coeff,
+            base=opening,
+            amplitude=0.0,
+            start=0.0,
+            duration=0.0,
+            name=name,
+        )
 
     def _resolve_lateral_target(
         self,
@@ -803,6 +1105,8 @@ class Network:
         gauges: Any = None,
         sources: Any = None,
         source_series: Any = None,
+        structures: Any = None,
+        structure_series: Any = None,
         epoch: Any = None,
     ) -> Network:
         """Build a `Network` from dicts, DataFrames, GeoDataFrames, Arrow tables, or DuckDB relations."""
@@ -819,6 +1123,8 @@ class Network:
             gauges=gauges,
             sources=sources,
             source_series=source_series,
+            structures=structures,
+            structure_series=structure_series,
             epoch=epoch,
         )
 
@@ -956,6 +1262,26 @@ class Network:
             else np.empty(0, dtype=LATERAL_SOURCE_DTYPE)
         )
 
+        if self._structures:
+            structures = np.empty(len(self._structures), dtype=STRUCTURE_DTYPE)
+            for idx, s in enumerate(self._structures):
+                structures[idx] = (
+                    (port_map[s.port_a], port_map[s.port_b]),
+                    s.kind,
+                    s.first_sample,
+                    s.sample_count,
+                    0,
+                    s.crest,
+                    s.width,
+                    s.discharge_coeff,
+                    s.base,
+                    s.amplitude,
+                    s.start,
+                    s.duration,
+                )
+        else:
+            structures = np.empty(0, dtype=STRUCTURE_DTYPE)
+
         case = Case(
             cells=cells,
             initial=initial,
@@ -966,6 +1292,7 @@ class Network:
             gauges=gauges,
             boundary_samples=boundary_samples,
             sources=sources,
+            structures=structures,
         )
         case.compute_cfl_lengths()
         return case

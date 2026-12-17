@@ -47,10 +47,18 @@ struct Trajectory {
     std::vector<std::vector<State<double>>> checkpoints;
 };
 
+struct StructureGrad {
+    double crest = 0.0;
+    double width = 0.0;
+    double discharge_coeff = 0.0;
+    double base = 0.0;
+};
+
 struct Adjoint {
     std::vector<Cell<double>> cells;
     std::vector<State<double>> initial;
     std::vector<double> boundaries, samples, bases, scales;
+    std::vector<StructureGrad> structures;
 };
 
 using DeviceReverse = void(const Trajectory&, Adjoint&, const double*, const double*);

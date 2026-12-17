@@ -46,6 +46,7 @@ struct DeviceOptions {
     Index intervals;
     Index partials;
     Index sources;
+    Index structures;
 };
 
 template<class T>
@@ -244,6 +245,7 @@ __global__ void endpoint_series_fluxes_kernel(const Cell<T>* __restrict__ cells,
                                               const Boundary<T>* __restrict__ boundaries,
                                               const BoundarySample<T>* __restrict__ samples,
                                               const Junction* __restrict__ junctions,
+                                              const Structure<T>* __restrict__ structures,
                                               const State<T>* __restrict__ input,
                                               PortFlux<T>* __restrict__ fluxes,
                                               const DeviceOptions<T>* __restrict__ opts_ptr,
@@ -284,6 +286,19 @@ __global__ void endpoint_series_fluxes_kernel(const Cell<T>* __restrict__ cells,
         fluxes[junction.ports[0]] = flux.first;
         fluxes[junction.ports[1]] = flux.second;
         fluxes[junction.ports[2]] = flux.third;
+    } else if (gid - options.boundaries - options.junctions < options.structures) {
+        const Structure<T> st = structures[gid - options.boundaries - options.junctions];
+        const Port first = ports[st.ports[0]];
+        const Port second = ports[st.ports[1]];
+        const StructureFlux<T> flux = structure_flux(
+            cells[first.cell], input[first.cell], first,
+            cells[second.cell], input[second.cell], second,
+            st, ctrl->forcing_time, samples);
+        if (!finite_flux(flux.first) || !finite_flux(flux.second)) {
+            atomicOr(&ctrl->errors, err_invalid_flux);
+        }
+        fluxes[st.ports[0]] = flux.first;
+        fluxes[st.ports[1]] = flux.second;
     }
 }
 
@@ -554,6 +569,7 @@ __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
                                            const Boundary<T>* __restrict__ boundaries,
                                            const BoundarySample<T>* __restrict__ samples,
                                            const Junction* __restrict__ junctions,
+                                           const Structure<T>* __restrict__ structures,
                                            const State<T>* __restrict__ input,
                                            PortFlux<T>* __restrict__ fluxes,
                                            const DeviceOptions<T>* __restrict__ opts_ptr,
@@ -571,7 +587,8 @@ __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
         const Port port = ports[boundary.port];
         const ReconstructedFace<T> face = endpoint_dev(port, cells, links, input);
         const T time = ctrl->forcing_time + (phase == 0u ? T(0) : dt);
-        const PortFlux<T> flux = boundary_flux(face_geometry(face), face_state(face),
+        const PortFlux<T> flux = boundary_flux(face_geometry(face, cells[port.cell].manning),
+                                               face_state(face),
                                                port, boundary, time, samples);
         store_port_flux_dev(boundary.port, flux, face.pressure_correction, fluxes, &ctrl->errors);
         Volume<T> volume = volumes[gid];
@@ -594,6 +611,19 @@ __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
         store_port_flux_dev(junction.ports[0], flux.first, f1.pressure_correction, fluxes, &ctrl->errors);
         store_port_flux_dev(junction.ports[1], flux.second, f2.pressure_correction, fluxes, &ctrl->errors);
         store_port_flux_dev(junction.ports[2], flux.third, f3.pressure_correction, fluxes, &ctrl->errors);
+    } else if (gid - options.boundaries - options.junctions < options.structures) {
+        const Structure<T> st = structures[gid - options.boundaries - options.junctions];
+        const Port first = ports[st.ports[0]];
+        const Port second = ports[st.ports[1]];
+        const ReconstructedFace<T> f1 = endpoint_dev(first, cells, links, input);
+        const ReconstructedFace<T> f2 = endpoint_dev(second, cells, links, input);
+        const T time = ctrl->forcing_time + (phase == 0u ? T(0) : dt);
+        const StructureFlux<T> flux = structure_flux(
+            face_geometry(f1), face_state(f1), first,
+            face_geometry(f2), face_state(f2), second,
+            st, time, samples);
+        store_port_flux_dev(st.ports[0], flux.first, f1.pressure_correction, fluxes, &ctrl->errors);
+        store_port_flux_dev(st.ports[1], flux.second, f2.pressure_correction, fluxes, &ctrl->errors);
     }
 }
 
@@ -1082,7 +1112,8 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
 
     const bool second_order = scheme == Scheme::second_order;
     constexpr Index update_payload = UseWarpShuffle ? (block_width - block_width / warp_width) : block_width;
-    const Index endpoint_groups = groups_for(input.boundaries.size() + input.junctions.size(), block_width);
+    const Index endpoint_groups = groups_for(
+        input.boundaries.size() + input.junctions.size() + input.structures.size(), block_width);
     const Index update_groups = groups_for(input.cells.size(), update_payload);
     const Index initial_groups = groups_for(input.gauges.size(), block_width);
     const Index sample_groups = initial_groups;
@@ -1131,6 +1162,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const std::size_t off_boundaries = reserve_slice(input.boundaries.size(), sizeof(Boundary<T>));
     const std::size_t off_bsamples = reserve_slice(input.boundary_samples.size(), sizeof(BoundarySample<T>));
     const std::size_t off_junctions = reserve_slice(input.junctions.size(), sizeof(Junction));
+    const std::size_t off_structures = reserve_slice(input.structures.size(), sizeof(Structure<T>));
     const std::size_t off_state_a = reserve_slice(input.cells.size(), sizeof(State<T>));
     const std::size_t off_err_a = reserve_slice(UseKahan ? input.cells.size() : 1, sizeof(T));
     const std::size_t off_err_b = reserve_slice(UseKahan ? input.cells.size() : 1, sizeof(T));
@@ -1250,6 +1282,21 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     if (!sorted_sources.empty()) {
         std::memcpy(h_ptr(off_sources), sorted_sources.data(), sorted_sources.size() * sizeof(LateralSource<T>));
     }
+    auto* h_structures = static_cast<Structure<T>*>(h_ptr(off_structures));
+    for (std::size_t i = 0; i < input.structures.size(); ++i) {
+        const auto& st = input.structures[i];
+        h_structures[i] = {{st.ports[0], st.ports[1]}, st.kind, st.first_sample, st.sample_count,
+                           st.reserved, as_scalar<T>(st.crest), positive_scalar<T>(st.width),
+                           positive_scalar<T>(st.discharge_coeff), as_scalar<T>(st.base),
+                           as_scalar<T>(st.amplitude), as_scalar<T>(st.start),
+                           as_scalar<T>(st.duration)};
+        for (Index j = 1; j < st.sample_count; ++j) {
+            const Index idx = st.first_sample + j;
+            if (!(h_bsamples[idx].time > h_bsamples[idx - 1].time)) {
+                throw std::invalid_argument("structure opening series times are indistinguishable in CUDA precision");
+            }
+        }
+    }
     if (volume_count > 0) {
         std::memset(h_ptr(off_volumes), 0, volume_count * sizeof(Volume<T>));
     }
@@ -1268,7 +1315,8 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         as_index(input.gauges.size()),
         interval_count,
         update_groups,
-        as_index(input.sources.size())};
+        as_index(input.sources.size()),
+        as_index(input.structures.size())};
     *static_cast<ControlBlock<T>*>(h_ptr(off_ctrl)) = {};
 
     auto* h_ctrl_rb = static_cast<ControlBlock<T>*>(h_ptr(h_off_ctrl_rb));
@@ -1281,6 +1329,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     auto* d_boundaries = static_cast<const Boundary<T>*>(d_ptr(off_boundaries));
     auto* d_bsamples = static_cast<const BoundarySample<T>*>(d_ptr(off_bsamples));
     auto* d_junctions = static_cast<const Junction*>(d_ptr(off_junctions));
+    auto* d_structures = static_cast<const Structure<T>*>(d_ptr(off_structures));
     auto* d_state_a = static_cast<State<T>*>(d_ptr(off_state_a));
     auto* d_state_b = static_cast<State<T>*>(d_ptr(off_state_b));
     auto* d_err_a = static_cast<T*>(d_ptr(off_err_a));
@@ -1338,7 +1387,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
             if (second_order) {
                 if (endpoint_groups != 0) {
                     rk_series_endpoints_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
-                        d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions,
+                        d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions, d_structures,
                         in_state, d_fluxes, d_options, d_ctrl, d_volumes, 0u);
                 }
                 rk_predict_kernel<T, UseKahan, UseWarpShuffle><<<update_groups, block_width, 0, stream>>>(
@@ -1346,7 +1395,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                     in_err, d_rk_carry, d_source_bits, d_source_spans, d_sources, d_bsamples, d_volumes);
                 if (endpoint_groups != 0) {
                     rk_series_endpoints_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
-                        d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions,
+                        d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions, d_structures,
                         d_rk_stage, d_fluxes, d_options, d_ctrl, d_volumes, 1u);
                 }
                 rk_finish_kernel<T, UseKahan, UseWarpShuffle><<<update_groups, block_width, 0, stream>>>(
@@ -1360,7 +1409,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
             } else {
                 if (endpoint_groups != 0) {
                     endpoint_series_fluxes_kernel<T, UseKahan><<<endpoint_groups, block_width, 0, stream>>>(
-                        d_cells, d_ports, d_boundaries, d_bsamples, d_junctions,
+                        d_cells, d_ports, d_boundaries, d_bsamples, d_junctions, d_structures,
                         in_state, d_fluxes, d_options, d_ctrl, d_volumes);
                 }
                 update_cells_kernel<T, UseKahan, UseWarpShuffle><<<update_groups, block_width, 0, stream>>>(
@@ -1670,6 +1719,7 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
     split(input.links, second.links);
     split(input.initial, second.initial);
     split(input.junctions, second.junctions);
+    split(input.structures, second.structures);
     split(input.boundaries, second.boundaries);
     split(input.sources, second.sources);
     split(input.gauges, second.gauges);
@@ -1681,6 +1731,11 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
     for (auto& gauge : second.gauges) gauge -= cells;
     for (auto& j : second.junctions)
         for (auto& id : j.ports) id -= ports;
+    for (auto& st : second.structures) {
+        st.ports[0] -= ports;
+        st.ports[1] -= ports;
+        if (st.sample_count) st.first_sample -= samples;
+    }
     for (auto& b : second.boundaries) {
         b.port -= ports;
         if (b.sample_count) b.first_sample -= samples;
@@ -1772,6 +1827,8 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     const auto ts = reserve(r.ticks.size(),sizeof(reverse::Tick<T>));
     const auto os = reserve(r.obs.size(),sizeof(State<T>));
     const auto cs = reserve(r.events.size(),sizeof(reverse::Event<T>));
+    const auto rs = reserve(r.rating_samples.size(),sizeof(BoundarySample<T>));
+    const auto ss = reserve(r.structs.size(),sizeof(reverse::StructNode<T>));
     struct ScopedCudaDevice {
         int prev = -1;
         bool switched = false;
@@ -1798,7 +1855,10 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
                        reinterpret_cast<reverse::End*>(base+es),
                        reinterpret_cast<reverse::Load<T>*>(base+ls),
                        reinterpret_cast<reverse::Tick<T>*>(base+ts),
-                       reinterpret_cast<State<T>*>(base+os),reinterpret_cast<reverse::Event<T>*>(base+cs)};
+                       reinterpret_cast<State<T>*>(base+os),
+                       reinterpret_cast<reverse::Event<T>*>(base+cs),
+                       reinterpret_cast<const BoundarySample<T>*>(base+rs),
+                       reinterpret_cast<reverse::StructNode<T>*>(base+ss)};
     auto upload = [&](std::size_t start,const auto& values) {
         if (!values.empty())
             VENANT_CUDA_CHECK(cudaMemcpyAsync(base+start,values.data(),values.size()*sizeof(values[0]),
@@ -1810,6 +1870,8 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     upload(ts,r.ticks);
     upload(os,r.obs);
     upload(cs,r.events);
+    upload(rs,r.rating_samples);
+    upload(ss,r.structs);
     r.execute([&](const Trajectory::Snapshot* checkpoint) {
         if (checkpoint) {
             const auto* src = static_cast<const unsigned char*>(checkpoint->page.get())+checkpoint->offset;
@@ -1841,6 +1903,9 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
                                      cudaMemcpyDeviceToHost,stream));
     if (!r.loads.empty())
         VENANT_CUDA_CHECK(cudaMemcpyAsync(r.loads.data(),w.loads,r.loads.size()*sizeof(r.loads[0]),
+                                         cudaMemcpyDeviceToHost,stream));
+    if (!r.structs.empty())
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(r.structs.data(),w.structs,r.structs.size()*sizeof(r.structs[0]),
                                          cudaMemcpyDeviceToHost,stream));
     VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
     r.collect(g);

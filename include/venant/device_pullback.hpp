@@ -19,7 +19,12 @@
 namespace venant { namespace reverse {
 
 using tangent::Dual;
-enum : Index { none = 0xffffffffu, group = 128 };
+enum : Index {
+    none = 0xffffffffu,
+    end_junction = 0xfffffffeu,
+    end_structure = 0xfffffffdu,
+    group = 128
+};
 
 struct Launch {
     Index n, count, obs_count, step, slot, phase, second, compensated;
@@ -53,6 +58,11 @@ template<class T> struct Event {
     Index begin, end, load_begin, load_end;
     T cfl, time_bar;
 };
+template<class T> struct StructNode {
+    Index kind, pad;
+    T crest, width, discharge_coeff;
+    T bar[3];
+};
 template<class T> struct Peak { T rate, time, dt; Index id; };
 
 template<class T> struct Grid {
@@ -64,6 +74,8 @@ template<class T> struct Grid {
     VA_GLOBAL const Tick<T>* ticks;
     VA_GLOBAL const State<T>* obs;
     VA_GLOBAL Event<T>* clock;
+    VA_GLOBAL const BoundarySample<T>* rating_samples;
+    VA_GLOBAL StructNode<T>* structs;
 
     VENANT_HD VA_GLOBAL Frame<T>& frame(Index i) const { return frames[p.slot*p.n+i]; }
     VENANT_HD VA_GLOBAL Load<T>& load(Index id, Index phase) const {
@@ -108,10 +120,41 @@ template<class T> VA_DEVICE inline void prepare(Grid<T> w, Index i) {
         l!=i,w.nodes[l].cell,w.state(l),r!=i,w.nodes[r].cell,w.state(r));
 }
 
-template<class T> VA_DEVICE inline PortFlux<T> boundary(ReconstructedFace<T> f, End e, T value) {
+template<class T> VA_DEVICE inline PortFlux<T> boundary(
+        ReconstructedFace<T> f, End e, T value, T manning) {
     const Boundary<T> b{0,e.kind,value,T(0),T(0),T(0),0,0};
-    auto flux = boundary_flux<T>(face_geometry(f),face_state(f),e.port,b,T(0),nullptr);
+    auto flux = boundary_flux<T>(face_geometry(f,manning),face_state(f),e.port,b,T(0),nullptr);
     flux.momentum += f.pressure_correction;
+    return flux;
+}
+
+template<class T, class SamplePtr> VA_DEVICE inline PortFlux<T> rating_boundary_eval(
+        ReconstructedFace<T> f, End e, Index first, Index count, SamplePtr samples) {
+    const auto cell = face_geometry(f);
+    const auto st = face_state(f);
+    const auto w = detail::water(cell, st);
+    const T sign = detail::outward_sign<T>(e.port);
+    const T k = detail::impedance(cell, st, w, sign);
+    const bool wet = w.h > detail::dry_depth<T>();
+    PortFlux<T> flux;
+    if (k == T(0) && wet && sign * w.u > T(0)) {
+        flux = {st.discharge, st.discharge * w.u};
+    } else {
+        flux = detail::rating_boundary_flux(cell, st, w, sign, k, first, count, samples);
+    }
+    flux.momentum += f.pressure_correction;
+    return flux;
+}
+
+template<class T> VA_DEVICE inline StructureFlux<T> structure_eval(
+        ReconstructedFace<T> a, Port pa, ReconstructedFace<T> b, Port pb,
+        Index kind, T crest, T width, T discharge_coeff, T raw_open) {
+    auto flux = detail::structure_flux_with_opening(
+        face_geometry(a), face_state(a), pa,
+        face_geometry(b), face_state(b), pb,
+        kind, crest, width, discharge_coeff, detail::larger(T(0), raw_open));
+    flux.first.momentum += a.pressure_correction;
+    flux.second.momentum += b.pressure_correction;
     return flux;
 }
 
@@ -138,7 +181,20 @@ template<class T> VA_DEVICE inline PortFlux<T> value(Grid<T> w, Index i, Index s
     }
     const auto id = other & ~port_bit;
     const auto e = w.ends[id];
-    if (e.kind != none) return boundary(f,e,w.load(e.force,w.p.phase).value);
+    if (e.kind == rating_boundary) {
+        return rating_boundary_eval(f, e, e.ids[0], e.ids[1], w.rating_samples);
+    }
+    if (e.kind < end_structure) {
+        return boundary(f, e, w.load(e.force, w.p.phase).value, w.nodes[i].cell.manning);
+    }
+    if (e.kind == end_structure) {
+        const auto a = w.ends[e.ids[0]].port, b = w.ends[e.ids[1]].port;
+        const auto st = w.structs[e.ids[2]];
+        const T raw_open = e.force != none ? w.load(e.force, w.p.phase).value : T(0);
+        const auto sf = structure_eval(w.face(a.cell, a.end), a, w.face(b.cell, b.end), b,
+                                       st.kind, st.crest, st.width, st.discharge_coeff, raw_open);
+        return e.ids[0] == id ? sf.first : sf.second;
+    }
     const auto a = w.ends[e.ids[0]].port, b = w.ends[e.ids[1]].port, c = w.ends[e.ids[2]].port;
     const auto j = junction(w.face(a.cell,a.end),a,w.face(b.cell,b.end),b,w.face(c.cell,c.end),c);
     return junction_part(j,e.ids[0]==id ? 0 : (e.ids[1]==id ? 1 : 2));
@@ -280,13 +336,90 @@ template<class T> VA_DEVICE inline void transpose_faces(Grid<T> w, Index gid) {
     } else {
         const Index id = other & ~port_bit;
         const auto e = w.ends[id];
-        if (e.kind != none) {
-            VA_GLOBAL auto& src = w.load(e.force,w.p.phase);
-            bar = port_dot(w,e.port,boundary(f,e,Dual<T>(src.value)));
-            if (k == 0)
-                src.bar = port_dot(w,e.port,boundary(active_face(w.face(i,side),none),e,Dual<T>(src.value,1)));
+        if (e.kind == rating_boundary) {
+            bar = port_dot(w, e.port, rating_boundary_eval(f, e, e.ids[0], e.ids[1], w.rating_samples));
+            if (k == 0) {
+                const auto pf = w.face(i, side);
+                const auto pcell = face_geometry(pf);
+                const auto pst = face_state(pf);
+                const auto pw = detail::water(pcell, pst);
+                const T psign = detail::outward_sign<T>(e.port);
+                const T pk = detail::impedance(pcell, pst, pw, psign);
+                const bool pwet = pw.h > detail::dry_depth<T>();
+                Index seg_lo = e.ids[0];
+                Index seg_hi = e.ids[0];
+                T bar_lo = T(0);
+                T bar_hi = T(0);
+                if (!(pk == T(0) && pwet && psign * pw.u > T(0))) {
+                    const auto ev = detail::eval_rating_curve(
+                        pcell, pst, pw, psign, pk, e.ids[0], e.ids[1], w.rating_samples);
+                    seg_lo = ev.lo;
+                    seg_hi = ev.hi;
+                    const auto af = active_face(pf, none);
+                    const auto s_lo = w.rating_samples[seg_lo];
+                    if (seg_lo == seg_hi) {
+                        const T z_next = s_lo.time + detail::larger(T(1), detail::fabs(s_lo.time));
+                        BoundarySample<Dual<T>> local[2] = {
+                            {Dual<T>(s_lo.time), Dual<T>(s_lo.value, T(1))},
+                            {Dual<T>(z_next), Dual<T>(s_lo.value, T(0))}
+                        };
+                        bar_lo = port_dot(w, e.port, rating_boundary_eval(af, e, 0, 2, local));
+                    } else {
+                        const auto s_hi = w.rating_samples[seg_hi];
+                        BoundarySample<Dual<T>> local0[2] = {
+                            {Dual<T>(s_lo.time), Dual<T>(s_lo.value, T(1))},
+                            {Dual<T>(s_hi.time), Dual<T>(s_hi.value, T(0))}
+                        };
+                        BoundarySample<Dual<T>> local1[2] = {
+                            {Dual<T>(s_lo.time), Dual<T>(s_lo.value, T(0))},
+                            {Dual<T>(s_hi.time), Dual<T>(s_hi.value, T(1))}
+                        };
+                        bar_lo = port_dot(w, e.port, rating_boundary_eval(af, e, 0, 2, local0));
+                        bar_hi = port_dot(w, e.port, rating_boundary_eval(af, e, 0, 2, local1));
+                    }
+                }
+                VA_GLOBAL auto& l0 = w.load(e.force, w.p.phase);
+                VA_GLOBAL auto& l1 = w.load(e.force + 1, w.p.phase);
+                l0.value = T(seg_lo - e.ids[0]);
+                l0.slope = T(0);
+                l0.bar = bar_lo;
+                l1.value = T(seg_hi - e.ids[0]);
+                l1.slope = T(0);
+                l1.bar = bar_hi;
+            }
+        } else if (e.kind < end_structure) {
+            VA_GLOBAL auto& src = w.load(e.force, w.p.phase);
+            const Dual<T> manning(n.cell.manning);
+            bar = port_dot(w, e.port, boundary(f, e, Dual<T>(src.value), manning));
+            if (k == 0) {
+                src.bar = port_dot(w, e.port,
+                    boundary(active_face(w.face(i, side), none), e, Dual<T>(src.value, T(1)), manning));
+            }
+        } else if (e.kind == end_structure) {
+            const auto pa = w.ends[e.ids[0]].port, pb = w.ends[e.ids[1]].port;
+            VA_GLOBAL auto& st = w.structs[e.ids[2]];
+            const T raw_open = e.force != none ? w.load(e.force, w.p.phase).value : T(0);
+            const auto sf = structure_eval(
+                active_face(w.face(pa.cell, pa.end), e.ids[0] == id ? k : none), pa,
+                active_face(w.face(pb.cell, pb.end), e.ids[1] == id ? k : none), pb,
+                st.kind, Dual<T>(st.crest), Dual<T>(st.width), Dual<T>(st.discharge_coeff),
+                Dual<T>(raw_open));
+            bar = port_dot(w, pa, sf.first) + port_dot(w, pb, sf.second);
+            if (e.ids[0] == id && k < 4 && (k < 3 || e.force != none)) {
+                const auto sf_p = structure_eval(
+                    active_face(w.face(pa.cell, pa.end), none), pa,
+                    active_face(w.face(pb.cell, pb.end), none), pb,
+                    st.kind,
+                    Dual<T>(st.crest, T(k == 0)),
+                    Dual<T>(st.width, T(k == 1)),
+                    Dual<T>(st.discharge_coeff, T(k == 2)),
+                    Dual<T>(raw_open, T(k == 3)));
+                const T pbar = port_dot(w, pa, sf_p.first) + port_dot(w, pb, sf_p.second);
+                if (k < 3) st.bar[k] += pbar;
+                else w.load(e.force, w.p.phase).bar = pbar;
+            }
         } else {
-            const auto a = w.ends[e.ids[0]].port,b = w.ends[e.ids[1]].port,c = w.ends[e.ids[2]].port;
+            const auto a = w.ends[e.ids[0]].port, b = w.ends[e.ids[1]].port, c = w.ends[e.ids[2]].port;
             const auto j = junction(active_face(w.face(a.cell,a.end),e.ids[0]==id ? k : none),a,
                                     active_face(w.face(b.cell,b.end),e.ids[1]==id ? k : none),b,
                                     active_face(w.face(c.cell,c.end),e.ids[2]==id ? k : none),c);
@@ -313,8 +446,24 @@ template<class T> VA_DEVICE inline T from_stencil(Grid<T> w, Index i, Index j, I
 
 template<class T> VA_DEVICE inline void transpose_reconstruction(Grid<T> w, Index gid) {
     const Index i = gid%w.p.n, k = gid/w.p.n;
-    if (k >= 8 || k == 5) return;
+    if (k >= 8) return;
     VA_GLOBAL auto& n = w.nodes[i];
+    if (k == 5) {
+        T bar = T(0);
+        for (Index side = 0; side < 2; ++side) {
+            const Index other = side ? n.links.right : n.links.left;
+            if (!(other & port_bit)) continue;
+            const auto e = w.ends[other & ~port_bit];
+            if (e.kind == normal_boundary) {
+                const auto f = active_face(w.face(i, side), none);
+                const Dual<T> slope(w.load(e.force, w.p.phase).value);
+                const Dual<T> manning(n.cell.manning, T(1));
+                bar += port_dot(w, e.port, boundary(f, e, slope, manning));
+            }
+        }
+        n.bar[5] += bar;
+        return;
+    }
     // Below the storage bench (or storage_depth when storage_slope == 0), only the
     // explicit face geometry depends on the storage parameters. Right-hand d_storage_slope
     // at storage_slope == 0 stays active above the bench to match depth() and inject().
