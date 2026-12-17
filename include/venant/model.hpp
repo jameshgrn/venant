@@ -19,6 +19,9 @@ struct Case {
     std::vector<BoundarySample<double>> boundary_samples;
     std::vector<LateralSource<double>> sources;
     std::vector<Structure<double>> structures;
+    std::vector<CellSection<double>> cell_sections;
+    std::vector<SectionTableHeader<double>> section_tables;
+    std::vector<SectionBin<double>> section_bins;
 };
 
 struct Trajectory;
@@ -59,6 +62,12 @@ struct Result {
 
 // Run only validated cases. Both implementations clip steps at output times.
 double integrate_gvf(const std::vector<Cell<double>>& cells, bool from_right, double stage,
+                     double q_left, double q_right, const double* q, double* stages);
+double integrate_gvf(const std::vector<Cell<double>>& cells,
+                     const std::vector<CellSection<double>>& cell_sections,
+                     const std::vector<SectionTableHeader<double>>& section_tables,
+                     const std::vector<SectionBin<double>>& section_bins,
+                     bool from_right, double stage,
                      double q_left, double q_right, const double* q, double* stages);
 void set_cfl_lengths(Case& input);
 void validate(const Case& input, const Options& options);

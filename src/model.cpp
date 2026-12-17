@@ -93,7 +93,61 @@ void validate(const Case& input, const Options& options) {
         input.initial.size() != count || input.links.size() != count) {
         throw std::invalid_argument("inconsistent cell, state, or link tables");
     }
+    if (!input.cell_sections.empty() && input.cell_sections.size() != count) {
+        throw std::invalid_argument("cell_sections size must match cell count or be empty");
+    }
+    if (input.section_tables.size() >= port_bit || input.section_bins.size() >= port_bit) {
+        throw std::invalid_argument("section table or bin count exceeds 32-bit index capacity");
+    }
+    for (std::size_t ti = 0; ti < input.section_tables.size(); ++ti) {
+        const auto& hdr = input.section_tables[ti];
+        if (hdr.bin_count < 2 || hdr.bin_offset >= input.section_bins.size() ||
+            hdr.bin_count > input.section_bins.size() - hdr.bin_offset ||
+            !std::isfinite(hdr.dh) || hdr.dh <= 0 ||
+            !std::isfinite(hdr.inv_dh) || hdr.inv_dh <= 0) {
+            throw std::invalid_argument("invalid section table header at index " + std::to_string(ti));
+        }
+        for (Index bi = 0; bi < hdr.bin_count; ++bi) {
+            const auto& bin = input.section_bins[hdr.bin_offset + bi];
+            if (!std::isfinite(bin.area) || bin.area < 0 ||
+                !std::isfinite(bin.top_width) || bin.top_width < 0 ||
+                !std::isfinite(bin.i1_over_g) || bin.i1_over_g < 0 ||
+                !std::isfinite(bin.a_left) || bin.a_left < 0 ||
+                !std::isfinite(bin.a_right) || bin.a_right < 0 ||
+                bin.a_left + bin.a_right > bin.area * (1.0 + 1e-9) + 1e-12 ||
+                !std::isfinite(bin.k0_left) || bin.k0_left < 0 ||
+                !std::isfinite(bin.k0_main) || bin.k0_main < 0 ||
+                !std::isfinite(bin.k0_right) || bin.k0_right < 0) {
+                throw std::invalid_argument("invalid section table bin at table " + std::to_string(ti));
+            }
+            if (bi > 0 && !(bin.area > input.section_bins[hdr.bin_offset + bi - 1].area)) {
+                throw std::invalid_argument("section table areas must be strictly increasing at table " + std::to_string(ti));
+            }
+        }
+        const auto& b0 = input.section_bins[hdr.bin_offset];
+        const auto& blast = input.section_bins[hdr.bin_offset + hdr.bin_count - 1];
+        if (b0.area != 0.0 || b0.i1_over_g != 0.0 || !(blast.top_width > 0.0)) {
+            throw std::invalid_argument("section table must start at zero area/pressure and end with positive top width");
+        }
+    }
     for (Index i = 0; i < count; ++i) {
+        if (!input.cell_sections.empty()) {
+            const auto& cs = input.cell_sections[i];
+            if (cs.table_id != invalid_section) {
+                if (cs.table_id >= input.section_tables.size() ||
+                    !std::isfinite(cs.n_left) || cs.n_left < 0 ||
+                    !std::isfinite(cs.n_main) || cs.n_main < 0 ||
+                    !std::isfinite(cs.n_right) || cs.n_right < 0) {
+                    throw std::invalid_argument("invalid cell section mapping at cell " + std::to_string(i));
+                }
+                const bool any_viscous = cs.n_left > 0 || cs.n_main > 0 || cs.n_right > 0;
+                if (any_viscous && !(cs.n_left > 0 && cs.n_main > 0 && cs.n_right > 0)) {
+                    throw std::invalid_argument(
+                        "tabulated cell section requires all zone Manning values > 0 (or all 0 for frictionless) at cell " +
+                        std::to_string(i));
+                }
+            }
+        }
         const auto& cell = input.cells[i];
         const auto& state = input.initial[i];
         if (!std::isfinite(cell.bed) || !std::isfinite(cell.width) || cell.width <= 0 ||
@@ -203,7 +257,11 @@ void validate(const Case& input, const Options& options) {
             throw std::invalid_argument("invalid boundary hydrograph");
         }
         if (boundary.kind == normal_boundary) {
-            if (input.cells[bport.cell].manning <= 0) {
+            bool port_has_friction = input.cells[bport.cell].manning > 0;
+            if (!input.cell_sections.empty() && input.cell_sections[bport.cell].table_id != invalid_section) {
+                port_has_friction = input.cell_sections[bport.cell].n_main > 0;
+            }
+            if (!port_has_friction) {
                 throw std::invalid_argument("normal-depth boundary requires positive Manning roughness on port cell");
             }
             if (boundary.sample_count == 0 && (boundary.base <= 0 || boundary.base + boundary.amplitude <= 0)) {
@@ -640,37 +698,72 @@ Result solve_cuda_fp64(const Case&, const Options&, Scheme) {
 
 namespace venant {
 namespace {
-struct Section {
+struct GvfSection {
     const Cell<double>& c;
+    Section<double> sec;
     double q;
     double perimeter_slope;
     double floor;
 
-    Section(const Cell<double>& cell, double flow)
-        : c(cell), q(std::abs(flow)), perimeter_slope(2 * std::hypot(1., c.side_slope)) {
+    GvfSection(const Cell<double>& cell, double flow, Section<double> section = inactive_section<double>())
+        : c(cell), sec(section), q(std::abs(flow)), perimeter_slope(2 * std::hypot(1., c.side_slope)) {
         if (!(std::isfinite(c.bed) && std::isfinite(c.width) && c.width > 0 &&
               std::isfinite(c.side_slope) && c.side_slope >= 0 &&
               std::isfinite(c.dx) && c.dx > 0 &&
               std::isfinite(c.manning) && c.manning >= 0 && std::isfinite(q))) {
             throw std::invalid_argument("invalid section or discharge in warm start");
         }
-        // Rectangular critical depth is an upper bound for a trapezoid.
-        const double k = q * q / detail::gravity<double>();
-        double h = std::cbrt(k / (c.width * c.width));
-        if (c.side_slope && h > 0) {
-            for (int it = 0; it < 64; ++it) {
-                const double a = h * (c.width + h * c.side_slope);
-                const double b = c.width + 2 * h * c.side_slope;
-                const double dh = (a * a * a - k * b) / (3 * a * a * b - 2 * k * c.side_slope);
-                h -= dh;
-                if (std::abs(dh) < 1e-13 * (1 + h)) break;
+        double h = 0.0;
+        if (sec.active()) {
+            h = q > 0.0 ? detail::table_critical_depth_primal(sec, q) : 0.0;
+        } else {
+            // Rectangular critical depth is an upper bound for a trapezoid.
+            const double k = q * q / detail::gravity<double>();
+            h = std::cbrt(k / (c.width * c.width));
+            if (c.side_slope && h > 0) {
+                for (int it = 0; it < 64; ++it) {
+                    const double a = h * (c.width + h * c.side_slope);
+                    const double b = c.width + 2 * h * c.side_slope;
+                    const double dh = (a * a * a - k * b) / (3 * a * a * b - 2 * k * c.side_slope);
+                    h -= dh;
+                    if (std::abs(dh) < 1e-13 * (1 + h)) break;
+                }
             }
         }
         floor = std::max(1e-3, 1.05 * h);
     }
 
+    double energy_val(double z, double distance, double inflow) const {
+        const double h = z - c.bed;
+        if (sec.active()) {
+            const auto p = detail::table_hydraulics(sec, h);
+            const double head = p.area > 0.0
+                ? p.beta * q * (q + inflow) / (2.0 * detail::gravity<double>() * p.area * p.area)
+                : 0.0;
+            const double sf = (!p.inviscid && p.conveyance > 0.0) ? (q * q) / (p.conveyance * p.conveyance) : 0.0;
+            return z + head + distance * sf;
+        }
+        const double a = h * (c.width + h * c.side_slope);
+        const double p = c.width + perimeter_slope * h;
+        const double head = q * (q + inflow) / (2 * detail::gravity<double>() * a * a);
+        const double drag = c.manning * (q / a);
+        const double r = p / a;
+        const double loss = distance * drag * drag * r * std::cbrt(r);
+        return z + head + loss;
+    }
+
     // Specific energy including signed half-step friction and lateral mixing.
     std::pair<double, double> energy(double z, double distance, double inflow) const {
+        if (sec.active()) {
+            const double e0 = energy_val(z, distance, inflow);
+            const double h = z - c.bed;
+            const double eps = std::max(1e-6 * std::max(1.0, h), 1e-7);
+            const double z_lo = std::max(c.bed + 1e-4, z - eps);
+            const double z_hi = z + eps;
+            const double slope = (energy_val(z_hi, distance, inflow) - energy_val(z_lo, distance, inflow)) /
+                                 (z_hi - z_lo);
+            return {e0, slope};
+        }
         const double h = z - c.bed;
         const double a = h * (c.width + h * c.side_slope);
         const double p = c.width + perimeter_slope * h;
@@ -684,7 +777,7 @@ struct Section {
     }
 };
 
-double gvf_step(const Section& prev, const Section& next, double z, double ds, bool upstream,
+double gvf_step(const GvfSection& prev, const GvfSection& next, double z, double ds, bool upstream,
                 bool reversal) {
     if (prev.q == 0.0 && next.q == 0.0) {
         // Hydrostatic zero-flow arm: propagate flat pool only while wet,
@@ -717,19 +810,34 @@ double gvf_step(const Section& prev, const Section& next, double z, double ds, b
         if (std::abs(residual) < 2e-13 * (1 + std::abs(eta))) return eta;
         if (residual > 0) hi = eta;
         else lo = eta;
-        const double trial = eta - residual / slope;
+        const double trial = (std::isfinite(slope) && slope > 0.0) ? eta - residual / slope : (lo + hi) / 2;
         eta = (trial > lo && trial < hi) ? trial : (lo + hi) / 2;
     }
+    if (hi - lo < 1e-9 * (1 + std::abs(lo))) return 0.5 * (lo + hi);
     throw std::runtime_error("failed to converge in warm start");
 }
 } // namespace
 
-double integrate_gvf(const std::vector<Cell<double>>& cells, bool from_right, double stage,
+double integrate_gvf(const std::vector<Cell<double>>& cells,
+                     const std::vector<CellSection<double>>& cell_sections,
+                     const std::vector<SectionTableHeader<double>>& section_tables,
+                     const std::vector<SectionBin<double>>& section_bins,
+                     bool from_right, double stage,
                      double q_left, double q_right, const double* q, double* stages) {
     if (!std::isfinite(stage) || !std::isfinite(q_left) || !std::isfinite(q_right)) {
         throw std::invalid_argument("nonfinite stage or endpoint discharge in warm start");
     }
     const auto n = cells.size();
+    if (!cell_sections.empty() && cell_sections.size() != n) {
+        throw std::invalid_argument("cell_sections size must match cell count in warm start");
+    }
+    const auto sec_for = [&](size_t idx) -> Section<double> {
+        if (cell_sections.empty() || section_tables.empty() || section_bins.empty()) {
+            return inactive_section<double>();
+        }
+        return make_section<double>(section_tables.data(), section_bins.data(),
+                                    static_cast<Index>(section_tables.size()), cell_sections[idx]);
+    };
     const auto index = [&](size_t k) { return from_right ? n - 1 - k : k; };
     const auto flow = [&](size_t k) { return k == n ? (from_right ? q_left : q_right) : q[index(k)]; };
     double prev_q = from_right ? q_right : q_left;
@@ -738,12 +846,20 @@ double integrate_gvf(const std::vector<Cell<double>>& cells, bool from_right, do
         const auto i = k == n ? prev : index(k);
         const double curr_q = flow(k);
         const double ds = ((k > 0 ? cells[prev].dx : 0) + (k < n ? cells[i].dx : 0)) * 0.5;
-        stage = gvf_step({cells[prev], prev_q}, {cells[i], curr_q}, stage, ds,
-                         from_right == (prev_q + curr_q >= 0), prev_q * curr_q < 0);
+        stage = gvf_step({cells[prev], prev_q, sec_for(prev)}, {cells[i], curr_q, sec_for(i)},
+                         stage, ds, from_right == (prev_q + curr_q >= 0), prev_q * curr_q < 0);
         if (k < n) stages[i] = stage;
         prev = i;
         prev_q = curr_q;
     }
     return stage;
+}
+
+double integrate_gvf(const std::vector<Cell<double>>& cells, bool from_right, double stage,
+                     double q_left, double q_right, const double* q, double* stages) {
+    static const std::vector<CellSection<double>> empty_cs;
+    static const std::vector<SectionTableHeader<double>> empty_st;
+    static const std::vector<SectionBin<double>> empty_sb;
+    return integrate_gvf(cells, empty_cs, empty_st, empty_sb, from_right, stage, q_left, q_right, q, stages);
 }
 } // namespace venant

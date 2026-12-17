@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace venant {
 namespace {
@@ -20,6 +22,7 @@ enum BufferSlot : Index {
     rk_stage_slot, boundary_sample_slot,
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     source_bits_slot, source_span_slot, source_slot, structure_slot,
+    cell_section_slot, section_table_slot, section_bin_slot,
     buffer_count, rk_phase_slot = buffer_count
 };
 
@@ -34,6 +37,7 @@ struct DeviceOptions {
     Index partials;
     Index sources;
     Index structures;
+    Index section_tables;
 };
 
 struct Clock {
@@ -62,14 +66,18 @@ struct DeviceSample {
     float discharge;
 };
 
+static_assert(rk_phase_slot < 31);
 static_assert(sizeof(Index) == 4 && sizeof(float) == 4);
 static_assert(sizeof(Cell<float>) == 32 && sizeof(State<float>) == 8);
+static_assert(sizeof(CellSection<float>) == 20);
+static_assert(sizeof(SectionTableHeader<float>) == 16);
+static_assert(sizeof(SectionBin<float>) == 32);
 static_assert(sizeof(Links) == 8 && sizeof(Port) == 8 && sizeof(Junction) == 12);
 static_assert(sizeof(Boundary<float>) == 32 && sizeof(BoundarySample<float>) == 8);
 static_assert(sizeof(LateralSource<float>) == 36 && sizeof(SourceSpan) == 12);
 static_assert(sizeof(Structure<float>) == 52);
 static_assert(sizeof(PortFlux<float>) == 8);
-static_assert(sizeof(DeviceOptions) == 40 && sizeof(Clock) == 24);
+static_assert(sizeof(DeviceOptions) == 44 && sizeof(Clock) == 24);
 static_assert(sizeof(Interval) == 8 && sizeof(Volume) == 16 && sizeof(DeviceSample) == 8);
 
 std::string error_text(NSError* error) {
@@ -79,17 +87,122 @@ std::string error_text(NSError* error) {
     return "unknown Metal error";
 }
 
-id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString* name) {
-    id<MTLFunction> function = [library newFunctionWithName:name];
-    if (!function) {
-        throw std::runtime_error(std::string("missing Metal function ") + [name UTF8String]);
-    }
+id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString* name,
+                                     MTLFunctionConstantValues* constants = nil) {
     NSError* error = nil;
+    id<MTLFunction> function = constants
+        ? [library newFunctionWithName:name constantValues:constants error:&error]
+        : [library newFunctionWithName:name];
+    if (!function) {
+        std::string message = std::string("missing Metal function ") + [name UTF8String];
+        if (error) {
+            message += ": " + error_text(error);
+        }
+        throw std::runtime_error(message);
+    }
     id<MTLComputePipelineState> result = [device newComputePipelineStateWithFunction:function error:&error];
     if (!result) {
         throw std::runtime_error(std::string("Metal pipeline ") + [name UTF8String] + ": " + error_text(error));
     }
     return result;
+}
+
+MTLFunctionConstantValues* table_constants(bool use_tables) {
+    MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+    [constants setConstantValue:&use_tables type:MTLDataTypeBool atIndex:0];
+    return constants;
+}
+
+struct ForwardPipelines {
+    id<MTLComputePipelineState> reduction = nil;
+    id<MTLComputePipelineState> choose = nil;
+    id<MTLComputePipelineState> endpoints = nil;
+    id<MTLComputePipelineState> update = nil;
+    id<MTLComputePipelineState> initial = nil;
+    id<MTLComputePipelineState> predict = nil;
+    id<MTLComputePipelineState> sample = nil;
+    id<MTLComputePipelineState> save_clock = nil;
+    id<MTLComputePipelineState> save_state = nil;
+};
+
+struct CachedLibrary {
+    id<MTLLibrary> library = nil;
+    id<MTLComputePipelineState> choose = nil;
+    id<MTLComputePipelineState> save_clock = nil;
+    id<MTLComputePipelineState> save_state = nil;
+    struct Specialized {
+        id<MTLComputePipelineState> reduction = nil;
+        id<MTLComputePipelineState> initial = nil;
+        id<MTLComputePipelineState> endpoints_first = nil;
+        id<MTLComputePipelineState> update_first = nil;
+        id<MTLComputePipelineState> endpoints_second = nil;
+        id<MTLComputePipelineState> predict_second = nil;
+        id<MTLComputePipelineState> update_second = nil;
+        id<MTLComputePipelineState> sample_second = nil;
+    } specialized[2];
+};
+
+ForwardPipelines forward_pipelines(id<MTLDevice> device, const std::filesystem::path& metallib,
+                                   bool second_order, bool use_tables, bool need_trace) {
+    static auto& mu = *new std::mutex();
+    static auto& cache = *new std::unordered_map<std::string, CachedLibrary>();
+    std::lock_guard<std::mutex> lock(mu);
+
+    const std::string key = metallib.string();
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        NSString* library_path = [NSString stringWithUTF8String:metallib.c_str()];
+        if (!library_path) {
+            throw std::invalid_argument("invalid Metal library path");
+        }
+        NSError* library_error = nil;
+        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:library_path]
+                                                     error:&library_error];
+        if (!library) {
+            throw std::runtime_error("could not load " + metallib.string() + ": " + error_text(library_error));
+        }
+        CachedLibrary entry;
+        entry.library = library;
+        it = cache.emplace(key, std::move(entry)).first;
+    }
+    auto& entry = it->second;
+
+    MTLFunctionConstantValues* constants = nil;
+    auto get_plain = [&](__strong id<MTLComputePipelineState>& slot, NSString* name) -> id<MTLComputePipelineState> {
+        if (!slot) {
+            slot = pipeline(device, entry.library, name);
+        }
+        return slot;
+    };
+    auto get_specialized = [&](__strong id<MTLComputePipelineState>& slot, NSString* name) -> id<MTLComputePipelineState> {
+        if (!slot) {
+            if (!constants) {
+                constants = table_constants(use_tables);
+            }
+            slot = pipeline(device, entry.library, name, constants);
+        }
+        return slot;
+    };
+
+    auto& spec = entry.specialized[use_tables ? 1 : 0];
+    ForwardPipelines out;
+    out.reduction = get_specialized(spec.reduction, @"initial_cfl");
+    out.choose = get_plain(entry.choose, @"choose_step");
+    out.initial = get_specialized(spec.initial, @"initial_samples");
+    if (second_order) {
+        out.endpoints = get_specialized(spec.endpoints_second, @"rk_series_endpoints");
+        out.update = get_specialized(spec.update_second, @"rk_finish");
+        out.predict = get_specialized(spec.predict_second, @"rk_predict");
+        out.sample = get_specialized(spec.sample_second, @"rk_samples");
+    } else {
+        out.endpoints = get_specialized(spec.endpoints_first, @"endpoint_series_fluxes");
+        out.update = get_specialized(spec.update_first, @"update_cells");
+    }
+    if (need_trace) {
+        out.save_clock = get_plain(entry.save_clock, @"save_clock");
+        out.save_state = get_plain(entry.save_state, @"save_state");
+    }
+    return out;
 }
 
 template<class T>
@@ -267,24 +380,19 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         if (!queue) {
             throw std::runtime_error("could not create Metal command queue");
         }
-        NSString* library_path = [NSString stringWithUTF8String:metallib.c_str()];
-        if (!library_path) {
-            throw std::invalid_argument("invalid Metal library path");
-        }
-        NSError* library_error = nil;
-        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:library_path]
-                                                     error:&library_error];
-        if (!library) {
-            throw std::runtime_error("could not load " + metallib.string() + ": " + error_text(library_error));
-        }
-        const auto reduction = pipeline(device, library, @"initial_cfl");
-        const auto choose = pipeline(device, library, @"choose_step");
-        const auto endpoints = pipeline(device, library,
-            second_order ? @"rk_series_endpoints" : @"endpoint_series_fluxes");
-        const auto update = pipeline(device, library, second_order ? @"rk_finish" : @"update_cells");
-        const auto initial = pipeline(device, library, @"initial_samples");
-        const auto predict = second_order ? pipeline(device, library, @"rk_predict") : nil;
-        const auto sample = second_order ? pipeline(device, library, @"rk_samples") : nil;
+        const Index section_table_count = input.cell_sections.empty()
+            ? Index{0}
+            : as_index(input.section_tables.size());
+        const bool use_tables = section_table_count != 0;
+        const auto pipes = forward_pipelines(
+            device, metallib, second_order, use_tables, options.trace != nullptr);
+        const auto reduction = pipes.reduction;
+        const auto choose = pipes.choose;
+        const auto endpoints = pipes.endpoints;
+        const auto update = pipes.update;
+        const auto initial = pipes.initial;
+        const auto predict = pipes.predict;
+        const auto sample = pipes.sample;
         if (second_order && [predict threadExecutionWidth] != [update threadExecutionWidth]) {
             throw std::runtime_error("mismatched Metal SIMD width");
         }
@@ -346,6 +454,10 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             device, input.boundary_samples.size(), @"Boundary time series");
         buffers[junction_slot] = upload(device, input.junctions, @"Junctions");
         buffers[structure_slot] = buffer<Structure<float>>(device, input.structures.size(), @"Hydraulic structures");
+        buffers[cell_section_slot] = buffer<CellSection<float>>(device, input.cell_sections.size(), @"Cell sections");
+        buffers[section_table_slot] = buffer<SectionTableHeader<float>>(
+            device, input.section_tables.size(), @"Section tables");
+        buffers[section_bin_slot] = buffer<SectionBin<float>>(device, input.section_bins.size(), @"Section bins");
         buffers[state_in_slot] = buffer<State<float>>(device, input.cells.size(), @"State A");
         buffers[state_out_slot] = buffer<State<float>>(device, input.cells.size(), @"State B");
         buffers[flux_slot] = buffer<PortFlux<float>>(device, input.ports.size(), @"Endpoint fluxes");
@@ -434,6 +546,37 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                 }
             }
         }
+        auto* cell_sections = contents<CellSection<float>>(buffers[cell_section_slot]);
+        if (input.cell_sections.empty()) {
+            cell_sections[0] = {invalid_section, 0, 0.0f, 0.0f, 0.0f};
+        } else {
+            for (std::size_t i = 0; i < input.cell_sections.size(); ++i) {
+                const auto& cs = input.cell_sections[i];
+                cell_sections[i] = {cs.table_id, cs.reserved, as_float(cs.n_left),
+                                    as_float(cs.n_main), as_float(cs.n_right)};
+            }
+        }
+        auto* section_tables = contents<SectionTableHeader<float>>(buffers[section_table_slot]);
+        if (input.section_tables.empty()) {
+            section_tables[0] = {0, 0, 0.0f, 0.0f};
+        } else {
+            for (std::size_t i = 0; i < input.section_tables.size(); ++i) {
+                const auto& hdr = input.section_tables[i];
+                section_tables[i] = {hdr.bin_offset, hdr.bin_count,
+                                     positive_float(hdr.dh), positive_float(hdr.inv_dh)};
+            }
+        }
+        auto* section_bins = contents<SectionBin<float>>(buffers[section_bin_slot]);
+        if (input.section_bins.empty()) {
+            section_bins[0] = {};
+        } else {
+            for (std::size_t i = 0; i < input.section_bins.size(); ++i) {
+                const auto& b = input.section_bins[i];
+                section_bins[i] = {as_float(b.area), as_float(b.top_width), as_float(b.i1_over_g),
+                                   as_float(b.a_left), as_float(b.a_right),
+                                   as_float(b.k0_left), as_float(b.k0_main), as_float(b.k0_right)};
+            }
+        }
         auto* intervals = contents<Interval>(buffers[interval_slot]);
         for (Index i = 0; i < interval_count; ++i) {
             intervals[i] = {as_float(times[i]), positive_float(times[i + 1] - times[i])};
@@ -443,7 +586,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             second_order ? std::min(cfl, float(second_order_cfl(input))) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
             as_index(input.boundaries.size()), as_index(input.junctions.size()), as_index(input.gauges.size()),
             interval_count, as_index(update_groups), as_index(input.sources.size()),
-            as_index(input.structures.size())
+            as_index(input.structures.size()), section_table_count
         };
         auto* clock = contents<Clock>(buffers[clock_slot]);
         auto* errors = contents<Index>(buffers[error_slot]);
@@ -456,8 +599,8 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             result.device += " (MUSCL SSPRK2)";
         }
         auto* trace = options.trace;
-        const auto save = trace ? pipeline(device, library, @"save_clock") : nil;
-        const auto snapshot = trace ? pipeline(device, library, @"save_state") : nil;
+        const auto save = pipes.save_clock;
+        const auto snapshot = pipes.save_state;
         const auto bytes = 3 * input.cells.size() * sizeof(float);
         const unsigned windows = bytes <= (8u << 20) ? 4 : 1;
         id<MTLBuffer> clocks = nil;
@@ -646,6 +789,10 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         auto time = upload(device,r.events,@"Clock adjoints");
         auto rsamples = upload(device,r.rating_samples,@"Rating samples");
         auto structs = upload(device,r.structs,@"Structure adjoints");
+        auto sec_tables = upload(device,r.section_tables,@"Section tables");
+        if (r.section_tables.empty()) *contents<SectionTableHeader<float>>(sec_tables) = {0, 0, 0.0f, 0.0f};
+        auto sec_bins = upload(device,r.section_bins,@"Section bins");
+        if (r.section_bins.empty()) *contents<SectionBin<float>>(sec_bins) = {};
         id<MTLBuffer> buffers[] = {nodes,frames,upload(device,r.ends,@"Ports"),loads,
                                    upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),
                                    time,rsamples,structs};
@@ -667,6 +814,8 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
             enc = [commands computeCommandEncoder];
             if (!enc) throw std::runtime_error("failed to encode Metal reverse step");
             for (unsigned i=0; i<9; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:1+i];
+            [enc setBuffer:sec_tables offset:0 atIndex:11];
+            [enc setBuffer:sec_bins offset:0 atIndex:12];
             if (checkpoint) {
                 [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)checkpoint->page.get() offset:checkpoint->offset atIndex:10];

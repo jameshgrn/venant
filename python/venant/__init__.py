@@ -16,10 +16,12 @@ from ._core import (
     BOUNDARY_DTYPE,
     BOUNDARY_SAMPLE_DTYPE,
     CELL_DTYPE,
+    CELL_SECTION_DTYPE,
     DISCHARGE_BOUNDARY,
     DRY_DEPTH,
     GATE_STRUCTURE,
     GRAVITY,
+    INVALID_SECTION,
     JUNCTION_DTYPE,
     LATERAL_SOURCE_DTYPE,
     LEFT_END,
@@ -30,6 +32,9 @@ from ._core import (
     RATING_BOUNDARY,
     RIGHT_END,
     SAMPLE_DTYPE,
+    SECTION_BIN_DTYPE,
+    SECTION_GRAD_DTYPE,
+    SECTION_TABLE_DTYPE,
     STAGE_BOUNDARY,
     STATE_DTYPE,
     STRUCTURE_DTYPE,
@@ -50,7 +55,7 @@ from ._core import (
 )
 from ._diagnostics import Diagnostic, inspect_network
 from ._ensemble import EnsembleResult, solve_ensemble, sweep_ensemble
-from ._hydraulics import FittedSection, fit_transect, transect_properties, warm_start_network
+from ._hydraulics import CrossSection, FittedSection, fit_transect, transect_properties, warm_start_network
 from ._inversion import decompose_macro_edges, eki_update, morozov_inflation, project_swath_observations
 from ._time import coerce_duration_seconds, coerce_series_times, parse_epoch
 
@@ -75,10 +80,13 @@ __all__ = [
     "BOUNDARY_DTYPE",
     "BOUNDARY_SAMPLE_DTYPE",
     "CELL_DTYPE",
+    "CELL_SECTION_DTYPE",
+    "CrossSection",
     "DISCHARGE_BOUNDARY",
     "DRY_DEPTH",
     "GATE_STRUCTURE",
     "GRAVITY",
+    "INVALID_SECTION",
     "JUNCTION_DTYPE",
     "LATERAL_SOURCE_DTYPE",
     "LEFT_END",
@@ -89,6 +97,9 @@ __all__ = [
     "RATING_BOUNDARY",
     "RIGHT_END",
     "SAMPLE_DTYPE",
+    "SECTION_BIN_DTYPE",
+    "SECTION_GRAD_DTYPE",
+    "SECTION_TABLE_DTYPE",
     "STAGE_BOUNDARY",
     "STATE_DTYPE",
     "STRUCTURE_DTYPE",
@@ -196,9 +207,56 @@ def _lerp_gauge_series(
     return np.where(weights == 1.0, b, a + weights * (b - a))
 
 
-def _build_gauge_stations(gauges: list[_GaugeSpec], cells: np.ndarray) -> tuple[GaugeStation, ...]:
-    return tuple(
-        GaugeStation(
+def _build_gauge_stations(
+    gauges: list[_GaugeSpec],
+    cells: np.ndarray,
+    cell_sections: np.ndarray | None = None,
+    section_tables: np.ndarray | None = None,
+    section_bins: np.ndarray | None = None,
+) -> tuple[GaugeStation, ...]:
+    has_sec = (
+        cell_sections is not None
+        and len(cell_sections) == len(cells)
+        and section_tables is not None
+        and len(section_tables) > 0
+        and section_bins is not None
+        and len(section_bins) > 0
+    )
+
+    def _station(g: _GaugeSpec) -> GaugeStation:
+        sec_dh = 0.0
+        sec_b = None
+        nl = nm = nr = 0.0
+        if has_sec and cell_sections is not None and section_tables is not None and section_bins is not None:
+            ref_idx = g.left_cell if (g.right_cell is None or g.weight < 0.5) else g.right_cell
+            tid = int(cell_sections["table_id"][ref_idx])
+            if tid != INVALID_SECTION and tid < len(section_tables):
+                hdr = section_tables[tid]
+                sec_dh = float(hdr["dh"])
+                sec_b = section_bins[int(hdr["bin_offset"]) : int(hdr["bin_offset"]) + int(hdr["bin_count"])].copy()
+                if g.right_cell is not None and int(cell_sections["table_id"][g.right_cell]) == int(
+                    cell_sections["table_id"][g.left_cell]
+                ):
+                    nl = _lerp_scalar(
+                        float(cell_sections["n_left"][g.left_cell]),
+                        float(cell_sections["n_left"][g.right_cell]),
+                        g.weight,
+                    )
+                    nm = _lerp_scalar(
+                        float(cell_sections["n_main"][g.left_cell]),
+                        float(cell_sections["n_main"][g.right_cell]),
+                        g.weight,
+                    )
+                    nr = _lerp_scalar(
+                        float(cell_sections["n_right"][g.left_cell]),
+                        float(cell_sections["n_right"][g.right_cell]),
+                        g.weight,
+                    )
+                else:
+                    nl = float(cell_sections["n_left"][ref_idx])
+                    nm = float(cell_sections["n_main"][ref_idx])
+                    nr = float(cell_sections["n_right"][ref_idx])
+        return GaugeStation(
             name=g.name,
             bed_m=(
                 float(cells["bed"][g.left_cell])
@@ -232,9 +290,14 @@ def _build_gauge_stations(gauges: list[_GaugeSpec], cells: np.ndarray) -> tuple[
                     float(cells["storage_slope"][g.left_cell]), float(cells["storage_slope"][g.right_cell]), g.weight
                 )
             ),
+            section_dh=sec_dh,
+            section_bins=sec_b,
+            n_left=nl,
+            n_main=nm,
+            n_right=nr,
         )
-        for g in gauges
-    )
+
+    return tuple(_station(g) for g in gauges)
 
 
 def _interpolate_gauge_outputs(
@@ -289,7 +352,33 @@ class Network:
         self._lateral_names: set[str] = set()
         self._structures: list[_StructureSpec] = []
         self._structure_names: set[str] = set()
+        self._section_tables: list[CrossSection] = []
+        self._section_id_map: dict[int, int] = {}
+        self._cell_sections: list[np.ndarray | None] = []
         self._cell_count = 0
+
+    def _register_section(self, sec: CrossSection) -> int:
+        key = id(sec)
+        existing = self._section_id_map.get(key)
+        if existing is not None:
+            return existing
+        tid = len(self._section_tables)
+        self._section_tables.append(sec)
+        self._section_id_map[key] = tid
+        return tid
+
+    def _pack_section_tables(self) -> tuple[np.ndarray, np.ndarray]:
+        if not self._section_tables:
+            return np.empty(0, dtype=SECTION_TABLE_DTYPE), np.empty(0, dtype=SECTION_BIN_DTYPE)
+        headers = np.empty(len(self._section_tables), dtype=SECTION_TABLE_DTYPE)
+        bin_chunks: list[np.ndarray] = []
+        offset = 0
+        for i, sec in enumerate(self._section_tables):
+            n_bins = len(sec.bins)
+            headers[i] = (offset, n_bins, sec.dh, 1.0 / sec.dh)
+            bin_chunks.append(sec.bins)
+            offset += n_bins
+        return headers, np.concatenate(bin_chunks)
 
     def add_reach(
         self,
@@ -297,11 +386,15 @@ class Network:
         *,
         dx,
         bed,
-        width,
+        width=None,
         side_slope=0.0,
-        manning=0.0,
+        manning=None,
         storage_depth=0.0,
         storage_slope=0.0,
+        section: Any = None,
+        n_left=None,
+        n_main=None,
+        n_right=None,
         initial_stage=None,
         initial_area=None,
         initial_discharge=0.0,
@@ -312,13 +405,30 @@ class Network:
             raise ValueError(f"invalid or duplicate reach name {name!r}")
         if (initial_stage is None) == (initial_area is None):
             raise ValueError("specify exactly one of initial_stage or initial_area")
+        if section is None and width is None:
+            raise ValueError(f"reach {name!r} requires either width=... or section=...")
 
-        raw_inputs = {
+        sec_list: list[CrossSection] | None = None
+        sec_single: CrossSection | None = None
+        if section is not None:
+            if isinstance(section, CrossSection):
+                sec_single = section
+            elif (
+                isinstance(section, (list, tuple))
+                and len(section) > 0
+                and all(isinstance(s, CrossSection) for s in section)
+            ):
+                sec_list = list(section)
+            else:
+                raise ValueError(f"section in reach {name!r} must be a CrossSection or non-empty sequence of them")
+        else:
+            if n_left is not None or n_main is not None or n_right is not None:
+                raise ValueError(f"n_left/n_main/n_right in reach {name!r} require section=...")
+
+        raw_inputs: dict[str, Any] = {
             "dx": dx,
             "bed": bed,
-            "width": width,
             "side_slope": side_slope,
-            "manning": manning,
             "storage_depth": storage_depth,
             "storage_slope": storage_slope,
             "initial_discharge": initial_discharge,
@@ -326,8 +436,21 @@ class Network:
                 initial_stage if initial_stage is not None else initial_area
             ),
         }
+        if width is not None:
+            raw_inputs["width"] = width
+        if manning is not None:
+            raw_inputs["manning"] = manning
+        if n_left is not None:
+            raw_inputs["n_left"] = n_left
+        if n_main is not None:
+            raw_inputs["n_main"] = n_main
+        if n_right is not None:
+            raw_inputs["n_right"] = n_right
+
         arrays: dict[str, np.ndarray] = {}
         lengths: set[int] = set()
+        if sec_list is not None:
+            lengths.add(len(sec_list))
         for key, value in raw_inputs.items():
             arr = np.asarray(value, dtype=np.float64)
             if arr.ndim > 1:
@@ -358,12 +481,44 @@ class Network:
 
         dx_arr = bc["dx"]
         bed_arr = bc["bed"]
-        width_arr = bc["width"]
         side_arr = bc["side_slope"]
-        manning_arr = bc["manning"]
         s_depth_arr = bc["storage_depth"]
         s_slope_arr = bc["storage_slope"]
         q_arr = bc["initial_discharge"]
+
+        cs_rec: np.ndarray | None = None
+        if section is not None:
+            per_cell_secs = [sec_single] * count if sec_single is not None else sec_list
+            assert per_cell_secs is not None
+            cs_rec = np.empty(count, dtype=CELL_SECTION_DTYPE)
+            default_w = np.empty(count, dtype=np.float64)
+            default_nl = np.empty(count, dtype=np.float64)
+            default_nm = np.empty(count, dtype=np.float64)
+            default_nr = np.empty(count, dtype=np.float64)
+            for idx_c, sec_c in enumerate(per_cell_secs):
+                tid = self._register_section(sec_c)
+                cs_rec["table_id"][idx_c] = tid
+                cs_rec["reserved"][idx_c] = 0
+                default_w[idx_c] = max(1e-3, float(sec_c.top_width(0.5 * sec_c.max_depth_m)))
+                default_nl[idx_c] = sec_c.n_left
+                default_nm[idx_c] = sec_c.n_main
+                default_nr[idx_c] = sec_c.n_right
+            nl_arr = bc["n_left"] if "n_left" in bc else default_nl
+            nm_arr = bc["n_main"] if "n_main" in bc else (bc["manning"] if "manning" in bc else default_nm)
+            nr_arr = bc["n_right"] if "n_right" in bc else default_nr
+            if (nl_arr < 0.0).any() or (nm_arr < 0.0).any() or (nr_arr < 0.0).any():
+                raise ValueError(f"zone Manning values in reach {name!r} must be non-negative")
+            any_visc = (nl_arr > 0.0) | (nm_arr > 0.0) | (nr_arr > 0.0)
+            if (any_visc & ~((nl_arr > 0.0) & (nm_arr > 0.0) & (nr_arr > 0.0))).any():
+                raise ValueError(f"reach {name!r} requires all zone Manning values > 0 (or all 0 for frictionless)")
+            cs_rec["n_left"] = nl_arr
+            cs_rec["n_main"] = nm_arr
+            cs_rec["n_right"] = nr_arr
+            width_arr = bc["width"] if "width" in bc else default_w
+            manning_arr = bc["manning"] if "manning" in bc else nm_arr
+        else:
+            width_arr = bc["width"]
+            manning_arr = bc["manning"] if "manning" in bc else np.zeros(count, dtype=np.float64)
 
         if (dx_arr <= 0.0).any():
             raise ValueError(f"dx in reach {name!r} must be positive")
@@ -383,7 +538,14 @@ class Network:
             if (stage_arr < bed_arr).any():
                 raise ValueError(f"initial_stage in reach {name!r} must be >= bed")
             depth = stage_arr - bed_arr
-            area_arr = total_area_from_depth(depth, width_arr, side_arr, s_depth_arr, s_slope_arr)
+            if section is not None:
+                if sec_single is not None:
+                    area_arr = sec_single.area(depth)
+                else:
+                    assert sec_list is not None
+                    area_arr = np.array([float(s.area(d)) for s, d in zip(sec_list, depth)], dtype=np.float64)
+            else:
+                area_arr = total_area_from_depth(depth, width_arr, side_arr, s_depth_arr, s_slope_arr)
         else:
             area_arr = bc["initial_area"]
             if (area_arr < 0.0).any():
@@ -434,6 +596,7 @@ class Network:
         self._cells.append(cells_rec)
         self._initial.append(state_rec)
         self._links.append(links_rec)
+        self._cell_sections.append(cs_rec)
         self._cell_count += count
 
     def _resolve_port(self, reach: str, end: ReachEnd) -> int:
@@ -1107,6 +1270,8 @@ class Network:
         source_series: Any = None,
         structures: Any = None,
         structure_series: Any = None,
+        sections: Any = None,
+        section_bins: Any = None,
         epoch: Any = None,
     ) -> Network:
         """Build a `Network` from dicts, DataFrames, GeoDataFrames, Arrow tables, or DuckDB relations."""
@@ -1125,6 +1290,8 @@ class Network:
             source_series=source_series,
             structures=structures,
             structure_series=structure_series,
+            sections=sections,
+            section_bins=section_bins,
             epoch=epoch,
         )
 
@@ -1282,6 +1449,22 @@ class Network:
         else:
             structures = np.empty(0, dtype=STRUCTURE_DTYPE)
 
+        if self._section_tables:
+            section_tables, section_bins = self._pack_section_tables()
+            sec_parts: list[np.ndarray] = []
+            for r_cells, r_cs in zip(self._cells, self._cell_sections):
+                if r_cs is not None:
+                    sec_parts.append(r_cs)
+                else:
+                    empty_cs = np.zeros(len(r_cells), dtype=CELL_SECTION_DTYPE)
+                    empty_cs["table_id"] = INVALID_SECTION
+                    sec_parts.append(empty_cs)
+            cell_sections = np.concatenate(sec_parts)
+        else:
+            cell_sections = np.empty(0, dtype=CELL_SECTION_DTYPE)
+            section_tables = np.empty(0, dtype=SECTION_TABLE_DTYPE)
+            section_bins = np.empty(0, dtype=SECTION_BIN_DTYPE)
+
         case = Case(
             cells=cells,
             initial=initial,
@@ -1293,6 +1476,9 @@ class Network:
             boundary_samples=boundary_samples,
             sources=sources,
             structures=structures,
+            cell_sections=cell_sections,
+            section_tables=section_tables,
+            section_bins=section_bins,
         )
         case.compute_cfl_lengths()
         return case
@@ -1333,6 +1519,12 @@ class Network:
         return network_vjp(self, **options)
 
     def _interpolate_result(self, case: Case, raw: Result) -> Result:
-        stations = _build_gauge_stations(self._gauges, case.cells)
+        stations = _build_gauge_stations(
+            self._gauges,
+            case.cells,
+            case.cell_sections,
+            case.section_tables,
+            case.section_bins,
+        )
         stage, discharge = _interpolate_gauge_outputs(self._gauges, raw.stage, raw.discharge)
         return replace(raw, stage=stage, discharge=discharge, stations=stations, epoch=self.epoch)

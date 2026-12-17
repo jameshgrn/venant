@@ -34,6 +34,7 @@ RATING_BOUNDARY = 4
 WEIR_STRUCTURE = 0
 GATE_STRUCTURE = 1
 TIDE_GATE_STRUCTURE = 2
+INVALID_SECTION = 0xFFFFFFFF
 
 BACKENDS: dict[str, int] = {
     "metal": 0,
@@ -166,8 +167,48 @@ STRUCTURE_GRAD_DTYPE = np.dtype(
     ],
     align=True,
 )
+CELL_SECTION_DTYPE = np.dtype(
+    [
+        ("table_id", np.uint32),
+        ("reserved", np.uint32),
+        ("n_left", np.float64),
+        ("n_main", np.float64),
+        ("n_right", np.float64),
+    ],
+    align=True,
+)
+SECTION_TABLE_DTYPE = np.dtype(
+    [
+        ("bin_offset", np.uint32),
+        ("bin_count", np.uint32),
+        ("dh", np.float64),
+        ("inv_dh", np.float64),
+    ],
+    align=True,
+)
+SECTION_BIN_DTYPE = np.dtype(
+    [
+        ("area", np.float64),
+        ("top_width", np.float64),
+        ("i1_over_g", np.float64),
+        ("a_left", np.float64),
+        ("a_right", np.float64),
+        ("k0_left", np.float64),
+        ("k0_main", np.float64),
+        ("k0_right", np.float64),
+    ],
+    align=True,
+)
+SECTION_GRAD_DTYPE = np.dtype(
+    [
+        ("n_left", np.float64),
+        ("n_main", np.float64),
+        ("n_right", np.float64),
+    ],
+    align=True,
+)
 
-_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56, 80, 32)
+_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56, 80, 32, 32, 24, 64, 24)
 _ACTUAL_ITEMSIZES = tuple(
     dt.itemsize
     for dt in (
@@ -182,6 +223,10 @@ _ACTUAL_ITEMSIZES = tuple(
         LATERAL_SOURCE_DTYPE,
         STRUCTURE_DTYPE,
         STRUCTURE_GRAD_DTYPE,
+        CELL_SECTION_DTYPE,
+        SECTION_TABLE_DTYPE,
+        SECTION_BIN_DTYPE,
+        SECTION_GRAD_DTYPE,
     )
 )
 assert _ACTUAL_ITEMSIZES == _EXPECTED_ITEMSIZES, (
@@ -214,6 +259,12 @@ class _VenantCaseView(ctypes.Structure):
         ("source_count", ctypes.c_size_t),
         ("structures", ctypes.c_void_p),
         ("structure_count", ctypes.c_size_t),
+        ("cell_sections", ctypes.c_void_p),
+        ("cell_section_count", ctypes.c_size_t),
+        ("section_tables", ctypes.c_void_p),
+        ("section_table_count", ctypes.c_size_t),
+        ("section_bins", ctypes.c_void_p),
+        ("section_bin_count", ctypes.c_size_t),
     ]
 
 
@@ -326,6 +377,27 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     ]
     lib.venant_warm_start.restype = ctypes.c_int
 
+    lib.venant_warm_start_tabulated.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.venant_warm_start_tabulated.restype = ctypes.c_int
+
     lib.venant_solve.argtypes = [
         ctypes.POINTER(_VenantCaseView),
         ctypes.POINTER(_VenantSolveOptions),
@@ -354,7 +426,7 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     lib.venant_partition_trace.restype = ctypes.c_int
     lib.venant_record.argtypes = [ctypes.POINTER(ctypes.c_void_p), *lib.venant_solve.argtypes]
     lib.venant_record.restype = ctypes.c_int
-    lib.venant_pullback.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_char_p, ctypes.c_size_t]
+    lib.venant_pullback.argtypes = [ctypes.c_void_p] * 13 + [ctypes.c_char_p, ctypes.c_size_t]
     lib.venant_pullback.restype = ctypes.c_int
     lib.venant_release_trajectory.argtypes = [ctypes.c_void_p]
     lib.venant_release_trajectory.restype = None
@@ -428,6 +500,9 @@ class Case:
     boundary_samples: np.ndarray
     sources: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=LATERAL_SOURCE_DTYPE))
     structures: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=STRUCTURE_DTYPE))
+    cell_sections: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=CELL_SECTION_DTYPE))
+    section_tables: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=SECTION_TABLE_DTYPE))
+    section_bins: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=SECTION_BIN_DTYPE))
 
     def __post_init__(self) -> None:
         self.cells = _contiguous_1d(self.cells, CELL_DTYPE, "cells")
@@ -440,6 +515,9 @@ class Case:
         self.boundary_samples = _contiguous_1d(self.boundary_samples, BOUNDARY_SAMPLE_DTYPE, "boundary_samples")
         self.sources = _contiguous_1d(self.sources, LATERAL_SOURCE_DTYPE, "sources")
         self.structures = _contiguous_1d(self.structures, STRUCTURE_DTYPE, "structures")
+        self.cell_sections = _contiguous_1d(self.cell_sections, CELL_SECTION_DTYPE, "cell_sections")
+        self.section_tables = _contiguous_1d(self.section_tables, SECTION_TABLE_DTYPE, "section_tables")
+        self.section_bins = _contiguous_1d(self.section_bins, SECTION_BIN_DTYPE, "section_bins")
 
     def compute_cfl_lengths(self) -> None:
         """Populate `cells['cfl_dx']` from link, junction, and structure adjacency."""
@@ -485,6 +563,12 @@ class Case:
             source_count=len(self.sources),
             structures=_data_ptr(self.structures),
             structure_count=len(self.structures),
+            cell_sections=_data_ptr(self.cell_sections),
+            cell_section_count=len(self.cell_sections),
+            section_tables=_data_ptr(self.section_tables),
+            section_table_count=len(self.section_tables),
+            section_bins=_data_ptr(self.section_bins),
+            section_bin_count=len(self.section_bins),
         )
 
 
@@ -529,6 +613,161 @@ def depth_from_total_area(
     return np.where(active, storage_depth + dh, h_base)
 
 
+def section_area_from_depth(depth: np.ndarray, dh: float, bins: np.ndarray) -> np.ndarray:
+    """Evaluate exact piecewise-quadratic table area `A(h)` matching `section_table.hpp`."""
+    h = np.asarray(depth, dtype=np.float64)
+    out = np.zeros_like(h, dtype=np.float64)
+    pos = h > 0.0
+    if not np.any(pos):
+        return out
+    last = len(bins) - 1
+    h_max = last * dh
+    inv_dh = 1.0 / dh
+    hp = h[pos]
+    above = hp >= h_max
+    res = np.empty_like(hp)
+    if np.any(above):
+        s = hp[above] - h_max
+        res[above] = bins["area"][last] + bins["top_width"][last] * s
+    if np.any(~above):
+        hb = hp[~above]
+        k = np.minimum(np.floor(hb * inv_dh).astype(np.intp), last - 1)
+        s = hb - k * dh
+        b0 = bins["top_width"][k]
+        b1 = bins["top_width"][k + 1]
+        m = (b1 - b0) * inv_dh
+        res[~above] = bins["area"][k] + s * (b0 + 0.5 * m * s)
+    out[pos] = res
+    return out
+
+
+def section_top_width_from_depth(depth: np.ndarray, dh: float, bins: np.ndarray) -> np.ndarray:
+    """Evaluate piecewise-linear table top width `B(h)` matching `section_table.hpp`."""
+    h = np.asarray(depth, dtype=np.float64)
+    out = np.full_like(h, float(bins["top_width"][0]), dtype=np.float64)
+    pos = h > 0.0
+    if not np.any(pos):
+        return out
+    last = len(bins) - 1
+    h_max = last * dh
+    inv_dh = 1.0 / dh
+    hp = h[pos]
+    above = hp >= h_max
+    res = np.empty_like(hp)
+    if np.any(above):
+        res[above] = float(bins["top_width"][last])
+    if np.any(~above):
+        hb = hp[~above]
+        k = np.minimum(np.floor(hb * inv_dh).astype(np.intp), last - 1)
+        s = hb - k * dh
+        b0 = bins["top_width"][k]
+        b1 = bins["top_width"][k + 1]
+        res[~above] = b0 + (b1 - b0) * inv_dh * s
+    out[pos] = res
+    return out
+
+
+def section_depth_from_area(area: np.ndarray, dh: float, bins: np.ndarray) -> np.ndarray:
+    """Invert piecewise-quadratic table area `A(h)` to depth `h >= 0`."""
+    a = np.asarray(area, dtype=np.float64)
+    out = np.zeros_like(a, dtype=np.float64)
+    pos = a > 0.0
+    if not np.any(pos):
+        return out
+    last = len(bins) - 1
+    h_max = last * dh
+    inv_dh = 1.0 / dh
+    areas = bins["area"]
+    a_max = float(areas[last])
+    ap = a[pos]
+    above = ap >= a_max
+    res = np.empty_like(ap)
+    if np.any(above):
+        b_max = float(bins["top_width"][last])
+        res[above] = h_max + (ap[above] - a_max) / b_max
+    if np.any(~above):
+        ab = ap[~above]
+        k = np.clip(np.searchsorted(areas, ab, side="right") - 1, 0, last - 1)
+        da = np.maximum(0.0, ab - areas[k])
+        b0 = bins["top_width"][k]
+        b1 = bins["top_width"][k + 1]
+        m = (b1 - b0) * inv_dh
+        disc = np.maximum(0.0, b0 * b0 + 2.0 * m * da)
+        denom = b0 + np.sqrt(disc)
+        s = np.divide(2.0 * da, denom, out=np.zeros_like(da), where=denom > 0.0)
+        res[~above] = k * dh + s
+    out[pos] = res
+    return out
+
+
+def section_hydraulics_from_depth(
+    depth: np.ndarray,
+    dh: float,
+    bins: np.ndarray,
+    n_left: float,
+    n_main: float,
+    n_right: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(area, top_width, conveyance, beta)` matching `table_hydraulics`."""
+    h = np.asarray(depth, dtype=np.float64)
+    a_tot = section_area_from_depth(h, dh, bins)
+    b_tot = section_top_width_from_depth(h, dh, bins)
+    k_tot = np.zeros_like(h, dtype=np.float64)
+    beta = np.ones_like(h, dtype=np.float64)
+    pos = h > 0.0
+    if not np.any(pos):
+        return a_tot, b_tot, k_tot, beta
+    last = len(bins) - 1
+    h_max = last * dh
+    inv_dh = 1.0 / dh
+    hp = h[pos]
+    ap = a_tot[pos]
+    above = hp >= h_max
+    a_l = np.empty_like(hp)
+    a_r = np.empty_like(hp)
+    k0_l = np.empty_like(hp)
+    k0_m = np.empty_like(hp)
+    k0_r = np.empty_like(hp)
+    if np.any(above):
+        a_max = float(bins["area"][last])
+        scale = ap[above] / a_max if a_max > 0.0 else np.ones(int(np.sum(above)), dtype=np.float64)
+        k_scale = scale * np.cbrt(scale * scale)
+        a_l[above] = float(bins["a_left"][last]) * scale
+        a_r[above] = float(bins["a_right"][last]) * scale
+        k0_l[above] = float(bins["k0_left"][last]) * k_scale
+        k0_m[above] = float(bins["k0_main"][last]) * k_scale
+        k0_r[above] = float(bins["k0_right"][last]) * k_scale
+    if np.any(~above):
+        hb = hp[~above]
+        k = np.minimum(np.floor(hb * inv_dh).astype(np.intp), last - 1)
+        t = (hb - k * dh) * inv_dh
+        omt = 1.0 - t
+        a_l[~above] = omt * bins["a_left"][k] + t * bins["a_left"][k + 1]
+        a_r[~above] = omt * bins["a_right"][k] + t * bins["a_right"][k + 1]
+        k0_l[~above] = omt * bins["k0_left"][k] + t * bins["k0_left"][k + 1]
+        k0_m[~above] = omt * bins["k0_main"][k] + t * bins["k0_main"][k + 1]
+        k0_r[~above] = omt * bins["k0_right"][k] + t * bins["k0_right"][k + 1]
+    a_m = np.maximum(0.0, ap - a_l - a_r)
+    inviscid = not (n_main > 0.0 or n_left > 0.0 or n_right > 0.0)
+    nl = 1.0 if inviscid else (n_left if n_left > 0.0 else n_main)
+    nm = 1.0 if inviscid else n_main
+    nr = 1.0 if inviscid else (n_right if n_right > 0.0 else n_main)
+    kl = np.where((k0_l > 0.0) & (nl > 0.0), k0_l / nl, 0.0)
+    km = np.where((k0_m > 0.0) & (nm > 0.0), k0_m / nm, 0.0)
+    kr = np.where((k0_r > 0.0) & (nr > 0.0), k0_r / nr, 0.0)
+    kp = kl + km + kr
+    sum_k2_a = np.zeros_like(hp)
+    for az, kz in ((a_l, kl), (a_m, km), (a_r, kr)):
+        mask = (az > 1e-12) & (kz > 0.0)
+        sum_k2_a[mask] += (kz[mask] * kz[mask]) / az[mask]
+    valid = (kp > 0.0) & (ap > 1e-12)
+    bp = np.ones_like(hp)
+    bp[valid] = np.maximum(1.0, (ap[valid] / (kp[valid] * kp[valid])) * sum_k2_a[valid])
+    k_tot[pos] = 0.0 if inviscid else kp
+    beta[pos] = bp
+    return a_tot, b_tot, k_tot, beta
+
+
 @dataclass(frozen=True, slots=True)
 class GaugeLocation:
     """Spatial position of a gauge along a named reach."""
@@ -548,6 +787,15 @@ class GaugeStation:
     location: GaugeLocation | None = None
     storage_depth_m: float = 0.0
     storage_slope: float = 0.0
+    section_dh: float = 0.0
+    section_bins: np.ndarray | None = None
+    n_left: float = 0.0
+    n_main: float = 0.0
+    n_right: float = 0.0
+
+    @property
+    def is_tabulated(self) -> bool:
+        return self.section_bins is not None and self.section_dh > 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,7 +837,11 @@ class Result:
         h = self.depth
         width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
         side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
-        return conveyance_area_from_depth(h, width_row, side_row)
+        out = conveyance_area_from_depth(h, width_row, side_row)
+        for j, s in enumerate(self.stations):
+            if s.is_tabulated and s.section_bins is not None:
+                out[:, j] = section_area_from_depth(h[:, j], s.section_dh, s.section_bins)
+        return out
 
     @property
     def area(self) -> np.ndarray:
@@ -598,7 +850,11 @@ class Result:
         side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
         s_depth_row = np.array([s.storage_depth_m for s in self.stations], dtype=np.float64)
         s_slope_row = np.array([s.storage_slope for s in self.stations], dtype=np.float64)
-        return total_area_from_depth(h, width_row, side_row, s_depth_row, s_slope_row)
+        out = total_area_from_depth(h, width_row, side_row, s_depth_row, s_slope_row)
+        for j, s in enumerate(self.stations):
+            if s.is_tabulated and s.section_bins is not None:
+                out[:, j] = section_area_from_depth(h[:, j], s.section_dh, s.section_bins)
+        return out
 
     @property
     def top_width(self) -> np.ndarray:
@@ -607,7 +863,11 @@ class Result:
         side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
         s_depth_row = np.array([s.storage_depth_m for s in self.stations], dtype=np.float64)
         s_slope_row = np.array([s.storage_slope for s in self.stations], dtype=np.float64)
-        return width_row + 2.0 * side_row * h + 2.0 * s_slope_row * np.maximum(0.0, h - s_depth_row)
+        out = width_row + 2.0 * side_row * h + 2.0 * s_slope_row * np.maximum(0.0, h - s_depth_row)
+        for j, s in enumerate(self.stations):
+            if s.is_tabulated and s.section_bins is not None:
+                out[:, j] = section_top_width_from_depth(h[:, j], s.section_dh, s.section_bins)
+        return out
 
     @property
     def velocity(self) -> np.ndarray:
@@ -618,15 +878,23 @@ class Result:
 
     @property
     def froude(self) -> np.ndarray:
-        """Active-channel Froude number `|u| / sqrt(g * A_conv / B_conv)`."""
+        """Active-channel Froude number `sqrt(beta) * |u| / sqrt(g * A_conv / B_conv)`."""
         h = self.depth
         a_conv = self.conveyance_area
         width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
         side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
         b_conv = width_row + 2.0 * side_row * h
+        beta = np.ones_like(h, dtype=np.float64)
+        for j, s in enumerate(self.stations):
+            if s.is_tabulated and s.section_bins is not None:
+                _, b_tab, _, beta_tab = section_hydraulics_from_depth(
+                    h[:, j], s.section_dh, s.section_bins, s.n_left, s.n_main, s.n_right
+                )
+                b_conv[:, j] = b_tab
+                beta[:, j] = beta_tab
         u = self.velocity
         c = np.sqrt(GRAVITY * np.divide(a_conv, b_conv, out=np.zeros_like(a_conv), where=b_conv > 0.0))
-        return np.divide(np.abs(u), c, out=np.zeros_like(u), where=(h > DRY_DEPTH) & (c > 0.0))
+        return np.divide(np.sqrt(beta) * np.abs(u), c, out=np.zeros_like(u), where=(h > DRY_DEPTH) & (c > 0.0))
 
     def to_dict(self) -> dict[str, np.ndarray]:
         """Return time-major 1D NumPy columns for all sampled gauge observations."""
@@ -745,6 +1013,13 @@ def solve(
         dry = total_area_from_depth(
             np.full(len(c), DRY_DEPTH), c["width"], c["side_slope"], c["storage_depth"], c["storage_slope"]
         )
+        if len(case.cell_sections) == len(c) and len(case.section_tables) > 0:
+            for idx in range(len(c)):
+                tid = int(case.cell_sections["table_id"][idx])
+                if tid != INVALID_SECTION and tid < len(case.section_tables):
+                    hdr = case.section_tables[tid]
+                    b_slice = case.section_bins[int(hdr["bin_offset"]) : int(hdr["bin_offset"]) + int(hdr["bin_count"])]
+                    dry[idx] = float(section_area_from_depth(np.array([DRY_DEPTH]), float(hdr["dh"]), b_slice)[0])
         initial = case.initial.copy()
         mask = (initial["area"] < 0) & (initial["area"] >= -dry) & (initial["discharge"] == 0)
         initial["area"][mask] = 0.0
@@ -817,8 +1092,23 @@ def solve(
     volume_residual = abs(delta_volume - float(stats.boundary_volume)) / denom
 
     device = stats.device.decode("utf-8", errors="replace").rstrip("\x00")
-    stations = tuple(
-        GaugeStation(
+
+    def _station_for_cell(cell_idx: int) -> GaugeStation:
+        sec_dh = 0.0
+        sec_bins = None
+        nl = nm = nr = 0.0
+        if len(case.cell_sections) == len(case.cells) and len(case.section_tables) > 0:
+            tid = int(case.cell_sections["table_id"][cell_idx])
+            if tid != INVALID_SECTION and tid < len(case.section_tables):
+                hdr = case.section_tables[tid]
+                sec_dh = float(hdr["dh"])
+                sec_bins = case.section_bins[
+                    int(hdr["bin_offset"]) : int(hdr["bin_offset"]) + int(hdr["bin_count"])
+                ].copy()
+                nl = float(case.cell_sections["n_left"][cell_idx])
+                nm = float(case.cell_sections["n_main"][cell_idx])
+                nr = float(case.cell_sections["n_right"][cell_idx])
+        return GaugeStation(
             name=f"cell_{int(cell_idx)}",
             bed_m=float(case.cells["bed"][cell_idx]),
             width_m=float(case.cells["width"][cell_idx]),
@@ -826,9 +1116,14 @@ def solve(
             location=None,
             storage_depth_m=float(case.cells["storage_depth"][cell_idx]),
             storage_slope=float(case.cells["storage_slope"][cell_idx]),
+            section_dh=sec_dh,
+            section_bins=sec_bins,
+            n_left=nl,
+            n_main=nm,
+            n_right=nr,
         )
-        for cell_idx in (() if _members else case.gauges)
-    )
+
+    stations = tuple(_station_for_cell(int(cell_idx)) for cell_idx in (() if _members else case.gauges))
 
     return Result(
         device=device,

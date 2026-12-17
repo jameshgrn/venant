@@ -30,6 +30,9 @@ _FIELDS = {
     "structure_width": ("structures", "width"),
     "structure_coeff": ("structures", "discharge_coeff"),
     "structure_base": ("structures", "base"),
+    "n_left": ("cell_sections", "n_left"),
+    "n_main": ("cell_sections", "n_main"),
+    "n_right": ("cell_sections", "n_right"),
 }
 
 
@@ -65,6 +68,9 @@ def _snapshot_case(case: Case) -> Case:
         boundary_samples=case.boundary_samples.copy(),
         sources=case.sources.copy(),
         structures=case.structures.copy(),
+        cell_sections=case.cell_sections.copy(),
+        section_tables=case.section_tables.copy(),
+        section_bins=case.section_bins.copy(),
     )
 
 

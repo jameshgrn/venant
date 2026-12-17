@@ -12,6 +12,7 @@ from ._core import (
     DISCHARGE_BOUNDARY,
     DRY_DEPTH,
     GRAVITY,
+    INVALID_SECTION,
     NORMAL_BOUNDARY,
     RATING_BOUNDARY,
     RIGHT_END,
@@ -19,6 +20,8 @@ from ._core import (
     WALL_BOUNDARY,
     conveyance_area_from_depth,
     depth_from_total_area,
+    section_depth_from_area,
+    section_hydraulics_from_depth,
 )
 from ._hydraulics import _evaluate_forcing_at
 from ._time import coerce_duration_seconds
@@ -155,13 +158,45 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
     discharge = initial["discharge"]
 
     depth = depth_from_total_area(area, width, side_slope, storage_depth, storage_slope)
-    stage = bed + depth
-    wet = depth > DRY_DEPTH
     a_conv = conveyance_area_from_depth(depth, width, side_slope)
     top_width = width + 2.0 * side_slope * depth
+    beta = np.ones_like(depth, dtype=np.float64)
+    eff_manning = manning.copy()
+    if getattr(network, "_section_tables", None):
+        sec_tables, sec_bins = network._pack_section_tables()
+        offset = 0
+        for r_cells, r_cs in zip(network._cells, network._cell_sections):
+            r_len = len(r_cells)
+            if r_cs is not None:
+                for ci in range(r_len):
+                    tid = int(r_cs["table_id"][ci])
+                    if tid == INVALID_SECTION:
+                        continue
+                    gidx = offset + ci
+                    hdr = sec_tables[tid]
+                    b_slice = sec_bins[int(hdr["bin_offset"]) : int(hdr["bin_offset"]) + int(hdr["bin_count"])]
+                    hi = float(section_depth_from_area(np.array([area[gidx]]), float(hdr["dh"]), b_slice)[0])
+                    depth[gidx] = hi
+                    ai, bi, _, betai = section_hydraulics_from_depth(
+                        np.array([hi]),
+                        float(hdr["dh"]),
+                        b_slice,
+                        float(r_cs["n_left"][ci]),
+                        float(r_cs["n_main"][ci]),
+                        float(r_cs["n_right"][ci]),
+                    )
+                    a_conv[gidx] = float(ai[0])
+                    top_width[gidx] = float(bi[0])
+                    beta[gidx] = float(betai[0])
+                    eff_manning[gidx] = float(r_cs["n_main"][ci])
+            offset += r_len
+    stage = bed + depth
+    wet = depth > DRY_DEPTH
     celerity = np.sqrt(GRAVITY * np.divide(a_conv, top_width, out=np.zeros_like(a_conv), where=top_width > 0.0))
     velocity = np.divide(discharge, a_conv, out=np.zeros_like(a_conv), where=wet & (a_conv > 0.0))
-    froude = np.divide(np.abs(velocity), celerity, out=np.zeros_like(a_conv), where=wet & (celerity > 0.0))
+    froude = np.divide(
+        np.sqrt(beta) * np.abs(velocity), celerity, out=np.zeros_like(a_conv), where=wet & (celerity > 0.0)
+    )
 
     port_meta: dict[int, tuple[str, str, float]] = {}
     for reach_name, info in network._reaches.items():
@@ -210,7 +245,7 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
             froude=float(froude[cell_idx]),
         )
 
-        if kind == NORMAL_BOUNDARY and float(manning[cell_idx]) <= 0.0:
+        if kind == NORMAL_BOUNDARY and float(eff_manning[cell_idx]) <= 0.0:
             diagnostics.append(
                 Diagnostic(
                     severity="error",

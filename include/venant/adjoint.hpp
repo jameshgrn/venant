@@ -54,11 +54,18 @@ struct StructureGrad {
     double base = 0.0;
 };
 
+struct SectionGrad {
+    double n_left = 0.0;
+    double n_main = 0.0;
+    double n_right = 0.0;
+};
+
 struct Adjoint {
     std::vector<Cell<double>> cells;
     std::vector<State<double>> initial;
     std::vector<double> boundaries, samples, bases, scales;
     std::vector<StructureGrad> structures;
+    std::vector<SectionGrad> cell_sections;
 };
 
 using DeviceReverse = void(const Trajectory&, Adjoint&, const double*, const double*);

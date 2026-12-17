@@ -31,6 +31,7 @@ enum : Index {
     weir_structure = 0,
     gate_structure = 1,
     tide_gate_structure = 2,
+    invalid_section = 0xffffffffu,
 };
 
 template<class T>
@@ -165,6 +166,35 @@ template<class T>
 struct CellReconstruction {
     ReconstructedFace<T> left;
     ReconstructedFace<T> right;
+};
+
+template<class T>
+struct CellSection {
+    Index table_id;
+    Index reserved;
+    T n_left;
+    T n_main;
+    T n_right;
+};
+
+template<class T>
+struct SectionTableHeader {
+    Index bin_offset;
+    Index bin_count;
+    T dh;
+    T inv_dh;
+};
+
+template<class T>
+struct SectionBin {
+    T area;
+    T top_width;
+    T i1_over_g;
+    T a_left;
+    T a_right;
+    T k0_left;
+    T k0_main;
+    T k0_right;
 };
 
 } // namespace venant

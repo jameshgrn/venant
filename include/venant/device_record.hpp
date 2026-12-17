@@ -55,22 +55,42 @@ template<class T> struct Record {
     std::vector<Frame<T>> initial;
     std::vector<BoundarySample<T>> rating_samples;
     std::vector<StructNode<T>> structs;
+    std::vector<SectionTableHeader<T>> section_tables;
+    std::vector<SectionBin<T>> section_bins;
 
     Record(const Trajectory& tr, const Adjoint& gradient, const double* stage, const double* discharge)
         : trace(tr), nodes(tr.input.cells.size()), ends(tr.input.ports.size()),
           ticks(tr.steps.size()), initial(tr.checkpoints.empty() ? 0 : nodes.size()),
-          rating_samples(tr.input.boundary_samples.size()), structs(tr.input.structures.size()) {
+          rating_samples(tr.input.boundary_samples.size()), structs(tr.input.structures.size()),
+          section_tables(tr.input.section_tables.size()), section_bins(tr.input.section_bins.size()) {
         const Case& c = tr.input;
         if (nodes.size() > none/(Trajectory::window+1) || ticks.size() >= none)
             throw std::invalid_argument("adjoint grid exceeds device index range");
         p.n = Index(nodes.size());
         p.second = tr.scheme == Scheme::second_order;
         p.compensated = tr.compensated;
+        p.section_table_count = c.cell_sections.empty() ? 0 : Index(c.section_tables.size());
+        for (std::size_t i = 0; i < c.section_tables.size(); ++i) {
+            const auto& h = c.section_tables[i];
+            section_tables[i] = {h.bin_offset, h.bin_count, T(h.dh), T(h.inv_dh)};
+        }
+        for (std::size_t i = 0; i < c.section_bins.size(); ++i) {
+            const auto& b = c.section_bins[i];
+            section_bins[i] = {T(b.area), T(b.top_width), T(b.i1_over_g), T(b.a_left),
+                               T(b.a_right), T(b.k0_left), T(b.k0_main), T(b.k0_right)};
+        }
         for (Index i=0; i<p.n; ++i) {
             const auto& cell = c.cells[i];
             auto& n = nodes[i];
             n.cell = {T(cell.bed),T(cell.width),T(cell.side_slope),T(cell.dx),T(cell.manning),
                       T(cell.cfl_dx),T(cell.storage_depth),T(cell.storage_slope)};
+            if (!c.cell_sections.empty()) {
+                const auto& cs = c.cell_sections[i];
+                n.section = {cs.table_id, cs.reserved, T(cs.n_left), T(cs.n_main), T(cs.n_right)};
+            } else {
+                n.section = {invalid_section, 0, T(0), T(0), T(0)};
+            }
+            n.sec_bar[0] = n.sec_bar[1] = n.sec_bar[2] = T(0);
             n.links = c.links[i];
             n.source = n.gauge = none;
             n.bar[0] = T(gradient.initial[i].area);
@@ -214,9 +234,11 @@ template<class T> struct Record {
                 if (ticks[p.step].sample && p.obs_count) run(observation,p.n);
                 for (Index j=0; j<=p.second; ++j) {
                     p.phase = p.second-j;
-                    run(update_bar,(p.phase ? 2 : 15)*p.n);
-                    run(face_bar,16*p.n);
-                    run(recon_bar,8*p.n);
+                    const Index upd_lanes = p.phase ? 2 : (p.section_table_count ? 18 : 15);
+                    const Index recon_lanes = p.section_table_count ? 11 : 8;
+                    run(update_bar, upd_lanes * p.n);
+                    run(face_bar, 16 * p.n);
+                    run(recon_bar, recon_lanes * p.n);
                 }
                 run(clock_bar,Index(events.size())*group);
             }
@@ -230,6 +252,9 @@ template<class T> struct Record {
             const auto* b = nodes[i].bar;
             g.initial[i] = {b[0],b[1]};
             g.cells[i] = {b[2],b[3],b[4],0,b[5],0,b[6],b[7]};
+            if (i < g.cell_sections.size()) {
+                g.cell_sections[i] = {nodes[i].sec_bar[0], nodes[i].sec_bar[1], nodes[i].sec_bar[2]};
+            }
         }
         for (std::size_t j=0; j<c.structures.size(); ++j) {
             g.structures[j] = {structs[j].bar[0], structs[j].bar[1], structs[j].bar[2], 0.0};

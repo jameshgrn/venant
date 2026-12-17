@@ -14,20 +14,28 @@ from ._core import (
     _ERR_BUF_CAP,
     BOUNDARY_SAMPLE_DTYPE,
     CELL_DTYPE,
+    CELL_SECTION_DTYPE,
     DISCHARGE_BOUNDARY,
     DRY_DEPTH,
     GATE_STRUCTURE,
     GRAVITY,
+    INVALID_SECTION,
     LEFT_END,
     NORMAL_BOUNDARY,
     RATING_BOUNDARY,
     RIGHT_END,
+    SECTION_BIN_DTYPE,
+    SECTION_TABLE_DTYPE,
     STAGE_BOUNDARY,
     TIDE_GATE_STRUCTURE,
     WALL_BOUNDARY,
     _check_status,
     _data_ptr,
     _get_library,
+    section_area_from_depth,
+    section_depth_from_area,
+    section_hydraulics_from_depth,
+    section_top_width_from_depth,
     total_area_from_depth,
 )
 from ._time import coerce_t0_seconds
@@ -36,6 +44,7 @@ if TYPE_CHECKING:
     from . import Network
 
 __all__ = [
+    "CrossSection",
     "FittedSection",
     "fit_transect",
     "transect_properties",
@@ -43,6 +52,346 @@ __all__ = [
 ]
 
 _STAGE_FIT_SAMPLES = 32
+
+
+@dataclass(frozen=True, slots=True)
+class CrossSection:
+    """Uniform-dH pre-tabulated compound cross-section with 3-zone active conveyance."""
+
+    dh: float
+    bins: np.ndarray
+    n_left: float
+    n_main: float
+    n_right: float
+    bed_m: float = 0.0
+
+    def __post_init__(self) -> None:
+        dh = float(self.dh)
+        if not (np.isfinite(dh) and dh > 0.0):
+            raise ValueError(f"CrossSection dh must be finite and positive, got {dh}")
+        bins = np.ascontiguousarray(self.bins, dtype=SECTION_BIN_DTYPE)
+        if bins.ndim != 1 or len(bins) < 2:
+            raise ValueError("CrossSection requires a 1D bins array with at least 2 knots")
+        for attr in ("n_left", "n_main", "n_right"):
+            val = float(getattr(self, attr))
+            if not (np.isfinite(val) and val >= 0.0):
+                raise ValueError(f"CrossSection {attr} must be finite and >= 0, got {val}")
+        any_viscous = self.n_left > 0.0 or self.n_main > 0.0 or self.n_right > 0.0
+        if any_viscous and not (self.n_left > 0.0 and self.n_main > 0.0 and self.n_right > 0.0):
+            raise ValueError("CrossSection requires all zone Manning values > 0 (or all 0 for frictionless)")
+        bins.setflags(write=False)
+        object.__setattr__(self, "dh", dh)
+        object.__setattr__(self, "bins", bins)
+        object.__setattr__(self, "n_left", float(self.n_left))
+        object.__setattr__(self, "n_main", float(self.n_main))
+        object.__setattr__(self, "n_right", float(self.n_right))
+        object.__setattr__(self, "bed_m", float(self.bed_m))
+
+    @property
+    def max_depth_m(self) -> float:
+        return (len(self.bins) - 1) * self.dh
+
+    @property
+    def bin_count(self) -> int:
+        return len(self.bins)
+
+    def area(self, depth: Any) -> np.ndarray:
+        return section_area_from_depth(np.asarray(depth, dtype=np.float64), self.dh, self.bins)
+
+    def top_width(self, depth: Any) -> np.ndarray:
+        return section_top_width_from_depth(np.asarray(depth, dtype=np.float64), self.dh, self.bins)
+
+    def depth(self, area: Any) -> np.ndarray:
+        return section_depth_from_area(np.asarray(area, dtype=np.float64), self.dh, self.bins)
+
+    def hydraulics(
+        self,
+        depth: Any,
+        *,
+        n_left: float | None = None,
+        n_main: float | None = None,
+        n_right: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return section_hydraulics_from_depth(
+            np.asarray(depth, dtype=np.float64),
+            self.dh,
+            self.bins,
+            self.n_left if n_left is None else float(n_left),
+            self.n_main if n_main is None else float(n_main),
+            self.n_right if n_right is None else float(n_right),
+        )
+
+    def conveyance(
+        self,
+        depth: Any,
+        *,
+        n_left: float | None = None,
+        n_main: float | None = None,
+        n_right: float | None = None,
+    ) -> np.ndarray:
+        return self.hydraulics(depth, n_left=n_left, n_main=n_main, n_right=n_right)[2]
+
+    def beta(
+        self,
+        depth: Any,
+        *,
+        n_left: float | None = None,
+        n_main: float | None = None,
+        n_right: float | None = None,
+    ) -> np.ndarray:
+        return self.hydraulics(depth, n_left=n_left, n_main=n_main, n_right=n_right)[3]
+
+    @classmethod
+    def from_trapezoid(
+        cls,
+        width: float,
+        side_slope: float = 0.0,
+        manning: float = 0.03,
+        *,
+        bed_m: float = 0.0,
+        max_depth: float = 20.0,
+        bins: int = 64,
+    ) -> CrossSection:
+        """Build an exact tabulated `CrossSection` matching a trapezoidal channel."""
+        w = float(width)
+        m = float(side_slope)
+        n = float(manning)
+        if not (np.isfinite(w) and w > 0.0 and np.isfinite(m) and m >= 0.0 and np.isfinite(n) and n >= 0.0):
+            raise ValueError("from_trapezoid requires width > 0, side_slope >= 0, manning >= 0")
+        if bins < 1 or not (np.isfinite(max_depth) and max_depth > 0.0):
+            raise ValueError("bins must be >= 1 and max_depth > 0")
+        dh = float(max_depth) / int(bins)
+        n_knots = int(bins) + 1
+        h = np.arange(n_knots, dtype=np.float64) * dh
+        top_w = w + 2.0 * m * h
+        area = h * (w + m * h)
+        i1_g = h * h * (0.5 * w + (m / 3.0) * h)
+        perim = w + 2.0 * h * float(np.hypot(1.0, m))
+        rad = np.divide(area, perim, out=np.zeros_like(area), where=perim > 0.0)
+        k0_main = area * np.power(rad, 2.0 / 3.0)
+        arr = np.zeros(n_knots, dtype=SECTION_BIN_DTYPE)
+        arr["area"] = area
+        arr["top_width"] = top_w
+        arr["i1_over_g"] = i1_g
+        arr["k0_main"] = k0_main
+        return cls(dh=dh, bins=arr, n_left=n, n_main=n, n_right=n, bed_m=float(bed_m))
+
+    @classmethod
+    def from_transect(
+        cls,
+        stations_m: Any,
+        elevations_m: Any,
+        *,
+        manning: Any,
+        banks: tuple[float, float] | None = None,
+        levee: tuple[float, float] | None = None,
+        max_depth: float | None = None,
+        bins: int = 64,
+    ) -> CrossSection:
+        """Tabulate an arbitrary surveyed `(stations_m, elevations_m)` transect into a 3-zone `CrossSection`."""
+        x = np.asarray(stations_m, dtype=np.float64)
+        z = np.asarray(elevations_m, dtype=np.float64)
+        if x.ndim != 1 or z.ndim != 1 or x.shape != z.shape or len(x) < 2:
+            raise ValueError("stations_m and elevations_m must be 1D arrays of equal length >= 2")
+        if not (np.isfinite(x).all() and np.isfinite(z).all()):
+            raise ValueError("stations_m and elevations_m must be finite")
+        if (np.diff(x) < 0.0).any() or not x[-1] > x[0]:
+            raise ValueError("stations_m must be non-decreasing with positive total span")
+        if bins < 1:
+            raise ValueError(f"bins must be >= 1, got {bins}")
+
+        bed_m = float(np.min(z))
+        span_z = float(np.max(z) - bed_m)
+        h_max = max(1.0, span_z) if max_depth is None else float(max_depth)
+        if not (np.isfinite(h_max) and h_max > 0.0):
+            raise ValueError(f"max_depth must be finite and positive, got {h_max}")
+
+        # Parse roughness specification: scalar, (n_left, n_main, n_right), or (M, 2) subsection table.
+        raw_m = np.asarray(manning, dtype=np.float64)
+        inviscid = False
+        if raw_m.ndim == 0:
+            n_scalar = float(raw_m)
+            if not (np.isfinite(n_scalar) and n_scalar >= 0.0):
+                raise ValueError(f"scalar manning must be finite and >= 0, got {n_scalar}")
+            inviscid = n_scalar == 0.0
+            n_eff = 1.0 if inviscid else n_scalar
+            roughness = np.array([[float(x[0]), n_eff]], dtype=np.float64)
+            inferred_banks: tuple[float, float] | None = banks
+        elif raw_m.ndim == 1 and raw_m.shape == (3,):
+            if banks is None:
+                raise ValueError("3-zone manning=(n_left, n_main, n_right) requires banks=(left_bank_m, right_bank_m)")
+            nl, nm, nr = float(raw_m[0]), float(raw_m[1]), float(raw_m[2])
+            if not (np.isfinite(nl) and np.isfinite(nm) and np.isfinite(nr) and nl >= 0.0 and nm >= 0.0 and nr >= 0.0):
+                raise ValueError("3-zone manning values must be finite and >= 0")
+            if nl == 0.0 and nm == 0.0 and nr == 0.0:
+                inviscid = True
+                nl = nm = nr = 1.0
+            elif not (nl > 0.0 and nm > 0.0 and nr > 0.0):
+                raise ValueError("3-zone manning requires all values > 0 (or all 0 for frictionless)")
+            lb, rb = float(banks[0]), float(banks[1])
+            if not (np.isfinite(lb) and np.isfinite(rb) and lb < rb):
+                raise ValueError(f"banks must satisfy finite left_bank_m < right_bank_m, got {banks!r}")
+            subs: list[list[float]] = []
+            if lb > float(x[0]):
+                subs.append([float(x[0]), nl])
+            subs.append([max(lb, float(x[0])), nm])
+            if rb < float(x[-1]):
+                subs.append([rb, nr])
+            roughness = np.asarray(subs, dtype=np.float64)
+            inferred_banks = (lb, rb)
+        elif raw_m.ndim == 2 and raw_m.shape[0] >= 1 and raw_m.shape[1] == 2:
+            if not np.isfinite(raw_m).all() or (raw_m[:, 1] <= 0.0).any():
+                raise ValueError("manning subsection table must be finite with positive roughness")
+            if (np.diff(raw_m[:, 0]) <= 0.0).any() or raw_m[0, 0] > x[0]:
+                raise ValueError("manning subsection stations must strictly increase starting <= stations_m[0]")
+            roughness = raw_m
+            if banks is not None:
+                inferred_banks = (float(banks[0]), float(banks[1]))
+            elif len(roughness) == 3:
+                inferred_banks = (float(roughness[1, 0]), float(roughness[2, 0]))
+            else:
+                inferred_banks = None
+        else:
+            raise ValueError(
+                "manning must be a scalar, a (n_left, n_main, n_right) 3-tuple with banks, "
+                "or an (M, 2) array of (left_station_m, manning_n)"
+            )
+
+        if inferred_banks is not None:
+            lb, rb = inferred_banks
+            if not (np.isfinite(lb) and np.isfinite(rb) and lb < rb):
+                raise ValueError(f"banks must satisfy finite left_bank_m < right_bank_m, got {inferred_banks!r}")
+            zone_bounds = ((float(x[0]), lb), (lb, rb), (rb, float(x[-1])))
+        else:
+            zone_bounds = ((float(x[0]), float(x[0])), (float(x[0]), float(x[-1])), (float(x[-1]), float(x[-1])))
+
+        parsed_levee: tuple[float, float] | None = None
+        if levee is not None:
+            if len(levee) != 2 or not (np.isfinite(float(levee[0])) and np.isfinite(float(levee[1]))):
+                raise ValueError("levee must be a finite (levee_station_m, crest_elevation_m) pair")
+            parsed_levee = (float(levee[0]), float(levee[1]))
+
+        dh = h_max / int(bins)
+        n_knots = int(bins) + 1
+        depths = np.arange(n_knots, dtype=np.float64) * dh
+        stages = bed_m + depths
+        # Evaluate knot 0 width at a tiny positive epsilon so flat-bottomed sections retain exact bottom width.
+        eval_stages = stages.copy()
+        eval_stages[0] = bed_m + 1e-9 * dh
+
+        x0, x1 = x[:-1], x[1:]
+        z0, z1 = z[:-1], z[1:]
+        run = x1 - x0
+        rise_per_m = np.divide(z1 - z0, run, out=np.zeros_like(run), where=run > 0.0)
+
+        if parsed_levee is not None:
+            levee_station, crest = parsed_levee
+            groups: list[tuple[np.ndarray, float]] = [
+                (eval_stages < crest, levee_station),
+                (eval_stages >= crest, float(x[-1])),
+            ]
+        else:
+            groups = [(np.ones(n_knots, dtype=bool), float(x[-1]))]
+
+        # Determine reference Manning n per zone (left, main, right).
+        def _zone_ref_n(z_lo: float, z_hi: float) -> float:
+            if raw_m.ndim == 1 and raw_m.shape == (3,):
+                if z_lo == float(x[0]) and z_hi == zone_bounds[0][1]:
+                    return float(raw_m[0]) if not inviscid else 1.0
+                if z_lo == zone_bounds[1][0] and z_hi == zone_bounds[1][1]:
+                    return float(raw_m[1]) if not inviscid else 1.0
+                return float(raw_m[2]) if not inviscid else 1.0
+            mid = 0.5 * (z_lo + z_hi)
+            idx = int(np.searchsorted(roughness[:, 0], mid, side="right")) - 1
+            return float(roughness[max(0, idx), 1])
+
+        n_refs = [_zone_ref_n(lo, hi) for lo, hi in zone_bounds]
+
+        zone_area = np.zeros((3, n_knots), dtype=np.float64)
+        zone_width = np.zeros((3, n_knots), dtype=np.float64)
+        zone_k = np.zeros((3, n_knots), dtype=np.float64)
+
+        for active_mask, cutoff in groups:
+            if not active_mask.any():
+                continue
+            levels = eval_stages[active_mask, None]
+            for z_idx, (z_lo, z_hi) in enumerate(zone_bounds):
+                if z_hi <= z_lo:
+                    continue
+                for j, (sub_l, n_val) in enumerate(roughness):
+                    sub_r = float(roughness[j + 1, 0]) if j + 1 < len(roughness) else float(x[-1])
+                    left = max(z_lo, float(sub_l))
+                    right = min(z_hi, cutoff, sub_r)
+                    if right <= left:
+                        continue
+                    a = np.maximum(x0, left)
+                    b = np.minimum(x1, right)
+                    vertical = (run == 0.0) & (x0 >= left) & (x0 < right)
+                    segments = (b > a) | vertical
+                    if right == float(x[-1]):
+                        segments |= (run == 0.0) & (x0 == right)
+                    if not segments.any():
+                        continue
+                    dx_seg = (b - a)[segments]
+                    za = (z0 + (a - x0) * rise_per_m)[segments]
+                    zb = (z1 + (b - x1) * rise_per_m)[segments]
+                    high = levels - np.minimum(za, zb)
+                    low = levels - np.maximum(za, zb)
+                    frac = np.where(low >= 0.0, 1.0, np.clip(high / np.maximum(high - low, 1e-12), 0.0, 1.0))
+                    w_seg = frac * dx_seg
+                    a_sub = (0.5 * (np.maximum(high, 0.0) + np.maximum(low, 0.0)) * w_seg).sum(axis=1)
+                    p_sub = (frac * np.hypot(dx_seg, zb - za)).sum(axis=1)
+                    r_sub = np.divide(a_sub, p_sub, out=np.zeros_like(a_sub), where=p_sub > 0.0)
+                    k_sub = a_sub * np.power(r_sub, 2.0 / 3.0) / n_val
+                    zone_area[z_idx, active_mask] += a_sub
+                    zone_width[z_idx, active_mask] += w_seg.sum(axis=1)
+                    zone_k[z_idx, active_mask] += k_sub
+
+        # Integrate C^1 area and C^2 hydrostatic pressure integral directly from piecewise-linear top width
+        # so dA/dH == B(H) and dI1/dH == g*A(H) hold to machine precision everywhere.
+        top_w = zone_width.sum(axis=0)
+        area_int = np.zeros(n_knots, dtype=np.float64)
+        i1_g = np.zeros(n_knots, dtype=np.float64)
+        for k in range(n_knots - 1):
+            b0 = top_w[k]
+            b1 = top_w[k + 1]
+            area_int[k + 1] = area_int[k] + 0.5 * (b0 + b1) * dh
+            i1_g[k + 1] = i1_g[k] + dh * (area_int[k] + 0.5 * b0 * dh + ((b1 - b0) / 6.0) * dh)
+        if np.any(np.diff(area_int) <= 0.0) or not (top_w[-1] > 0.0):
+            raise ValueError("transect produces non-increasing wetted area or zero top width (check elevations/levee)")
+
+        # Keep zone area fractions consistent with integrated total area (and zero at knot 0).
+        exact_tot = zone_area.sum(axis=0)
+        scale_a = np.divide(area_int, exact_tot, out=np.zeros_like(area_int), where=exact_tot > 0.0)
+        a_left = zone_area[0] * scale_a
+        a_right = zone_area[2] * scale_a
+        a_left[0] = 0.0
+        a_right[0] = 0.0
+        # Zero conveyances at knot 0 (H = 0).
+        k0_left = zone_k[0] * n_refs[0]
+        k0_main = zone_k[1] * n_refs[1]
+        k0_right = zone_k[2] * n_refs[2]
+        k0_left[0] = 0.0
+        k0_main[0] = 0.0
+        k0_right[0] = 0.0
+
+        arr = np.zeros(n_knots, dtype=SECTION_BIN_DTYPE)
+        arr["area"] = area_int
+        arr["top_width"] = top_w
+        arr["i1_over_g"] = i1_g
+        arr["a_left"] = a_left
+        arr["a_right"] = a_right
+        arr["k0_left"] = k0_left
+        arr["k0_main"] = k0_main
+        arr["k0_right"] = k0_right
+        return cls(
+            dh=dh,
+            bins=arr,
+            n_left=0.0 if inviscid else n_refs[0],
+            n_main=0.0 if inviscid else n_refs[1],
+            n_right=0.0 if inviscid else n_refs[2],
+            bed_m=bed_m,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,25 +685,44 @@ def _evaluate_boundary_at(
     return _evaluate_forcing_at(base, amplitude, start, duration, first_sample, sample_count, samples, t0)
 
 
-def _normal_stage_for_discharge(cell: np.void, slope: float, q_out: float) -> float:
+def _normal_stage_for_discharge(
+    cell: np.void,
+    slope: float,
+    q_out: float,
+    section: tuple[float, np.ndarray, float, float, float] | None = None,
+) -> float:
     bed = float(cell["bed"])
     if q_out <= 0.0:
         return bed
-    manning = float(cell["manning"])
-    if manning <= 0.0 or slope <= 0.0:
-        raise ValueError("warm_start normal boundary requires positive manning and slope")
-    width = float(cell["width"])
-    side = float(cell["side_slope"])
-    dp = 2.0 * float(np.hypot(1.0, side))
-    coeff = float(np.sqrt(slope)) / manning
+    if slope <= 0.0:
+        raise ValueError("warm_start normal boundary requires positive slope")
+    if section is not None:
+        dh, bins, nl, nm, nr = section
+        if nm <= 0.0:
+            raise ValueError("warm_start normal boundary requires positive Manning roughness")
+        sqrt_s = float(np.sqrt(slope))
 
-    def q_of_h(h: float) -> float:
-        if h <= 0.0:
-            return 0.0
-        a = h * (width + side * h)
-        p = width + dp * h
-        r = a / p
-        return a * (r ** (2.0 / 3.0)) * coeff
+        def q_of_h(h: float) -> float:
+            if h <= 0.0:
+                return 0.0
+            _, _, k_val, _ = section_hydraulics_from_depth(np.array([h]), dh, bins, nl, nm, nr)
+            return float(k_val[0]) * sqrt_s
+    else:
+        manning = float(cell["manning"])
+        if manning <= 0.0:
+            raise ValueError("warm_start normal boundary requires positive manning and slope")
+        width = float(cell["width"])
+        side = float(cell["side_slope"])
+        dp = 2.0 * float(np.hypot(1.0, side))
+        coeff = float(np.sqrt(slope)) / manning
+
+        def q_of_h(h: float) -> float:
+            if h <= 0.0:
+                return 0.0
+            a = h * (width + side * h)
+            p = width + dp * h
+            r = a / p
+            return a * (r ** (2.0 / 3.0)) * coeff
 
     hi = 1.0
     while q_of_h(hi) < q_out:
@@ -524,6 +892,9 @@ def _integrate_reach(
     z_port: float,
     q_left: float,
     r_qlat: np.ndarray,
+    cell_sections: np.ndarray | None = None,
+    section_tables: np.ndarray | None = None,
+    section_bins: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     cells = np.ascontiguousarray(cells, dtype=CELL_DTYPE)
     if cells.ndim != 1 or r_qlat.shape != cells.shape:
@@ -532,19 +903,50 @@ def _integrate_reach(
     stages = np.empty(len(cells), dtype=np.float64)
     far = ctypes.c_double()
     err = ctypes.create_string_buffer(_ERR_BUF_CAP)
-    status = _get_library().venant_warm_start(
-        _data_ptr(cells),
-        len(cells),
-        from_end,
-        z_port,
-        q_left,
-        q_left + float(np.sum(r_qlat)),
-        _data_ptr(q),
-        _data_ptr(stages),
-        ctypes.byref(far),
-        err,
-        len(err),
-    )
+    if (
+        cell_sections is not None
+        and len(cell_sections) == len(cells)
+        and section_tables is not None
+        and len(section_tables) > 0
+        and section_bins is not None
+        and len(section_bins) > 0
+    ):
+        cs = np.ascontiguousarray(cell_sections, dtype=CELL_SECTION_DTYPE)
+        st = np.ascontiguousarray(section_tables, dtype=SECTION_TABLE_DTYPE)
+        sb = np.ascontiguousarray(section_bins, dtype=SECTION_BIN_DTYPE)
+        status = _get_library().venant_warm_start_tabulated(
+            _data_ptr(cells),
+            len(cells),
+            _data_ptr(cs),
+            len(cs),
+            _data_ptr(st),
+            len(st),
+            _data_ptr(sb),
+            len(sb),
+            from_end,
+            z_port,
+            q_left,
+            q_left + float(np.sum(r_qlat)),
+            _data_ptr(q),
+            _data_ptr(stages),
+            ctypes.byref(far),
+            err,
+            len(err),
+        )
+    else:
+        status = _get_library().venant_warm_start(
+            _data_ptr(cells),
+            len(cells),
+            from_end,
+            z_port,
+            q_left,
+            q_left + float(np.sum(r_qlat)),
+            _data_ptr(q),
+            _data_ptr(stages),
+            ctypes.byref(far),
+            err,
+            len(err),
+        )
     _check_status(status, err)
     return stages, far.value
 
@@ -615,6 +1017,9 @@ def _evaluate_spanning_plan(
     discharges: np.ndarray,
     edge_qlats: list[np.ndarray],
     open_structures: list[tuple[int, str, float, float, float, float]] | tuple[()] = (),
+    reach_sections: list[np.ndarray | None] | None = None,
+    section_tables: np.ndarray | None = None,
+    section_bins: np.ndarray | None = None,
 ) -> tuple[list[np.ndarray], np.ndarray]:
     n_reaches = len(reach_cells)
     node_stage: dict[int, float] = dict(stage_seeds)
@@ -622,8 +1027,16 @@ def _evaluate_spanning_plan(
 
     for e_idx, from_end, u_node, v_node in tree_steps:
         if e_idx < n_reaches:
+            r_sec = reach_sections[e_idx] if reach_sections is not None else None
             stages, z_v = _integrate_reach(
-                reach_cells[e_idx], from_end, node_stage[u_node], float(discharges[e_idx]), edge_qlats[e_idx]
+                reach_cells[e_idx],
+                from_end,
+                node_stage[u_node],
+                float(discharges[e_idx]),
+                edge_qlats[e_idx],
+                r_sec,
+                section_tables,
+                section_bins,
             )
             reach_stages[e_idx] = stages
             node_stage[v_node] = z_v
@@ -638,15 +1051,30 @@ def _evaluate_spanning_plan(
         n_left, n_right = edge_nodes[e_idx]
         q_left = float(discharges[e_idx])
         if e_idx < n_reaches:
+            r_sec = reach_sections[e_idx] if reach_sections is not None else None
             q_mid = q_left + 0.5 * float(np.sum(edge_qlats[e_idx]))
             if q_mid >= 0.0:
                 stages, z_left_pred = _integrate_reach(
-                    reach_cells[e_idx], RIGHT_END, node_stage[n_right], q_left, edge_qlats[e_idx]
+                    reach_cells[e_idx],
+                    RIGHT_END,
+                    node_stage[n_right],
+                    q_left,
+                    edge_qlats[e_idx],
+                    r_sec,
+                    section_tables,
+                    section_bins,
                 )
                 residuals[m] = z_left_pred - node_stage[n_left]
             else:
                 stages, z_right_pred = _integrate_reach(
-                    reach_cells[e_idx], LEFT_END, node_stage[n_left], q_left, edge_qlats[e_idx]
+                    reach_cells[e_idx],
+                    LEFT_END,
+                    node_stage[n_left],
+                    q_left,
+                    edge_qlats[e_idx],
+                    r_sec,
+                    section_tables,
+                    section_bins,
                 )
                 residuals[m] = node_stage[n_right] - z_right_pred
             reach_stages[e_idx] = stages
@@ -688,6 +1116,9 @@ def _solve_discharge_and_stages(
     b_eq: np.ndarray,
     edge_qlats: list[np.ndarray],
     open_structures: list[tuple[int, str, float, float, float, float]],
+    reach_sections: list[np.ndarray | None] | None = None,
+    section_tables: np.ndarray | None = None,
+    section_bins: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     n_edges = len(edge_nodes)
     if len(a_eq) == 0:
@@ -716,6 +1147,9 @@ def _solve_discharge_and_stages(
             q_part,
             edge_qlats,
             open_structures,
+            reach_sections,
+            section_tables,
+            section_bins,
         )
         return q_part, stages
 
@@ -739,6 +1173,9 @@ def _solve_discharge_and_stages(
                 q_trial,
                 edge_qlats,
                 open_structures,
+                reach_sections,
+                section_tables,
+                section_bins,
             )
             return mismatch
 
@@ -803,6 +1240,9 @@ def _solve_discharge_and_stages(
         q_opt,
         edge_qlats,
         open_structures,
+        reach_sections,
+        section_tables,
+        section_bins,
     )
     return q_opt, stages
 
@@ -931,6 +1371,13 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
     if not stage_root_nodes:
         raise ValueError("warm_start requires at least one stage boundary (or normal/rating boundary)")
 
+    reach_sections_list: list[np.ndarray | None] | None = None
+    section_tables_arr: np.ndarray | None = None
+    section_bins_arr: np.ndarray | None = None
+    if getattr(network, "_section_tables", None):
+        section_tables_arr, section_bins_arr = network._pack_section_tables()
+        reach_sections_list = list(network._cell_sections)
+
     def resolve_stage_seeds(discharges_vec: np.ndarray) -> dict[int, float]:
         seeds = dict(fixed_stage_seeds)
         for node_id, kind_id, r_idx, end_id, payload in dynamic_stage_roots:
@@ -940,8 +1387,27 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
                 else -float(discharges_vec[r_idx])
             )
             if kind_id == NORMAL_BOUNDARY:
-                cell = network._cells[r_idx][-1 if end_id == RIGHT_END else 0]
-                seeds[node_id] = _normal_stage_for_discharge(cell, float(payload), q_out)
+                local_idx = -1 if end_id == RIGHT_END else 0
+                cell = network._cells[r_idx][local_idx]
+                sec_tuple = None
+                if reach_sections_list is not None and section_tables_arr is not None and section_bins_arr is not None:
+                    r_cs = reach_sections_list[r_idx]
+                    if r_cs is not None:
+                        cs_row = r_cs[local_idx]
+                        tid = int(cs_row["table_id"])
+                        if tid != INVALID_SECTION:
+                            hdr = section_tables_arr[tid]
+                            b_slice = section_bins_arr[
+                                int(hdr["bin_offset"]) : int(hdr["bin_offset"]) + int(hdr["bin_count"])
+                            ]
+                            sec_tuple = (
+                                float(hdr["dh"]),
+                                b_slice,
+                                float(cs_row["n_left"]),
+                                float(cs_row["n_main"]),
+                                float(cs_row["n_right"]),
+                            )
+                seeds[node_id] = _normal_stage_for_discharge(cell, float(payload), q_out, section=sec_tuple)
             else:
                 z_tbl, q_tbl = payload
                 seeds[node_id] = _rating_stage_for_discharge(z_tbl, q_tbl, q_out)
@@ -967,6 +1433,9 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
             discharges,
             edge_qlats,
             open_structures,
+            reach_sections_list,
+            section_tables_arr,
+            section_bins_arr,
         )
     else:
         # Multiple stage roots and loops require a null-space solve.
@@ -1025,15 +1494,30 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
             b_eq,
             edge_qlats,
             open_structures,
+            reach_sections_list,
+            section_tables_arr,
+            section_bins_arr,
         )
 
     for r_idx, (cells, stages, r_qlat) in enumerate(zip(network._cells, reach_stages, reach_qlats)):
         depth = np.maximum(0.0, stages - cells["bed"])
-        network._initial[r_idx]["area"] = total_area_from_depth(
+        areas = total_area_from_depth(
             depth,
             cells["width"],
             cells["side_slope"],
             cells["storage_depth"],
             cells["storage_slope"],
         )
+        if reach_sections_list is not None and section_tables_arr is not None and section_bins_arr is not None:
+            r_cs = reach_sections_list[r_idx]
+            if r_cs is not None:
+                for ci in range(len(cells)):
+                    tid = int(r_cs["table_id"][ci])
+                    if tid != INVALID_SECTION:
+                        hdr = section_tables_arr[tid]
+                        b_slice = section_bins_arr[
+                            int(hdr["bin_offset"]) : int(hdr["bin_offset"]) + int(hdr["bin_count"])
+                        ]
+                        areas[ci] = float(section_area_from_depth(np.array([depth[ci]]), float(hdr["dh"]), b_slice)[0])
+        network._initial[r_idx]["area"] = areas
         network._initial[r_idx]["discharge"] = _reach_cell_discharges(float(discharges[r_idx]), r_qlat)
