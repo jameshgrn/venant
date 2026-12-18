@@ -23,14 +23,14 @@ struct IMEXStage1 {
     T theta;
 };
 
-template<class T>
-VENANT_HD inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq1, T dt) {
-    const T dry_a = area(cell, detail::dry_depth<T>());
+template<class T, class Sec = NoSection>
+VENANT_HD inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq1, T dt, Sec sec = NoSection{}) {
+    const T dry_a = area(cell, detail::dry_depth<T>(), sec);
     if (a1 <= dry_a) {
         return {T(0), T(0.5) * u0.discharge, T(0.5)};
     }
     const T q1_exp = u0.discharge + dq1;
-    if (cell.manning == T(0)) {
+    if (!detail::has_friction(cell, sec)) {
         return {q1_exp, u0.discharge + T(0.5) * dq1, T(0.5)};
     }
     T theta = T(1);
@@ -38,8 +38,8 @@ VENANT_HD inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq
     T c_stage1 = T(0);
     if (u0.area > dry_a) {
         theta = T(0.5);
-        const T h0 = depth(cell, u0.area);
-        c_stage1 = detail::manning_coeff(cell, h0);
+        const T h0 = depth(cell, u0.area, sec);
+        c_stage1 = detail::manning_coeff(cell, h0, sec);
         if (u0.discharge != T(0)) {
             const T abs_q0 = detail::fabs(u0.discharge);
             const T xi = dt * c_stage1 * abs_q0;
@@ -47,28 +47,30 @@ VENANT_HD inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq
             d0 = c_stage1 * abs_q0 * u0.discharge;
         }
     } else if (q1_exp != T(0)) {
-        const T h1 = depth(cell, a1);
-        c_stage1 = detail::manning_coeff(cell, h1);
+        const T h1 = depth(cell, a1, sec);
+        c_stage1 = detail::manning_coeff(cell, h1, sec);
     }
     const T q1 = q1_exp == T(0) ? T(0) : detail::solve_quadratic_drag(q1_exp, dt * c_stage1);
     const T q_part = u0.discharge + T(0.5) * dq1 - (T(1) - theta) * dt * d0;
     return {q1, q_part, theta};
 }
 
-template<bool KeepDepth, class T>
+template<bool KeepDepth, class T, class Sec = NoSection>
 VENANT_HD inline detail::UpdatedCell<T> imex_stage2(Cell<T> cell, State<T> u0,
                                           T q_part, T theta,
-                                          T a2, T euler_area, T dq2, T dt) {
-    const T dry_a = area(cell, detail::dry_depth<T>());
+                                          T a2, T euler_area, T dq2, T dt,
+                                          Sec sec = NoSection{}) {
+    const T dry_a = area(cell, detail::dry_depth<T>(), sec);
     if (a2 <= dry_a) {
-        return {{a2, T(0)}, KeepDepth ? depth(cell, a2) : T(0)};
+        return {{a2, T(0)}, KeepDepth ? depth(cell, a2, sec) : T(0)};
     }
-    const T h2 = (KeepDepth || cell.manning != T(0)) ? depth(cell, a2) : T(0);
-    if (cell.manning == T(0)) {
+    const bool has_drag = detail::has_friction(cell, sec);
+    const T h2 = (KeepDepth || has_drag) ? depth(cell, a2, sec) : T(0);
+    if (!has_drag) {
         const T q2 = euler_area <= dry_a ? T(0.5) * u0.discharge : (q_part + T(0.5) * dq2);
         return {{a2, q2}, h2};
     }
-    const T c2 = detail::manning_coeff(cell, h2);
+    const T c2 = detail::manning_coeff(cell, h2, sec);
     if (euler_area <= dry_a) {
         const T q2 = detail::solve_quadratic_drag(T(0.5) * u0.discharge, T(0.5) * dt * c2);
         return {{a2, q2}, h2};
@@ -150,14 +152,19 @@ template<class T> struct Slopes {
     T velocity;
 };
 
-template<class T>
+template<class T, class Sec = NoSection>
 VENANT_HD inline ReconstructedFace<T> extrapolate(Cell<T> cell, detail::Water<T> water,
-                                        Slopes<T> slopes, T offset) {
+                                        Slopes<T> slopes, T offset, Sec sec = NoSection{}) {
     const T bed = cell.bed + slopes.bed * offset;
-    const T width = cell.width + slopes.width * offset;
-    const T side = cell.side_slope + slopes.side_slope * offset;
     const T equilibrium_depth = detail::larger(T(0), water.h - (bed - cell.bed));
     const T h = water.h - (bed - cell.bed) + slopes.stage * offset;
+    if (Sec::can_be_tabulated && sec.active()) {
+        const T delta_p = detail::gravity<T>() * detail::table_delta_i1_over_g(sec, equilibrium_depth, h);
+        return {bed, cell.width, cell.side_slope, h, water.u + slopes.velocity * offset, delta_p,
+                cell.storage_depth, cell.storage_slope};
+    }
+    const T width = cell.width + slopes.width * offset;
+    const T side = cell.side_slope + slopes.side_slope * offset;
     // Factored difference of pressure integrals at the reconstructed stage and
     // at the center stage, evaluated with the same side geometry.
     const T delta_p = detail::gravity<T>() * (h - equilibrium_depth) *
@@ -167,11 +174,13 @@ VENANT_HD inline ReconstructedFace<T> extrapolate(Cell<T> cell, detail::Water<T>
             cell.storage_depth, cell.storage_slope};
 }
 
-template<class T>
+template<class T, class Sec = NoSection>
 VENANT_HD inline bool safe_face(ReconstructedFace<T> face, detail::Water<T> center,
-                               T max_velocity_change) {
-    return face.width > T(0) && face.side_slope >= T(0) &&
-        face.storage_depth >= T(0) && face.storage_slope >= T(0) &&
+                               T max_velocity_change, Sec sec = NoSection{}) {
+    const bool shape_ok = (Sec::can_be_tabulated && sec.active()) ||
+        (face.width > T(0) && face.side_slope >= T(0) &&
+         face.storage_depth >= T(0) && face.storage_slope >= T(0));
+    return shape_ok &&
         face.depth > detail::dry_depth<T>() && face.depth <= T(2) * center.h &&
         detail::fabs(face.velocity - center.u) <= max_velocity_change &&
         detail::isfinite_val(face.pressure_correction);
@@ -182,18 +191,19 @@ template<class T> VENANT_HD inline Cell<T> face_geometry(ReconstructedFace<T> fa
             face.storage_depth, face.storage_slope};
 }
 
-template<class T> VENANT_HD inline State<T> face_state(ReconstructedFace<T> face) {
+template<class T, class Sec = NoSection> VENANT_HD inline State<T> face_state(ReconstructedFace<T> face, Sec sec = NoSection{}) {
     const auto geom = face_geometry(face);
-    const T a_total = area(geom, face.depth);
-    const T a_conv = conveyance_area(geom, face.depth);
+    const T a_total = area(geom, face.depth, sec);
+    const T a_conv = conveyance_area(geom, face.depth, sec);
     return {a_total, a_conv * face.velocity};
 }
 
-template<class T>
+template<class T, class Sec = NoSection>
 VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> state,
                                               bool has_left, Cell<T> left, State<T>,
                                               bool has_right, Cell<T> right, State<T>,
-                                              detail::Water<T> water, detail::Water<T> wl, detail::Water<T> wr) {
+                                              detail::Water<T> water, detail::Water<T> wl, detail::Water<T> wr,
+                                              Sec sec = NoSection{}) {
     const ReconstructedFace<T> center{cell.bed, cell.width, cell.side_slope,
                                       water.h, water.u, T(0),
                                       cell.storage_depth, cell.storage_slope};
@@ -205,52 +215,56 @@ VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> 
     const T dxr = has_right ? T(0.5) * (right.dx + cell.dx) : T(0);
     const T bed_left = cell.bed - left.bed;
     const T bed_right = right.bed - cell.bed;
+    const bool tab = Sec::can_be_tabulated && sec.active();
     const Slopes<T> slopes{
         limited_slope(bed_left, bed_right, dxl, dxr),
-        limited_slope(cell.width - left.width, right.width - cell.width, dxl, dxr),
-        limited_slope(cell.side_slope - left.side_slope,
-                      right.side_slope - cell.side_slope, dxl, dxr),
+        tab ? T(0) : limited_slope(cell.width - left.width, right.width - cell.width, dxl, dxr),
+        tab ? T(0) : limited_slope(cell.side_slope - left.side_slope,
+                                   right.side_slope - cell.side_slope, dxl, dxr),
         hydraulic_slope(bed_left + (water.h - wl.h), bed_right + (wr.h - water.h),
                         dxl, dxr, water.h),
         hydraulic_slope(water.u - wl.u, wr.u - water.u, dxl, dxr,
                         detail::sqrt(detail::gravity<T>() * water.h)),
     };
-    const auto fl = extrapolate(cell, water, slopes, -T(0.5) * cell.dx);
-    const auto fr = extrapolate(cell, water, slopes, T(0.5) * cell.dx);
+    const auto fl = extrapolate(cell, water, slopes, -T(0.5) * cell.dx, sec);
+    const auto fr = extrapolate(cell, water, slopes, T(0.5) * cell.dx, sec);
     // Bound the area available for Rusanov transport and the reconstructed wave
     // speed relative to the cell-center CFL estimate. Use a robust low-order
     // state for abrupt sections, wetting fronts and under-resolved end slopes.
     const T g = detail::gravity<T>();
     const T max_du = T(0.5) * detail::sqrt(g * water.h);
-    const T al = face_state(fl).area;
-    const T ar = face_state(fr).area;
-    const T center_speed = detail::rate_speed(cell, water);
-    const T left_speed = detail::rate_speed(face_geometry(fl), {fl.depth, fl.velocity});
-    const T right_speed = detail::rate_speed(face_geometry(fr), {fr.depth, fr.velocity});
+    const T al = face_state(fl, sec).area;
+    const T ar = face_state(fr, sec).area;
+    const T center_speed = detail::rate_speed(cell, water, sec);
+    const T left_speed = detail::rate_speed(face_geometry(fl), {fl.depth, fl.velocity}, sec);
+    const T right_speed = detail::rate_speed(face_geometry(fr), {fr.depth, fr.velocity}, sec);
     const T face_speed = detail::larger(left_speed, right_speed);
-    if (!safe_face(fl, water, max_du) || !safe_face(fr, water, max_du) ||
+    if (!safe_face(fl, water, max_du, sec) || !safe_face(fr, water, max_du, sec) ||
         (al + ar) * face_speed > T(2.15) * state.area * center_speed) {
         return {center, center};
     }
     return {fl, fr};
 }
 
-template<class T>
+template<class T, class Sec = NoSection, class SecL = NoSection, class SecR = NoSection>
 VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> state,
                                               bool has_left, Cell<T> left, State<T> left_state,
-                                              bool has_right, Cell<T> right, State<T> right_state) {
-    const auto water = detail::water(cell, state);
-    const auto wl = has_left ? detail::water(left, left_state) : water;
-    const auto wr = has_right ? detail::water(right, right_state) : water;
+                                              bool has_right, Cell<T> right, State<T> right_state,
+                                              Sec sec = NoSection{}, SecL sec_l = NoSection{}, SecR sec_r = NoSection{}) {
+    const auto water = detail::water(cell, state, sec);
+    const auto wl = has_left ? detail::water(left, left_state, sec_l) : water;
+    const auto wr = has_right ? detail::water(right, right_state, sec_r) : water;
     return reconstruct_water(cell, state, has_left, left, left_state, has_right, right, right_state,
-                             water, wl, wr);
+                             water, wl, wr, sec);
 }
 
-template<class T>
-VENANT_HD inline InterfaceFlux<T> muscl_flux(ReconstructedFace<T> left, ReconstructedFace<T> right) {
+template<class T, class SecL = NoSection, class SecR = NoSection>
+VENANT_HD inline InterfaceFlux<T> muscl_flux(ReconstructedFace<T> left, ReconstructedFace<T> right,
+                                             SecL sec_l = NoSection{}, SecR sec_r = NoSection{}) {
     auto flux = detail::reconstructed_flux(
         face_geometry(left), detail::Water<T>{left.depth, left.velocity},
-        face_geometry(right), detail::Water<T>{right.depth, right.velocity});
+        face_geometry(right), detail::Water<T>{right.depth, right.velocity},
+        sec_l, sec_r);
     flux.left_momentum += left.pressure_correction;
     flux.right_momentum += right.pressure_correction;
     return flux;

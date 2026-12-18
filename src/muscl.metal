@@ -3,8 +3,12 @@
 using Face = ReconstructedFace<float>;
 using Reconstruction = CellReconstruction<float>;
 
-inline Reconstruction reconstruct(uint gid, device const Cell<float>* cells,
-                                  device const Links* links, device const State<float>* input) {
+inline Reconstruction reconstruct(uint gid, uint section_table_count,
+                                  device const Cell<float>* cells,
+                                  device const Links* links, device const State<float>* input,
+                                  device const CellSection<float>* cell_sections,
+                                  device const SectionTableHeader<float>* section_tables,
+                                  device const SectionBin<float>* section_bins) {
     const auto cell = cells[gid];
     const auto state = input[gid];
     const auto link = links[gid];
@@ -14,13 +18,25 @@ inline Reconstruction reconstruct(uint gid, device const Cell<float>* cells,
     const auto left_state = has_left ? input[link.left] : state;
     const auto right = has_right ? cells[link.right] : cell;
     const auto right_state = has_right ? input[link.right] : state;
+    const auto sec = cell_sec(gid, section_table_count, cell_sections, section_tables, section_bins);
+    const auto left_sec = has_left
+                              ? cell_sec(link.left, section_table_count, cell_sections, section_tables, section_bins)
+                              : sec;
+    const auto right_sec = has_right
+                               ? cell_sec(link.right, section_table_count, cell_sections, section_tables, section_bins)
+                               : sec;
     return venant::reconstruct_cell(cell, state, has_left, left, left_state,
-                                   has_right, right, right_state);
+                                    has_right, right, right_state,
+                                    sec, left_sec, right_sec);
 }
 
-inline Face endpoint(Port port, device const Cell<float>* cells,
-                     device const Links* links, device const State<float>* input) {
-    return venant::endpoint_face(port, reconstruct(port.cell, cells, links, input));
+inline Face endpoint(Port port, uint section_table_count, device const Cell<float>* cells,
+                     device const Links* links, device const State<float>* input,
+                     device const CellSection<float>* cell_sections,
+                     device const SectionTableHeader<float>* section_tables,
+                     device const SectionBin<float>* section_bins) {
+    return venant::endpoint_face(port, reconstruct(port.cell, section_table_count, cells, links, input,
+                                                   cell_sections, section_tables, section_bins));
 }
 
 inline void store_port_flux(uint port, PortFlux<float> flux, float correction,
@@ -40,6 +56,9 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
                          device const Junction* junctions [[buffer(junction_slot)]],
                          device const Structure<float>* structures [[buffer(structure_slot)]],
                          device const State<float>* input [[buffer(state_in_slot)]],
+                         device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                         device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                         device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                          device PortFlux<float>* fluxes [[buffer(flux_slot)]],
                          constant DeviceOptions& options [[buffer(options_slot)]],
                          device const Clock& clock [[buffer(clock_slot)]],
@@ -54,11 +73,13 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
     if (gid < options.boundaries) {
         const auto boundary = boundaries[gid];
         const auto port = ports[boundary.port];
-        const auto face = endpoint(port, cells, links, input);
+        const auto face = endpoint(port, options.section_tables, cells, links, input,
+                                   cell_sections, section_tables, section_bins);
+        const auto sec = cell_sec(port.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const float time = clock.forcing_time + (phase == 0 ? 0.0f : dt);
         const auto flux = boundary_flux(venant::face_geometry(face, cells[port.cell].manning),
-                                        venant::face_state(face),
-                                        port, boundary, time, samples);
+                                        venant::face_state(face, sec),
+                                        port, boundary, time, samples, sec);
         store_port_flux(boundary.port, flux, face.pressure_correction, fluxes, errors);
         // The RK combination uses both endpoint mass fluxes with equal weight.
         auto volume = volumes[gid];
@@ -71,12 +92,19 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
         const auto first = ports[junction.ports[0]];
         const auto second = ports[junction.ports[1]];
         const auto third = ports[junction.ports[2]];
-        const auto f1 = endpoint(first, cells, links, input);
-        const auto f2 = endpoint(second, cells, links, input);
-        const auto f3 = endpoint(third, cells, links, input);
-        const auto flux = junction_flux(venant::face_geometry(f1), venant::face_state(f1), first,
-                                        venant::face_geometry(f2), venant::face_state(f2), second,
-                                        venant::face_geometry(f3), venant::face_state(f3), third);
+        const auto f1 = endpoint(first, options.section_tables, cells, links, input,
+                                 cell_sections, section_tables, section_bins);
+        const auto f2 = endpoint(second, options.section_tables, cells, links, input,
+                                 cell_sections, section_tables, section_bins);
+        const auto f3 = endpoint(third, options.section_tables, cells, links, input,
+                                 cell_sections, section_tables, section_bins);
+        const auto s1 = cell_sec(first.cell, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto s2 = cell_sec(second.cell, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto s3 = cell_sec(third.cell, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto flux = junction_flux(venant::face_geometry(f1), venant::face_state(f1, s1), first,
+                                        venant::face_geometry(f2), venant::face_state(f2, s2), second,
+                                        venant::face_geometry(f3), venant::face_state(f3, s3), third,
+                                        s1, s2, s3);
         store_port_flux(junction.ports[0], flux.first, f1.pressure_correction, fluxes, errors);
         store_port_flux(junction.ports[1], flux.second, f2.pressure_correction, fluxes, errors);
         store_port_flux(junction.ports[2], flux.third, f3.pressure_correction, fluxes, errors);
@@ -84,12 +112,16 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
         const auto st = structures[gid - options.boundaries - options.junctions];
         const auto first = ports[st.ports[0]];
         const auto second = ports[st.ports[1]];
-        const auto f1 = endpoint(first, cells, links, input);
-        const auto f2 = endpoint(second, cells, links, input);
+        const auto f1 = endpoint(first, options.section_tables, cells, links, input,
+                                 cell_sections, section_tables, section_bins);
+        const auto f2 = endpoint(second, options.section_tables, cells, links, input,
+                                 cell_sections, section_tables, section_bins);
+        const auto s1 = cell_sec(first.cell, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto s2 = cell_sec(second.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const float time = clock.forcing_time + (phase == 0 ? 0.0f : dt);
-        const auto flux = structure_flux(venant::face_geometry(f1), venant::face_state(f1), first,
-                                         venant::face_geometry(f2), venant::face_state(f2), second,
-                                         st, time, samples);
+        const auto flux = structure_flux(venant::face_geometry(f1), venant::face_state(f1, s1), first,
+                                         venant::face_geometry(f2), venant::face_state(f2, s2), second,
+                                         st, time, samples, s1, s2);
         store_port_flux(st.ports[0], flux.first, f1.pressure_correction, fluxes, errors);
         store_port_flux(st.ports[1], flux.second, f2.pressure_correction, fluxes, errors);
     }
@@ -100,6 +132,9 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
                        device const State<float>* input [[buffer(state_in_slot)]],
                        device State<float>* output [[buffer(rk_stage_slot)]],
                        device const PortFlux<float>* fluxes [[buffer(flux_slot)]],
+                       device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                       device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                       device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                        constant DeviceOptions& options [[buffer(options_slot)]],
                        device const Clock& clock [[buffer(clock_slot)]],
                        device const float* area_err_in [[buffer(area_err_in_slot)]],
@@ -125,6 +160,7 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
     Cell<float> cell{};
     State<float> stage_state{};
     Links link{};
+    Section<float> sec = inactive_section<float>();
     Reconstruction recon{};
     if (valid_cell) {
         cell = cells[cell_index];
@@ -132,12 +168,20 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
         link = links[cell_index];
         const bool has_left = (link.left & port_bit) == 0;
         const bool has_right = (link.right & port_bit) == 0;
+        sec = cell_sec(cell_index, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto left_sec = has_left
+                                  ? cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins)
+                                  : sec;
+        const auto right_sec = has_right
+                                   ? cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins)
+                                   : sec;
         recon = venant::reconstruct_cell(
             cell, stage_state,
             has_left, has_left ? cells[link.left] : cell,
             has_left ? input[link.left] : stage_state,
             has_right, has_right ? cells[link.right] : cell,
-            has_right ? input[link.right] : stage_state);
+            has_right ? input[link.right] : stage_state,
+            sec, left_sec, right_sec);
         shared_left[tid] = recon.left;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -151,8 +195,10 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
             const uint next_tid = lane + 1 < wave_width ? tid + 1 : tid + 2;
             const Face right_left = link.right == cell_index + 1 && next_tid < group_width
                                         ? shared_left[next_tid]
-                                        : reconstruct(link.right, cells, links, input).left;
-            right = venant::muscl_flux(recon.right, right_left);
+                                        : reconstruct(link.right, options.section_tables, cells, links, input,
+                                                      cell_sections, section_tables, section_bins).left;
+            const auto right_sec = cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins);
+            right = venant::muscl_flux(recon.right, right_left, sec, right_sec);
         }
     }
     const float2 preceding = simd_shuffle_up(float2(right.mass, right.right_momentum), 1);
@@ -164,8 +210,10 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
         } else if (link.left & port_bit) {
             left = fluxes[link.left & ~port_bit];
         } else {
-            const Face left_right = reconstruct(link.left, cells, links, input).right;
-            const auto face = venant::muscl_flux(left_right, recon.left);
+            const Face left_right = reconstruct(link.left, options.section_tables, cells, links, input,
+                                                cell_sections, section_tables, section_bins).right;
+            const auto left_sec = cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins);
+            const auto face = venant::muscl_flux(left_right, recon.left, left_sec, sec);
             left = {face.mass, face.right_momentum};
         }
         const float ratio = dt / cell.dx;
@@ -179,7 +227,7 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
                                                source_bits, source_spans, sources, samples);
             const float true_start_a = max(0.0f, stage_state.area - err);
             const float a_avail = max(0.0f, true_start_a + delta_a_face);
-            const float u = venant::detail::water(cell, stage_state).u;
+            const float u = venant::detail::water(cell, stage_state, sec).u;
             const auto lat = venant::detail::resolve_lateral(cell, u, a_avail, q_lat, dt);
             if (lat.clamped_to_dry) {
                 a = 0.0f;
@@ -198,7 +246,7 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
         } else {
             accumulate(delta_a_total, a, err);
         }
-        const auto s1 = venant::imex_stage1(cell, stage_state, a, dq1, dt);
+        const auto s1 = venant::imex_stage1(cell, stage_state, a, dq1, dt, sec);
         const State<float> next{a, s1.q1};
         if (!venant::valid_state(next)) {
             atomic_fetch_or_explicit(&errors, invalid_rk_stage, memory_order_relaxed);
@@ -214,6 +262,9 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
                       device const State<float>* stage [[buffer(rk_stage_slot)]],
                       device State<float>* output [[buffer(state_out_slot)]],
                       device const PortFlux<float>* fluxes [[buffer(flux_slot)]],
+                      device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                      device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                      device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                       constant DeviceOptions& options [[buffer(options_slot)]],
                       device const Clock& clock [[buffer(clock_slot)]],
                       device const float* area_err_in [[buffer(area_err_in_slot)]],
@@ -243,6 +294,7 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
     Cell<float> cell{};
     State<float> stage_state{};
     Links link{};
+    Section<float> sec = inactive_section<float>();
     Reconstruction recon{};
     if (valid_cell) {
         cell = cells[cell_index];
@@ -250,12 +302,20 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
         link = links[cell_index];
         const bool has_left = (link.left & port_bit) == 0;
         const bool has_right = (link.right & port_bit) == 0;
+        sec = cell_sec(cell_index, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto left_sec = has_left
+                                  ? cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins)
+                                  : sec;
+        const auto right_sec = has_right
+                                   ? cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins)
+                                   : sec;
         recon = venant::reconstruct_cell(
             cell, stage_state,
             has_left, has_left ? cells[link.left] : cell,
             has_left ? stage[link.left] : stage_state,
             has_right, has_right ? cells[link.right] : cell,
-            has_right ? stage[link.right] : stage_state);
+            has_right ? stage[link.right] : stage_state,
+            sec, left_sec, right_sec);
         shared_left[tid] = recon.left;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -269,8 +329,10 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
             const uint next_tid = lane + 1 < wave_width ? tid + 1 : tid + 2;
             const Face right_left = link.right == cell_index + 1 && next_tid < group_width
                                         ? shared_left[next_tid]
-                                        : reconstruct(link.right, cells, links, stage).left;
-            right = venant::muscl_flux(recon.right, right_left);
+                                        : reconstruct(link.right, options.section_tables, cells, links, stage,
+                                                      cell_sections, section_tables, section_bins).left;
+            const auto right_sec = cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins);
+            right = venant::muscl_flux(recon.right, right_left, sec, right_sec);
         }
     }
     const float2 preceding = simd_shuffle_up(float2(right.mass, right.right_momentum), 1);
@@ -283,8 +345,10 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
         } else if (link.left & port_bit) {
             left = fluxes[link.left & ~port_bit];
         } else {
-            const Face left_right = reconstruct(link.left, cells, links, stage).right;
-            const auto face = venant::muscl_flux(left_right, recon.left);
+            const Face left_right = reconstruct(link.left, options.section_tables, cells, links, stage,
+                                                cell_sections, section_tables, section_bins).right;
+            const auto left_sec = cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins);
+            const auto face = venant::muscl_flux(left_right, recon.left, left_sec, sec);
             left = {face.mass, face.right_momentum};
         }
         const float ratio = dt / cell.dx;
@@ -296,7 +360,7 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
             const float q_lat2 = cell_lateral_q(cell_index, clock.forcing_time + dt, options.sources,
                                                 source_bits, source_spans, sources, samples);
             const float a_avail2 = max(0.0f, stage_state.area + delta_a_face2);
-            const float u2 = venant::detail::water(cell, stage_state).u;
+            const float u2 = venant::detail::water(cell, stage_state, sec).u;
             const auto lat2 = venant::detail::resolve_lateral(cell, u2, a_avail2, q_lat2, dt);
             delta_a2 = lat2.clamped_to_dry ? -max(0.0f, stage_state.area) : (delta_a_face2 + lat2.delta_area);
             euler_area = lat2.clamped_to_dry ? 0.0f : (stage_state.area + delta_a2);
@@ -317,9 +381,9 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
         float err = area_err_in[cell_index];
         accumulate(0.5f * (carry.delta_area + delta_a2), combined_area, err);
         const auto upd2 = venant::imex_stage2<true>(
-            cell, u0, carry.q_part, carry.theta, combined_area, euler_area, dq2, dt);
+            cell, u0, carry.q_part, carry.theta, combined_area, euler_area, dq2, dt, sec);
         const State<float> next = upd2.state;
-        rate = checked_rate(next, venant::detail::rate(cell, venant::detail::water(cell, upd2.h, next)), errors);
+        rate = checked_rate(next, venant::detail::rate(cell, venant::detail::water(cell, upd2.h, next, sec), sec), errors);
         output[cell_index] = next;
         area_err_out[cell_index] = err;
     }
@@ -332,6 +396,9 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
 
 kernel void rk_samples(device const Cell<float>* cells [[buffer(cell_slot)]],
                        device const State<float>* output [[buffer(state_out_slot)]],
+                       device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                       device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                       device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                        constant DeviceOptions& options [[buffer(options_slot)]],
                        device const Clock& clock [[buffer(clock_slot)]],
                        device const uint* gauges [[buffer(gauge_slot)]],
@@ -339,6 +406,7 @@ kernel void rk_samples(device const Cell<float>* cells [[buffer(cell_slot)]],
                        uint gid [[thread_position_in_grid]]) {
     if (clock.write_sample && gid < options.gauges) {
         const auto cell = gauges[gid];
-        samples[clock.interval * options.gauges + gid] = hydrograph_sample(cells[cell], output[cell]);
+        const auto sec = cell_sec(cell, options.section_tables, cell_sections, section_tables, section_bins);
+        samples[clock.interval * options.gauges + gid] = hydrograph_sample(cells[cell], output[cell], sec);
     }
 }

@@ -16,6 +16,8 @@ from ._core import (
     CELL_DTYPE,
     DRY_DEPTH,
     GRAVITY,
+    INVALID_SECTION,
+    SECTION_GRAD_DTYPE,
     STATE_DTYPE,
     STRUCTURE_GRAD_DTYPE,
     Backend,
@@ -28,6 +30,8 @@ from ._core import (
     depth_from_total_area,
     resolve_backend,
     sample_times,
+    section_depth_from_area,
+    section_hydraulics_from_depth,
     solve,
 )
 from ._time import coerce_duration_seconds
@@ -59,6 +63,9 @@ class VJPResult:
     d_structure_width: np.ndarray
     d_structure_coeff: np.ndarray
     d_structure_base: np.ndarray
+    d_n_left: np.ndarray
+    d_n_main: np.ndarray
+    d_n_right: np.ndarray
 
 
 def _cotangent(x: Any, shape: tuple[int, ...], label: str) -> np.ndarray | None:
@@ -95,7 +102,13 @@ class _Recording:
         self.initial_area = case.initial["area"].copy()
         self.gauges = tuple(network._gauges) if network is not None else ()
         self.raw_count = len(case.gauges)
-        self.sizes = (len(case.boundaries), len(case.boundary_samples), len(case.sources), len(case.structures))
+        self.sizes = (
+            len(case.boundaries),
+            len(case.boundary_samples),
+            len(case.sources),
+            len(case.structures),
+            len(case.cell_sections),
+        )
         options.setdefault("scheme", "second")
         for key in ("duration", "sample_interval"):
             if key in options:
@@ -132,8 +145,9 @@ class _Recording:
         b, values, bases = (np.empty(n) for n in self.sizes[:3])
         scales = np.empty_like(bases)
         structs = np.empty(self.sizes[3], dtype=STRUCTURE_GRAD_DTYPE)
+        sec_grads = np.empty(self.sizes[4], dtype=SECTION_GRAD_DTYPE)
         err = ctypes.create_string_buffer(_ERR_BUF_CAP)
-        arrays = (s, q, a, z, cells, initial, b, values, bases, scales, structs)
+        arrays = (s, q, a, z, cells, initial, b, values, bases, scales, structs, sec_grads)
         status = _get_library().venant_pullback(
             self.handle, *(None if x is None else _data_ptr(x) for x in arrays), err, len(err)
         )
@@ -159,6 +173,9 @@ class _Recording:
             structs["width"].copy(),
             structs["discharge_coeff"].copy(),
             structs["base"].copy(),
+            sec_grads["n_left"].copy(),
+            sec_grads["n_main"].copy(),
+            sec_grads["n_right"].copy(),
         )
 
 
@@ -244,13 +261,39 @@ def _estimate_peak_cfl_rate(case: Case) -> float:
     c = case.cells
     a0 = np.maximum(0.0, case.initial["area"])
     h = depth_from_total_area(a0, c["width"], c["side_slope"], c["storage_depth"], c["storage_slope"])
+    a_conv = h * (c["width"] + c["side_slope"] * h)
+    u = np.where((h > DRY_DEPTH) & (a_conv > 0.0), np.abs(case.initial["discharge"]) / np.maximum(a_conv, 1e-12), 0.0)
+    c_bound = np.sqrt(GRAVITY * h)
+    rate_speed = u + np.where(c["storage_slope"] > 0.0, np.maximum(c_bound, u), c_bound)
+    if len(case.cell_sections) == len(c) and len(case.section_tables) > 0:
+        for i in range(len(c)):
+            tid = int(case.cell_sections["table_id"][i])
+            if tid == INVALID_SECTION or tid >= len(case.section_tables):
+                continue
+            hdr = case.section_tables[tid]
+            bins = case.section_bins[int(hdr["bin_offset"]) : int(hdr["bin_offset"]) + int(hdr["bin_count"])]
+            hi = float(section_depth_from_area(np.array([a0[i]]), float(hdr["dh"]), bins)[0])
+            h[i] = hi
+            if hi <= DRY_DEPTH:
+                rate_speed[i] = 0.0
+                continue
+            ai, bi, _, betai = section_hydraulics_from_depth(
+                np.array([hi]),
+                float(hdr["dh"]),
+                bins,
+                float(case.cell_sections["n_left"][i]),
+                float(case.cell_sections["n_main"][i]),
+                float(case.cell_sections["n_right"][i]),
+            )
+            a_val = float(ai[0])
+            b_val = float(bi[0])
+            beta_val = float(betai[0])
+            u_val = abs(float(case.initial["discharge"][i])) / a_val if a_val > 0.0 else 0.0
+            c2 = (GRAVITY * a_val / b_val if b_val > 0.0 else 0.0) + beta_val * (beta_val - 1.0) * u_val * u_val
+            rate_speed[i] = beta_val * u_val + float(np.sqrt(max(0.0, c2)))
     wet = h > DRY_DEPTH
     if not np.any(wet):
         return 0.0
-    a_conv = h * (c["width"] + c["side_slope"] * h)
-    u = np.where(wet & (a_conv > 0.0), np.abs(case.initial["discharge"]) / np.maximum(a_conv, 1e-12), 0.0)
-    c_bound = np.sqrt(GRAVITY * h)
-    rate_speed = u + np.where(c["storage_slope"] > 0.0, np.maximum(c_bound, u), c_bound)
     rate = rate_speed / np.maximum(c["cfl_dx"], 1e-6)
     return float(np.max(rate[wet]))
 
@@ -418,6 +461,8 @@ def ensemble_vjp(
                 raw.final_area[cc],
                 raw.final_discharge[cc],
             )
+            has_sec = len(c.cell_sections) == len(c.cells) and len(v.d_n_main) > 0
+            empty_sec = np.empty(0, dtype=np.float64)
             out.append(
                 VJPResult(
                     forward,
@@ -437,6 +482,9 @@ def ensemble_vjp(
                     v.d_structure_width[uu],
                     v.d_structure_coeff[uu],
                     v.d_structure_base[uu],
+                    v.d_n_left[cc] if has_sec else empty_sec,
+                    v.d_n_main[cc] if has_sec else empty_sec,
+                    v.d_n_right[cc] if has_sec else empty_sec,
                 )
             )
             b, t, s, u = bb.stop, tt.stop, ss.stop, uu.stop

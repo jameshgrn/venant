@@ -13,12 +13,16 @@ from ._core import (
     BOUNDARY_DTYPE,
     BOUNDARY_SAMPLE_DTYPE,
     CELL_DTYPE,
+    CELL_SECTION_DTYPE,
     DISCHARGE_BOUNDARY,
+    INVALID_SECTION,
     JUNCTION_DTYPE,
     LATERAL_SOURCE_DTYPE,
     LINKS_DTYPE,
     PORT_BIT,
     PORT_DTYPE,
+    SECTION_BIN_DTYPE,
+    SECTION_TABLE_DTYPE,
     STATE_DTYPE,
     STRUCTURE_DTYPE,
     WALL_BOUNDARY,
@@ -53,6 +57,12 @@ _PORT_BIT_U32 = np.uint32(PORT_BIT)
 _COL_BOUNDS: dict[str, tuple[float | None, bool]] = {
     "manning_scale": (0.0, True),
     "manning": (0.0, False),
+    "n_left_scale": (0.0, True),
+    "n_main_scale": (0.0, True),
+    "n_right_scale": (0.0, True),
+    "n_left": (0.0, False),
+    "n_main": (0.0, False),
+    "n_right": (0.0, False),
     "bed_offset": (None, False),
     "width_scale": (0.0, True),
     "inflow_scale": (0.0, False),
@@ -351,6 +361,12 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
     struct_parts: list[np.ndarray] = []
     sample_parts: list[np.ndarray] = []
     gauge_parts: list[np.ndarray] = []
+    any_sections = any(len(c.cell_sections) > 0 for c in cases)
+    cell_sec_parts: list[np.ndarray] = []
+    sec_tbl_parts: list[np.ndarray] = []
+    sec_bin_parts: list[np.ndarray] = []
+    tbl_offset = 0
+    bin_offset = 0
 
     for k, case in enumerate(cases):
         co = np.uint32(c_off[k])
@@ -400,6 +416,25 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         if len(case.gauges):
             gauge_parts.append(case.gauges + co)
 
+        if any_sections:
+            if len(case.cell_sections):
+                cs_k = case.cell_sections.copy()
+                valid_tid = cs_k["table_id"] != np.uint32(INVALID_SECTION)
+                cs_k["table_id"] = np.where(valid_tid, cs_k["table_id"] + np.uint32(tbl_offset), cs_k["table_id"])
+                cell_sec_parts.append(cs_k)
+                if len(case.section_tables):
+                    st_k = case.section_tables.copy()
+                    st_k["bin_offset"] += np.uint32(bin_offset)
+                    sec_tbl_parts.append(st_k)
+                    tbl_offset += len(st_k)
+                if len(case.section_bins):
+                    sec_bin_parts.append(case.section_bins)
+                    bin_offset += len(case.section_bins)
+            else:
+                cs_empty = np.zeros(len(case.cells), dtype=CELL_SECTION_DTYPE)
+                cs_empty["table_id"] = np.uint32(INVALID_SECTION)
+                cell_sec_parts.append(cs_empty)
+
     packed = Case(
         cells=cells,
         initial=initial,
@@ -411,6 +446,9 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         boundary_samples=np.concatenate(sample_parts) if sample_parts else np.empty(0, dtype=BOUNDARY_SAMPLE_DTYPE),
         sources=np.concatenate(source_parts) if source_parts else np.empty(0, dtype=LATERAL_SOURCE_DTYPE),
         structures=np.concatenate(struct_parts) if struct_parts else np.empty(0, dtype=STRUCTURE_DTYPE),
+        cell_sections=np.concatenate(cell_sec_parts) if cell_sec_parts else np.empty(0, dtype=CELL_SECTION_DTYPE),
+        section_tables=np.concatenate(sec_tbl_parts) if sec_tbl_parts else np.empty(0, dtype=SECTION_TABLE_DTYPE),
+        section_bins=np.concatenate(sec_bin_parts) if sec_bin_parts else np.empty(0, dtype=SECTION_BIN_DTYPE),
     )
     return packed, c_off, g_off
 
@@ -423,10 +461,13 @@ def _unpack_member_result(
     raw_discharge: np.ndarray,
     final_area: np.ndarray,
     final_discharge: np.ndarray,
+    cell_sections: np.ndarray | None = None,
+    section_tables: np.ndarray | None = None,
+    section_bins: np.ndarray | None = None,
 ) -> Result:
     from . import _build_gauge_stations, _interpolate_gauge_outputs
 
-    stations = _build_gauge_stations(net._gauges, cells)
+    stations = _build_gauge_stations(net._gauges, cells, cell_sections, section_tables, section_bins)
     stage, discharge = _interpolate_gauge_outputs(net._gauges, raw_stage, raw_discharge)
     return replace(
         raw,
@@ -579,7 +620,7 @@ def sweep_ensemble(
             continue
         if ":" in col:
             prefix, rest = col.split(":", 1)
-            if prefix in ("manning", "bed_offset", "width_scale"):
+            if prefix in ("manning", "bed_offset", "width_scale", "n_left", "n_main", "n_right"):
                 if rest not in base_network._reaches:
                     raise ValueError(f"unknown reach {rest!r} in parameters column {col!r}")
                 reach_cols[(prefix, rest)] = _validated_param_array(raw_arr, col, prefix)
@@ -627,6 +668,8 @@ def sweep_ensemble(
     boundaries, junctions = repeat(base.boundaries), repeat(base.junctions)
     sources, samples = repeat(base.sources), repeat(base.boundary_samples)
     structures = repeat(base.structures)
+    has_sections = len(base.cell_sections) == n and len(base.section_tables) > 0
+    cell_sections = repeat(base.cell_sections) if has_sections else np.empty((n_runs, 0), dtype=CELL_SECTION_DTYPE)
     runs = np.arange(n_runs, dtype=np.uint32)[:, None]
     co = runs * n
     po = runs * len(base.ports)
@@ -642,15 +685,31 @@ def sweep_ensemble(
 
     for name, info in base_network._reaches.items():
         sl = slice(info.first, info.first + info.count)
-        for key in ("manning", "bed_offset", "width_scale"):
+        reach_is_tab = has_sections and bool(np.any(base.cell_sections["table_id"][sl] != np.uint32(INVALID_SECTION)))
+        for key in ("manning", "bed_offset", "width_scale", "n_left", "n_main", "n_right"):
             values = reach_cols.get((key, name), global_cols.get(key))
             if values is None:
                 continue
             if key == "manning":
                 cells["manning"][:, sl] = values[:, None]
+                if reach_is_tab:
+                    tab_mask = base.cell_sections["table_id"][sl] != np.uint32(INVALID_SECTION)
+                    for zcol in ("n_left", "n_main", "n_right"):
+                        cell_sections[zcol][:, sl] = np.where(tab_mask, values[:, None], cell_sections[zcol][:, sl])
+            elif key in ("n_left", "n_main", "n_right"):
+                if not reach_is_tab:
+                    if (key, name) in reach_cols:
+                        raise ValueError(f"{key}:{name} requires a tabulated CrossSection reach")
+                    continue
+                tab_mask = base.cell_sections["table_id"][sl] != np.uint32(INVALID_SECTION)
+                cell_sections[key][:, sl] = np.where(tab_mask, values[:, None], cell_sections[key][:, sl])
+                if key == "n_main":
+                    cells["manning"][:, sl] = np.where(tab_mask, values[:, None], cells["manning"][:, sl])
             elif key == "bed_offset":
                 cells["bed"][:, sl] += values[:, None]
             else:
+                if reach_is_tab:
+                    raise ValueError(f"width_scale is not supported on tabulated CrossSection reach {name!r}")
                 c = base.cells[sl]
                 h = depth_from_total_area(
                     base.initial["area"][sl], c["width"], c["side_slope"], c["storage_depth"], c["storage_slope"]
@@ -658,7 +717,20 @@ def sweep_ensemble(
                 cells["width"][:, sl] *= values[:, None]
                 initial["area"][:, sl] += (cells["width"][:, sl] - c["width"]) * h
     if "manning_scale" in global_cols:
-        cells["manning"] *= global_cols["manning_scale"][:, None]
+        ms = global_cols["manning_scale"][:, None]
+        cells["manning"] *= ms
+        if has_sections:
+            for zcol in ("n_left", "n_main", "n_right"):
+                cell_sections[zcol] *= ms
+    for zcol in ("n_left", "n_main", "n_right"):
+        skey = f"{zcol}_scale"
+        if skey in global_cols:
+            if not has_sections:
+                raise ValueError(f"{skey} requires at least one tabulated CrossSection reach")
+            cell_sections[zcol] *= global_cols[skey][:, None]
+            if zcol == "n_main":
+                tab_mask = base.cell_sections["table_id"] != np.uint32(INVALID_SECTION)
+                cells["manning"] = np.where(tab_mask, cell_sections["n_main"], cells["manning"])
     for endpoint, (idx, kind) in boundary_index.items():
         fallback = global_cols.get("inflow_scale") if kind == DISCHARGE_BOUNDARY else None
         scale = endpoint_scales.get(endpoint, fallback)
@@ -690,6 +762,9 @@ def sweep_ensemble(
         boundary_samples=samples.ravel(),
         sources=sources.ravel(),
         structures=structures.ravel(),
+        cell_sections=cell_sections.ravel() if has_sections else np.empty(0, dtype=CELL_SECTION_DTYPE),
+        section_tables=base.section_tables,
+        section_bins=base.section_bins,
     )
     raw = solve(
         packed,
@@ -713,6 +788,9 @@ def sweep_ensemble(
             raw.discharge[:, k * g : (k + 1) * g],
             raw.final_area[k * n : (k + 1) * n],
             raw.final_discharge[k * n : (k + 1) * n],
+            cell_sections[k] if has_sections else None,
+            base.section_tables if has_sections else None,
+            base.section_bins if has_sections else None,
         )
         for k in range(n_runs)
     )

@@ -41,6 +41,18 @@ static_assert(sizeof(VenantStructure) == 80 &&
 static_assert(sizeof(VenantStructureGrad) == 32 &&
               sizeof(VenantStructureGrad) == sizeof(venant::StructureGrad) &&
               alignof(VenantStructureGrad) == alignof(venant::StructureGrad));
+static_assert(sizeof(VenantCellSection) == 32 &&
+              sizeof(VenantCellSection) == sizeof(venant::CellSection<double>) &&
+              alignof(VenantCellSection) == alignof(venant::CellSection<double>));
+static_assert(sizeof(VenantSectionTable) == 24 &&
+              sizeof(VenantSectionTable) == sizeof(venant::SectionTableHeader<double>) &&
+              alignof(VenantSectionTable) == alignof(venant::SectionTableHeader<double>));
+static_assert(sizeof(VenantSectionBin) == 64 &&
+              sizeof(VenantSectionBin) == sizeof(venant::SectionBin<double>) &&
+              alignof(VenantSectionBin) == alignof(venant::SectionBin<double>));
+static_assert(sizeof(VenantSectionGrad) == 24 &&
+              sizeof(VenantSectionGrad) == sizeof(venant::SectionGrad) &&
+              alignof(VenantSectionGrad) == alignof(venant::SectionGrad));
 static_assert(sizeof(VenantSample) == 16 && sizeof(VenantSample) == sizeof(venant::Sample) &&
               alignof(VenantSample) == alignof(venant::Sample));
 
@@ -64,6 +76,14 @@ static_assert(std::is_trivially_copyable_v<VenantStructure> &&
               std::is_trivially_copyable_v<venant::Structure<double>>);
 static_assert(std::is_trivially_copyable_v<VenantStructureGrad> &&
               std::is_trivially_copyable_v<venant::StructureGrad>);
+static_assert(std::is_trivially_copyable_v<VenantCellSection> &&
+              std::is_trivially_copyable_v<venant::CellSection<double>>);
+static_assert(std::is_trivially_copyable_v<VenantSectionTable> &&
+              std::is_trivially_copyable_v<venant::SectionTableHeader<double>>);
+static_assert(std::is_trivially_copyable_v<VenantSectionBin> &&
+              std::is_trivially_copyable_v<venant::SectionBin<double>>);
+static_assert(std::is_trivially_copyable_v<VenantSectionGrad> &&
+              std::is_trivially_copyable_v<venant::SectionGrad>);
 static_assert(std::is_trivially_copyable_v<VenantSample> &&
               std::is_trivially_copyable_v<venant::Sample>);
 
@@ -289,6 +309,9 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
                    case_view->boundary_sample_count, "boundary_samples");
         copy_array(input.sources, case_view->sources, case_view->source_count, "sources");
         copy_array(input.structures, case_view->structures, case_view->structure_count, "structures");
+        copy_array(input.cell_sections, case_view->cell_sections, case_view->cell_section_count, "cell_sections");
+        copy_array(input.section_tables, case_view->section_tables, case_view->section_table_count, "section_tables");
+        copy_array(input.section_bins, case_view->section_bins, case_view->section_bin_count, "section_bins");
 
         venant::Options opts;
         opts.duration = options->duration;
@@ -398,6 +421,29 @@ int venant_warm_start(const VenantCell* cells, size_t count, int from_end,
     });
 }
 
+int venant_warm_start_tabulated(const VenantCell* cells, size_t count,
+                                const VenantCellSection* cell_sections, size_t cell_section_count,
+                                const VenantSectionTable* section_tables, size_t section_table_count,
+                                const VenantSectionBin* section_bins, size_t section_bin_count,
+                                int from_end, double stage, double q_left, double q_right,
+                                const double* q, double* stages, double* far_stage,
+                                char* err_buf, size_t err_cap) {
+    return guarded_call(err_buf, err_cap, [&] {
+        if (!count || !q || !stages || !far_stage || (from_end != 0 && from_end != 1)) {
+            throw std::invalid_argument("empty reach or invalid warm start argument");
+        }
+        std::vector<venant::Cell<double>> reach;
+        std::vector<venant::CellSection<double>> cs;
+        std::vector<venant::SectionTableHeader<double>> st;
+        std::vector<venant::SectionBin<double>> sb;
+        copy_array(reach, cells, count, "cells");
+        copy_array(cs, cell_sections, cell_section_count, "cell_sections");
+        copy_array(st, section_tables, section_table_count, "section_tables");
+        copy_array(sb, section_bins, section_bin_count, "section_bins");
+        *far_stage = venant::integrate_gvf(reach, cs, st, sb, from_end == 1, stage, q_left, q_right, q, stages);
+    });
+}
+
 int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
@@ -431,13 +477,15 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
                     const double* final_area, const double* final_discharge,
                     VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
                     double* source_bases, double* source_scales, VenantStructureGrad* structures,
+                    VenantSectionGrad* cell_sections,
                     char* err_buf, size_t err_cap) {
     return guarded_call(err_buf, err_cap, [&] {
         if (!trajectory || !cells || !initial) throw std::invalid_argument("missing adjoint buffers");
         const auto& tape = *static_cast<const venant::Trajectory*>(trajectory);
         if ((!tape.input.boundaries.empty() && !boundaries) || (!tape.input.boundary_samples.empty() && !samples)
             || (!tape.input.sources.empty() && (!source_bases || !source_scales))
-            || (!tape.input.structures.empty() && !structures))
+            || (!tape.input.structures.empty() && !structures)
+            || (!tape.input.cell_sections.empty() && !cell_sections))
             throw std::invalid_argument("missing forcing gradient buffers");
         const auto g = venant::pullback(tape, stage, discharge, final_area, final_discharge);
         if (!g.cells.empty()) std::memcpy(cells, g.cells.data(), g.cells.size() * sizeof(VenantCell));
@@ -448,5 +496,7 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
         if (!g.scales.empty()) std::copy(g.scales.begin(), g.scales.end(), source_scales);
         if (!g.structures.empty())
             std::memcpy(structures, g.structures.data(), g.structures.size() * sizeof(VenantStructureGrad));
+        if (!g.cell_sections.empty() && cell_sections != nullptr)
+            std::memcpy(cell_sections, g.cell_sections.data(), g.cell_sections.size() * sizeof(VenantSectionGrad));
     });
 }

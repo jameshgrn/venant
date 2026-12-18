@@ -234,40 +234,71 @@ void run_tiles(std::size_t count, Function function) {
 
 bool is_port(Index link) { return (link & port_bit) != 0; }
 
-template<class T>
+template<class T, class SecFn>
 void sample(const Case& input, const std::vector<Cell<T>>& cells,
-            const std::vector<State<T>>& state, Result& output) {
+            const std::vector<State<T>>& state, Result& output, SecFn sec) {
     for (const Index i : input.gauges) {
-        output.samples.push_back({cells[i].bed + depth(cells[i], state[i].area),
+        output.samples.push_back({cells[i].bed + depth(cells[i], state[i].area, sec(i)),
                                   state[i].discharge});
     }
 }
 
-template<class T>
+template<class T, class Sec = NoSection>
 std::pair<State<T>, T> advance_inviscid_lateral(const Cell<T>& cell, State<T> state,
                                                 PortFlux<T> left, PortFlux<T> right,
-                                                T q_lat, T dt) {
+                                                T q_lat, T dt, Sec sec = NoSection{}) {
     const T ratio = dt / cell.dx;
     const T delta_a_face = ratio * (left.mass - right.mass);
     const T delta_q_face = ratio * (left.momentum - right.momentum);
-    const T u = detail::water(cell, state).u;
+    const T u = detail::water(cell, state, sec).u;
     const T a_avail = std::max(T(0), state.area + delta_a_face);
     const auto lat = detail::resolve_lateral(cell, u, a_avail, q_lat, dt);
     const T a = lat.clamped_to_dry ? T(0) : (state.area + delta_a_face + lat.delta_area);
     T q = state.discharge + delta_q_face + lat.delta_discharge;
-    if (a >= T(0) && a <= area(cell, detail::dry_depth<T>())) {
+    if (a >= T(0) && a <= area(cell, detail::dry_depth<T>(), sec)) {
         q = T(0);
     }
     return {{a, q}, lat.volume};
 }
 
+template<class T, bool HasTables>
+struct SectionLookup {
+    const SectionTableHeader<T>* tables = nullptr;
+    const SectionBin<T>* bins = nullptr;
+    const CellSection<T>* cell_sections = nullptr;
+    Index table_count = 0;
+
+    Section<T> operator()(std::size_t i) const {
+        return make_section<T>(tables, bins, table_count, cell_sections[i]);
+    }
+};
+
 template<class T>
+struct SectionLookup<T, false> {
+    NoSection operator()(std::size_t) const { return NoSection{}; }
+};
+
+template<class T, bool HasTables>
 Result solve(const Case& input, const Options& options, Scheme scheme,
              const std::vector<Cell<T>>& cells, std::vector<State<T>> current,
              const std::vector<Boundary<T>>& boundaries,
              const std::vector<BoundarySample<T>>& boundary_samples,
              const std::vector<LateralSource<T>>& sources,
-             const std::vector<Structure<T>>& structures) {
+             const std::vector<Structure<T>>& structures,
+             const std::vector<CellSection<T>>& cell_sections,
+             const std::vector<SectionTableHeader<T>>& section_tables,
+             const std::vector<SectionBin<T>>& section_bins) {
+    SectionLookup<T, HasTables> sec;
+    if constexpr (HasTables) {
+        sec = {section_tables.empty() ? nullptr : section_tables.data(),
+               section_bins.empty() ? nullptr : section_bins.data(),
+               cell_sections.data(),
+               static_cast<Index>(section_tables.size())};
+    } else {
+        (void)cell_sections;
+        (void)section_tables;
+        (void)section_bins;
+    }
     const auto times = sample_times(options);
     const auto count = cells.size();
     const bool second_order = scheme == Scheme::second_order;
@@ -331,7 +362,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         output.device += " (MUSCL SSPRK2)";
     }
     output.samples.reserve(times.size() * input.gauges.size());
-    sample(input, cells, current, output);
+    sample(input, cells, current, output, sec);
 
     const auto is_finite_flux = [](PortFlux<T> flux) {
         return std::isfinite(flux.mass) && std::isfinite(flux.momentum);
@@ -415,10 +446,10 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
             // Each tile owns its primitive cache. Recompute cross-tile
             // neighbors from the immutable stage instead of adding a barrier.
             for (auto i = begin; i < end; ++i) {
-                primitives[i] = detail::water(cells[i], state_in[i]);
+                primitives[i] = detail::water(cells[i], state_in[i], sec(i));
             }
             const auto primitive = [&](std::size_t j) {
-                return j >= begin && j < end ? primitives[j] : detail::water(cells[j], state_in[j]);
+                return j >= begin && j < end ? primitives[j] : detail::water(cells[j], state_in[j], sec(j));
             };
             for (auto i = begin; i < end; ++i) {
                 const auto link = input.links[i];
@@ -428,7 +459,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 const auto r = has_right ? link.right : i;
                 reconstructions[i] = reconstruct_water(
                     cells[i], state_in[i], has_left, cells[l], state_in[l],
-                    has_right, cells[r], state_in[r], primitives[i], primitive(l), primitive(r));
+                    has_right, cells[r], state_in[r], primitives[i], primitive(l), primitive(r),
+                    sec(i));
             }
         });
     };
@@ -442,7 +474,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
             for (auto i = begin; i < end; ++i) {
                 const Index right = input.links[i].right;
                 if (!is_port(right)) {
-                    faces[i] = muscl_flux(reconstructions[i].right, reconstructions[right].left);
+                    faces[i] = muscl_flux(reconstructions[i].right, reconstructions[right].left,
+                                          sec(i), sec(right));
                 }
             }
 
@@ -452,9 +485,10 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 const auto boundary = boundaries[i];
                 const auto port = input.ports[boundary.port];
                 const auto face = endpoint_face(port, reconstructions[port.cell]);
+                const auto s = sec(port.cell);
                 auto flux = boundary_flux(face_geometry(face, cells[port.cell].manning),
-                                          face_state(face), port,
-                                          boundary, forcing_time, boundary_samples.data());
+                                          face_state(face, s), port,
+                                          boundary, forcing_time, boundary_samples.data(), s);
                 flux.momentum += face.pressure_correction;
                 if (!is_finite_flux(flux)) {
                     invalid_ports[tile] = 1;
@@ -472,9 +506,13 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 const auto f1 = endpoint_face(first, reconstructions[first.cell]);
                 const auto f2 = endpoint_face(second, reconstructions[second.cell]);
                 const auto f3 = endpoint_face(third, reconstructions[third.cell]);
-                auto flux = junction_flux(face_geometry(f1), face_state(f1), first,
-                                          face_geometry(f2), face_state(f2), second,
-                                          face_geometry(f3), face_state(f3), third);
+                const auto s1 = sec(first.cell);
+                const auto s2 = sec(second.cell);
+                const auto s3 = sec(third.cell);
+                auto flux = junction_flux(face_geometry(f1), face_state(f1, s1), first,
+                                          face_geometry(f2), face_state(f2, s2), second,
+                                          face_geometry(f3), face_state(f3, s3), third,
+                                          s1, s2, s3);
                 flux.first.momentum += f1.pressure_correction;
                 flux.second.momentum += f2.pressure_correction;
                 flux.third.momentum += f3.pressure_correction;
@@ -495,9 +533,11 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 const auto second = input.ports[st.ports[1]];
                 const auto f1 = endpoint_face(first, reconstructions[first.cell]);
                 const auto f2 = endpoint_face(second, reconstructions[second.cell]);
-                auto flux = structure_flux(face_geometry(f1), face_state(f1), first,
-                                           face_geometry(f2), face_state(f2), second,
-                                           st, forcing_time, boundary_samples.data());
+                const auto s1 = sec(first.cell);
+                const auto s2 = sec(second.cell);
+                auto flux = structure_flux(face_geometry(f1), face_state(f1, s1), first,
+                                           face_geometry(f2), face_state(f2, s2), second,
+                                           st, forcing_time, boundary_samples.data(), s1, s2);
                 flux.first.momentum += f1.pressure_correction;
                 flux.second.momentum += f2.pressure_correction;
                 if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
@@ -520,7 +560,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
             const auto end = (tile + 1) * count / tiles;
             T max_rate = 0;
             for (auto i = begin; i < end; ++i) {
-                max_rate = std::max(max_rate, cfl_rate(cells[i], current[i]));
+                max_rate = std::max(max_rate, cfl_rate(cells[i], current[i], sec(i)));
             }
             max_rates[tile] = max_rate;
         });
@@ -547,6 +587,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
                         const auto& cell = cells[i];
+                        const auto s = sec(i);
                         const auto u0 = current[i];
                         const auto [left, right] = cell_fluxes(i);
                         const T ratio = state_dt / cell.dx;
@@ -556,14 +597,14 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         if (has_source(i)) {
                             const T q_lat = cell_lateral_q(i, static_cast<T>(time));
                             const T a_avail = std::max(T(0), u0.area + delta_a_face);
-                            const T u = detail::water(cell, u0).u;
+                            const T u = detail::water(cell, u0, s).u;
                             lat1 = detail::resolve_lateral(cell, u, a_avail, q_lat, state_dt);
                             lat_net += 0.5 * static_cast<double>(lat1.volume);
                             lat_gross += 0.5 * std::abs(static_cast<double>(lat1.volume));
                         }
                         const T a1 = lat1.clamped_to_dry ? T(0) : (u0.area + delta_a_face + lat1.delta_area);
                         const T dq1 = dq1_face + lat1.delta_discharge;
-                        const auto s1 = imex_stage1(cell, u0, a1, dq1, state_dt);
+                        const auto s1 = imex_stage1(cell, u0, a1, dq1, state_dt, s);
                         const State<T> updated{a1, s1.q1};
                         if (!valid_state(updated)) {
                             invalid_rk_cells[tile] = 1;
@@ -593,6 +634,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
                         const auto& cell = cells[i];
+                        const auto s = sec(i);
                         const auto u0 = current[i];
                         const auto u1 = stage[i];
                         const auto carry = carries[i];
@@ -603,7 +645,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         if (has_source(i)) {
                             const T q_lat2 = cell_lateral_q(i, static_cast<T>(time + dt));
                             const T a_avail2 = std::max(T(0), u1.area + delta_a_face2);
-                            const T u2 = detail::water(cell, u1).u;
+                            const T u2 = detail::water(cell, u1, s).u;
                             lat2 = detail::resolve_lateral(cell, u2, a_avail2, q_lat2, state_dt);
                             lat_net += 0.5 * static_cast<double>(lat2.volume);
                             lat_gross += 0.5 * std::abs(static_cast<double>(lat2.volume));
@@ -616,9 +658,9 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         }
                         const T a2 = T(0.5) * u0.area + T(0.5) * euler_area;
                         const auto upd2 = imex_stage2<true>(
-                            cell, u0, carry.q_part, carry.theta, a2, euler_area, dq2, state_dt);
+                            cell, u0, carry.q_part, carry.theta, a2, euler_area, dq2, state_dt, s);
                         const State<T> updated = upd2.state;
-                        const T rate = detail::rate(cell, detail::water(cell, upd2.h, updated));
+                        const T rate = detail::rate(cell, detail::water(cell, upd2.h, updated, s), s);
                         if (!valid_state(updated) || !std::isfinite(rate) || rate < T(0)) {
                             invalid_cells[tile] = i;
                             return;
@@ -648,13 +690,15 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     detail::Water<T> cached_water{};
                     for (auto i = begin; i < end; ++i) {
                         const auto& cell = cells[i];
-                        const auto water = i == cached_index ? cached_water : detail::water(cell, current[i]);
-                        max_rate = std::max(max_rate, detail::rate(cell, water));
+                        const auto si = sec(i);
+                        const auto water = i == cached_index ? cached_water : detail::water(cell, current[i], si);
+                        max_rate = std::max(max_rate, detail::rate(cell, water, si));
                         const Index right = input.links[i].right;
                         if (!is_port(right)) {
                             const auto& neighbor = cells[right];
-                            cached_water = detail::water(neighbor, current[right]);
-                            faces[i] = detail::reconstructed_flux(cell, water, neighbor, cached_water);
+                            const auto sr = sec(right);
+                            cached_water = detail::water(neighbor, current[right], sr);
+                            faces[i] = detail::reconstructed_flux(cell, water, neighbor, cached_water, si, sr);
                         }
                         cached_index = right;
                     }
@@ -666,7 +710,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         const auto boundary = boundaries[i];
                         const auto port = input.ports[boundary.port];
                         const auto flux = boundary_flux(cells[port.cell], current[port.cell],
-                            port, boundary, static_cast<T>(time), boundary_samples.data());
+                            port, boundary, static_cast<T>(time), boundary_samples.data(), sec(port.cell));
                         if (!is_finite_flux(flux)) {
                             invalid_ports[tile] = 1;
                         }
@@ -682,7 +726,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         const auto third = input.ports[junction.ports[2]];
                         const auto flux = junction_flux(cells[first.cell], current[first.cell], first,
                                                         cells[second.cell], current[second.cell], second,
-                                                        cells[third.cell], current[third.cell], third);
+                                                        cells[third.cell], current[third.cell], third,
+                                                        sec(first.cell), sec(second.cell), sec(third.cell));
                         if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second) ||
                             !is_finite_flux(flux.third)) {
                             invalid_ports[tile] = 1;
@@ -701,7 +746,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         const auto flux = structure_flux(
                             cells[first.cell], current[first.cell], first,
                             cells[second.cell], current[second.cell], second,
-                            st, static_cast<T>(time), boundary_samples.data());
+                            st, static_cast<T>(time), boundary_samples.data(),
+                            sec(first.cell), sec(second.cell));
                         if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
                             invalid_ports[tile] = 1;
                         }
@@ -725,21 +771,22 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
                         const auto [left, right] = cell_fluxes(i);
+                        const auto s = sec(i);
                         State<T> updated;
                         if (has_source(i)) {
                             const auto& cell = cells[i];
                             const T q_lat = cell_lateral_q(i, static_cast<T>(time));
                             auto [st, vol] = advance_inviscid_lateral(
-                                cell, current[i], left, right, q_lat, state_dt);
-                            if (cell.manning != T(0) && st.discharge != T(0) && st.area > T(0)) {
+                                cell, current[i], left, right, q_lat, state_dt, s);
+                            if (detail::has_friction(cell, s) && st.discharge != T(0) && st.area > T(0)) {
                                 st.discharge = detail::manning_discharge(
-                                    cell, st.discharge, depth(cell, st.area), state_dt);
+                                    cell, st.discharge, depth(cell, st.area, s), state_dt, s);
                             }
                             updated = st;
                             lat_net += static_cast<double>(vol);
                             lat_gross += std::abs(static_cast<double>(vol));
                         } else {
-                            updated = advance(cells[i], current[i], left, right, state_dt);
+                            updated = advance(cells[i], current[i], left, right, state_dt, s);
                         }
                         if (!valid_state(updated)) {
                             invalid_cells[tile] = i;
@@ -771,7 +818,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
             ++output.steps;
             current.swap(next);
         }
-        sample(input, cells, current, output);
+        sample(input, cells, current, output, sec);
     }
 
     for (std::size_t tile = 0; tile < tiles; ++tile) {
@@ -788,11 +835,33 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     return output;
 }
 
+template<class T>
+Result solve_dispatch(const Case& input, const Options& options, Scheme scheme,
+                      const std::vector<Cell<T>>& cells, std::vector<State<T>> current,
+                      const std::vector<Boundary<T>>& boundaries,
+                      const std::vector<BoundarySample<T>>& boundary_samples,
+                      const std::vector<LateralSource<T>>& sources,
+                      const std::vector<Structure<T>>& structures,
+                      const std::vector<CellSection<T>>& cell_sections,
+                      const std::vector<SectionTableHeader<T>>& section_tables,
+                      const std::vector<SectionBin<T>>& section_bins) {
+    if (cell_sections.empty()) {
+        return solve<T, false>(input, options, scheme, cells, std::move(current), boundaries,
+                               boundary_samples, sources, structures, cell_sections,
+                               section_tables, section_bins);
+    }
+    return solve<T, true>(input, options, scheme, cells, std::move(current), boundaries,
+                          boundary_samples, sources, structures, cell_sections,
+                          section_tables, section_bins);
+}
+
 } // namespace
 
 Result solve_cpu(const Case& input, const Options& options, Scheme scheme) {
-    return solve(input, options, scheme, input.cells, input.initial, input.boundaries,
-                 input.boundary_samples, input.sources, input.structures);
+    return solve_dispatch<double>(input, options, scheme, input.cells, input.initial,
+                                  input.boundaries, input.boundary_samples, input.sources,
+                                  input.structures, input.cell_sections, input.section_tables,
+                                  input.section_bins);
 }
 
 Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) {
@@ -894,8 +963,43 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
             }
         }
     }
-    return solve(input, options, scheme, cells, std::move(initial), boundaries, samples, sources,
-                 structures);
+    std::vector<CellSection<float>> cell_sections;
+    std::vector<SectionTableHeader<float>> section_tables;
+    std::vector<SectionBin<float>> section_bins;
+    cell_sections.reserve(input.cell_sections.size());
+    section_tables.reserve(input.section_tables.size());
+    section_bins.reserve(input.section_bins.size());
+    for (const auto& cs : input.cell_sections) {
+        cell_sections.push_back({cs.table_id, cs.reserved,
+                                 as_float(cs.n_left, "cell section n_left"),
+                                 as_float(cs.n_main, "cell section n_main"),
+                                 as_float(cs.n_right, "cell section n_right")});
+        if (cs.table_id != invalid_section) {
+            const bool any_viscous = cs.n_left > 0.0 || cs.n_main > 0.0 || cs.n_right > 0.0;
+            const auto& out = cell_sections.back();
+            if (any_viscous && !(out.n_left > 0.0f && out.n_main > 0.0f && out.n_right > 0.0f)) {
+                throw std::invalid_argument("cell section Manning value is too small for FP32");
+            }
+        }
+    }
+    for (const auto& hdr : input.section_tables) {
+        section_tables.push_back({hdr.bin_offset, hdr.bin_count,
+                                  positive_float(hdr.dh, "section table dh"),
+                                  positive_float(hdr.inv_dh, "section table inv_dh")});
+    }
+    for (const auto& bin : input.section_bins) {
+        section_bins.push_back({as_float(bin.area, "section bin area"),
+                                as_float(bin.top_width, "section bin top_width"),
+                                as_float(bin.i1_over_g, "section bin i1_over_g"),
+                                as_float(bin.a_left, "section bin a_left"),
+                                as_float(bin.a_right, "section bin a_right"),
+                                as_float(bin.k0_left, "section bin k0_left"),
+                                as_float(bin.k0_main, "section bin k0_main"),
+                                as_float(bin.k0_right, "section bin k0_right")});
+    }
+    return solve_dispatch<float>(input, options, scheme, cells, std::move(initial), boundaries,
+                                 samples, sources, structures, cell_sections, section_tables,
+                                 section_bins);
 }
 
 } // namespace venant

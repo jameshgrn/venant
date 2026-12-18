@@ -38,7 +38,7 @@ def save_network(network: Network, directory: str | Path) -> Path:
         pq.write_table(tbl, bundle_dir / f"{name}.parquet")
         row_counts[name] = int(tbl.num_rows)
 
-    for name in ("links", "sources", "source_series", "structures", "structure_series"):
+    for name in ("links", "sources", "source_series", "structures", "structure_series", "sections", "section_bins"):
         parquet_path = bundle_dir / f"{name}.parquet"
         if name in tables:
             tbl = tables[name]
@@ -101,6 +101,8 @@ def load_network(directory: str | Path) -> Network:
     source_series_path = bundle_dir / "source_series.parquet"
     structures_path = bundle_dir / "structures.parquet"
     structure_series_path = bundle_dir / "structure_series.parquet"
+    sections_path = bundle_dir / "sections.parquet"
+    section_bins_path = bundle_dir / "section_bins.parquet"
     return Network.from_tables(
         tables["cells"],
         junctions=tables["junctions"],
@@ -112,6 +114,8 @@ def load_network(directory: str | Path) -> Network:
         source_series=pq.read_table(source_series_path) if source_series_path.is_file() else None,
         structures=pq.read_table(structures_path) if structures_path.is_file() else None,
         structure_series=pq.read_table(structure_series_path) if structure_series_path.is_file() else None,
+        sections=pq.read_table(sections_path) if sections_path.is_file() else None,
+        section_bins=pq.read_table(section_bins_path) if section_bins_path.is_file() else None,
         epoch=manifest.get("epoch"),
     )
 

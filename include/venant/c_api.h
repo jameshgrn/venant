@@ -87,6 +87,38 @@ typedef struct VenantStructureGrad {
     double base;
 } VenantStructureGrad;
 
+typedef struct VenantCellSection {
+    uint32_t table_id;
+    uint32_t reserved;
+    double n_left;
+    double n_main;
+    double n_right;
+} VenantCellSection;
+
+typedef struct VenantSectionTable {
+    uint32_t bin_offset;
+    uint32_t bin_count;
+    double dh;
+    double inv_dh;
+} VenantSectionTable;
+
+typedef struct VenantSectionBin {
+    double area;
+    double top_width;
+    double i1_over_g;
+    double a_left;
+    double a_right;
+    double k0_left;
+    double k0_main;
+    double k0_right;
+} VenantSectionBin;
+
+typedef struct VenantSectionGrad {
+    double n_left;
+    double n_main;
+    double n_right;
+} VenantSectionGrad;
+
 typedef struct VenantSample {
     double stage;
     double discharge;
@@ -113,6 +145,12 @@ typedef struct VenantCaseView {
     size_t source_count;
     const VenantStructure* structures;
     size_t structure_count;
+    const VenantCellSection* cell_sections;
+    size_t cell_section_count;
+    const VenantSectionTable* section_tables;
+    size_t section_table_count;
+    const VenantSectionBin* section_bins;
+    size_t section_bin_count;
 } VenantCaseView;
 
 enum VenantBackend {
@@ -165,6 +203,13 @@ int venant_compute_cfl_lengths(size_t cell_count, VenantCell* cells,
 int venant_warm_start(const VenantCell* cells, size_t count, int from_end,
                       double stage, double q_left, double q_right, const double* q,
                       double* stages, double* far_stage, char* err_buf, size_t err_cap);
+int venant_warm_start_tabulated(const VenantCell* cells, size_t count,
+                                const VenantCellSection* cell_sections, size_t cell_section_count,
+                                const VenantSectionTable* section_tables, size_t section_table_count,
+                                const VenantSectionBin* section_bins, size_t section_bin_count,
+                                int from_end, double stage, double q_left, double q_right,
+                                const double* q, double* stages, double* far_stage,
+                                char* err_buf, size_t err_cap);
 
 // The caller owns the retained trajectory until venant_release_trajectory.
 // All output gradients use the input table order.
@@ -178,6 +223,7 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
                     const double* final_area, const double* final_discharge,
                     VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
                     double* source_bases, double* source_scales, VenantStructureGrad* structures,
+                    VenantSectionGrad* cell_sections,
                     char* err_buf, size_t err_cap);
 
 int venant_solve(const VenantCaseView* case_view,

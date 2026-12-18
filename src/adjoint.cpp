@@ -62,9 +62,16 @@ inline Var sqrt(Var a) {
 inline Var fabs(Var a) { return a.v < 0 ? -a : (a.v == 0 ? Var(0) : a); }
 } // namespace venant::ad
 
+#include "venant/tangent.hpp"
+
 namespace venant::detail {
+using std::sqrt;
+using std::fabs;
 using ad::sqrt;
 using ad::fabs;
+template<class T> VENANT_HD inline tangent::Dual<T> positive_cbrt(tangent::Dual<T> a);
+template<class T> VENANT_HD inline tangent::Dual<T> smaller(tangent::Dual<T> a, tangent::Dual<T> b);
+template<class T> VENANT_HD inline tangent::Dual<T> larger(tangent::Dual<T> a, tangent::Dual<T> b);
 }
 
 #include "venant/muscl.hpp"
@@ -140,6 +147,7 @@ struct StepWork {
     std::vector<Structure<T>> structs;
     std::vector<BoundarySample<T>> samples;
     std::vector<LateralSource<T>> sources;
+    std::vector<CellSection<T>> cell_sections;
     std::vector<T> lateral;
 
     explicit StepWork(const Trajectory& trace)
@@ -147,7 +155,19 @@ struct StepWork {
           start(cells.size()), stage(cells.size()), finish(cells.size()), carry(cells.size()),
           recon(cells.size()), primitives(second ? cells.size() : 0), faces(cells.size()),
           ports(c.ports.size()), bounds(c.boundaries.size()), structs(c.structures.size()),
-          samples(c.boundary_samples.size()), sources(c.sources.size()), lateral(cells.size()) {}
+          samples(c.boundary_samples.size()), sources(c.sources.size()),
+          cell_sections(c.cell_sections.size()), lateral(cells.size()) {}
+
+    Section<T> sec(std::size_t i) const {
+        if (cell_sections.empty()) {
+            return inactive_section<T>();
+        }
+        return make_section<T>(
+            c.section_tables.empty() ? nullptr : c.section_tables.data(),
+            c.section_bins.empty() ? nullptr : c.section_bins.data(),
+            static_cast<Index>(c.section_tables.size()),
+            cell_sections[i]);
+    }
 
     void parameters() {
         for (std::size_t i = 0; i < cells.size(); ++i) {
@@ -176,44 +196,56 @@ struct StepWork {
             sources[i] = {s.cell, 0, input<T>(s.base), T(s.amplitude), T(s.start), T(s.duration),
                           input<T>(s.scale), s.first_sample, s.sample_count};
         }
+        for (std::size_t i = 0; i < cell_sections.size(); ++i) {
+            const auto& s = c.cell_sections[i];
+            if (s.table_id != invalid_section) {
+                cell_sections[i] = {s.table_id, s.reserved, input<T>(s.n_left),
+                                    input<T>(s.n_main), input<T>(s.n_right)};
+            } else {
+                cell_sections[i] = {s.table_id, s.reserved, T(s.n_left),
+                                    T(s.n_main), T(s.n_right)};
+            }
+        }
     }
 
     void advance_stage(T time, T dt, bool correct) {
         const auto& u = correct ? stage : start;
         if (second) {
             for (std::size_t i = 0; i < u.size(); ++i) {
-                primitives[i] = detail::water(cells[i], u[i]);
+                primitives[i] = detail::water(cells[i], u[i], sec(i));
             }
             for (std::size_t i = 0; i < u.size(); ++i) {
                 const auto [l,r] = c.links[i];
                 const auto a = l & port_bit ? i : l, b = r & port_bit ? i : r;
                 recon[i] = reconstruct_water(cells[i], u[i], a != i, cells[a], u[a], b != i, cells[b], u[b],
-                                             primitives[i], primitives[a], primitives[b]);
+                                             primitives[i], primitives[a], primitives[b], sec(i));
             }
         }
         for (std::size_t i = 0; i < u.size(); ++i) {
             const auto r = c.links[i].right;
             if (!(r & port_bit))
-                faces[i] = second ? muscl_flux(recon[i].right, recon[r].left) :
-                                    interior_flux(cells[i], u[i], cells[r], u[r]);
+                faces[i] = second ? muscl_flux(recon[i].right, recon[r].left, sec(i), sec(r)) :
+                                    interior_flux(cells[i], u[i], cells[r], u[r], sec(i), sec(r));
         }
-        struct End { Cell<T> geom; State<T> state; T correction; };
+        struct End { Cell<T> geom; State<T> state; T correction; Section<T> section; };
         auto endpoint = [&](Port p) -> End {
-            if (!second) return {cells[p.cell], u[p.cell], T(0)};
+            const auto s = sec(p.cell);
+            if (!second) return {cells[p.cell], u[p.cell], T(0), s};
             const auto f = endpoint_face(p, recon[p.cell]);
-            return {face_geometry(f, cells[p.cell].manning), face_state(f), f.pressure_correction};
+            return {face_geometry(f, cells[p.cell].manning), face_state(f, s), f.pressure_correction, s};
         };
         for (const auto& b : bounds) {
             auto p = c.ports[b.port];
             auto e = endpoint(p);
-            auto f = boundary_flux(e.geom, e.state, p, b, time, samples.data());
+            auto f = boundary_flux(e.geom, e.state, p, b, time, samples.data(), e.section);
             ports[b.port] = {f.mass, f.momentum + e.correction};
         }
         for (const auto& j : c.junctions) {
             const auto [i,k,l] = j.ports;
             auto p = c.ports[i], q = c.ports[k], r = c.ports[l];
             auto a = endpoint(p), b = endpoint(q), d = endpoint(r);
-            const auto f = junction_flux(a.geom,a.state,p,b.geom,b.state,q,d.geom,d.state,r);
+            const auto f = junction_flux(a.geom, a.state, p, b.geom, b.state, q, d.geom, d.state, r,
+                                         a.section, b.section, d.section);
             ports[i] = {f.first.mass, f.first.momentum + a.correction};
             ports[k] = {f.second.mass, f.second.momentum + b.correction};
             ports[l] = {f.third.mass, f.third.momentum + d.correction};
@@ -222,7 +254,8 @@ struct StepWork {
             const auto [i, k] = s.ports;
             auto p = c.ports[i], q = c.ports[k];
             auto a = endpoint(p), b = endpoint(q);
-            const auto f = structure_flux(a.geom, a.state, p, b.geom, b.state, q, s, time, samples.data());
+            const auto f = structure_flux(a.geom, a.state, p, b.geom, b.state, q, s, time,
+                                          samples.data(), a.section, b.section);
             ports[i] = {f.first.mass, f.first.momentum + a.correction};
             ports[k] = {f.second.mass, f.second.momentum + b.correction};
         }
@@ -236,27 +269,28 @@ struct StepWork {
             const auto left = l & port_bit ? ports[l & ~port_bit] : PortFlux<T>{faces[l].mass,faces[l].right_momentum};
             const auto right = r & port_bit ? ports[r & ~port_bit] : PortFlux<T>{faces[i].mass,faces[i].left_momentum};
             const auto& cell = cells[i];
+            const auto s = sec(i);
             const T ratio = dt / cell.dx;
             T a = u[i].area + ratio * (left.mass - right.mass);
             T dq = ratio * (left.momentum - right.momentum);
             if (!sources.empty() && lateral[i] != T(0)) {
-                const auto lat = detail::resolve_lateral(cell, detail::water(cell,u[i]).u,
-                                                        detail::larger(T(0),a), lateral[i], dt);
+                const auto lat = detail::resolve_lateral(cell, detail::water(cell, u[i], s).u,
+                                                        detail::larger(T(0), a), lateral[i], dt);
                 a = lat.clamped_to_dry ? T(0) : a + lat.delta_area;
                 dq += lat.delta_discharge;
             }
             if (!second) {
                 T q = u[i].discharge + dq;
-                if (a <= area(cell,detail::dry_depth<T>())) q = T(0);
-                else if (cell.manning != T(0) && q != T(0))
-                    q = detail::manning_discharge(cell,q,depth(cell,a),dt);
-                finish[i] = {a,q};
+                if (a <= area(cell, detail::dry_depth<T>(), s)) q = T(0);
+                else if (detail::has_friction(cell, s) && q != T(0))
+                    q = detail::manning_discharge(cell, q, depth(cell, a, s), dt, s);
+                finish[i] = {a, q};
             } else if (!correct) {
-                carry[i] = imex_stage1(cell, start[i], a, dq, dt);
-                stage[i] = {a,carry[i].q1};
+                carry[i] = imex_stage1(cell, start[i], a, dq, dt, s);
+                stage[i] = {a, carry[i].q1};
             } else {
                 const auto a2 = T(0.5) * (start[i].area + a);
-                finish[i] = imex_stage2<false>(cell,start[i],carry[i].q_part,carry[i].theta,a2,a,dq,dt).state;
+                finish[i] = imex_stage2<false>(cell, start[i], carry[i].q_part, carry[i].theta, a2, a, dq, dt, s).state;
             }
         }
     }
@@ -266,6 +300,17 @@ struct StepWork {
     }
 };
 
+Section<double> case_section(const Case& c, std::size_t i) {
+    if (c.cell_sections.empty()) {
+        return inactive_section<double>();
+    }
+    return make_section<double>(
+        c.section_tables.empty() ? nullptr : c.section_tables.data(),
+        c.section_bins.empty() ? nullptr : c.section_bins.data(),
+        static_cast<Index>(c.section_tables.size()),
+        c.cell_sections[i]);
+}
+
 void inject(const Case& c, const std::vector<State<double>>& u, Adjoint& g, std::size_t frame,
             const double* stage, const double* discharge) {
     for (std::size_t k = 0; k < c.gauges.size(); ++k) {
@@ -274,6 +319,15 @@ void inject(const Case& c, const std::vector<State<double>>& u, Adjoint& g, std:
         if (discharge) g.initial[i].discharge += discharge[j];
         if (!stage || stage[j] == 0.) continue;
         const auto& cell = c.cells[i];
+        const auto s = case_section(c, i);
+        if (s.active()) {
+            const double h = depth(cell, u[i].area, s);
+            const double b = detail::table_top_width(s, h);
+            const double w = b > 0.0 ? stage[j] / b : 0.0;
+            g.cells[i].bed += stage[j];
+            g.initial[i].area += w;
+            continue;
+        }
         const double h = depth(cell,u[i].area);
         const double over = std::max(0.,h-cell.storage_depth);
         const double w = stage[j] / (cell.width + 2*(cell.side_slope*h + cell.storage_slope*over));
@@ -311,6 +365,11 @@ void accumulate(const StepWork<Var>& work, Adjoint& g) {
         g.structures[i].discharge_coeff += work.structs[i].discharge_coeff.grad();
         g.structures[i].base += work.structs[i].base.grad();
     }
+    for (std::size_t i = 0; i < work.cell_sections.size(); ++i) {
+        g.cell_sections[i].n_left += work.cell_sections[i].n_left.grad();
+        g.cell_sections[i].n_main += work.cell_sections[i].n_main.grad();
+        g.cell_sections[i].n_right += work.cell_sections[i].n_right.grad();
+    }
 }
 } // namespace
 
@@ -326,6 +385,7 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
     g.bases.resize(c.sources.size());
     g.scales.resize(c.sources.size());
     g.structures.resize(c.structures.size());
+    g.cell_sections.assign(c.cell_sections.size(), {});
     for (std::size_t i = 0; i < n; ++i)
         g.initial[i] = {area_end ? area_end[i] : 0., discharge_end ? discharge_end[i] : 0.};
 
@@ -377,14 +437,14 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
             std::size_t index = 0;
             for (std::size_t i = 0; i < n; ++i) {
                 work.start[i] = {Var::input(u[i].area),Var::input(u[i].discharge)};
-                const auto rate = cfl_rate(c.cells[i],u[i]);
+                const auto rate = cfl_rate(c.cells[i], u[i], replay.sec(i));
                 if (rate > fastest) { fastest = rate; index = i; }
             }
             const Var t = Var::input(step.time);
             Var dt(step.dt);
             if (step.sample) dt = ad::op(step.dt,t,-1);
             else if (fastest > 0 && step.dt < opts.max_step)
-                dt = Var(cfl) / cfl_rate(work.cells[index],work.start[index]);
+                dt = Var(cfl) / cfl_rate(work.cells[index], work.start[index], work.sec(index));
             work.step(t,dt);
             for (std::size_t i = 0; i < n; ++i) {
                 work.finish[i].area.seed(g.initial[i].area);

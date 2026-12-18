@@ -1156,6 +1156,8 @@ def network_from_tables(
     source_series: Any = None,
     structures: Any = None,
     structure_series: Any = None,
+    sections: Any = None,
+    section_bins: Any = None,
     epoch: Any = None,
 ) -> Network:
     """Build a validated `Network` from tabular inputs (dicts, DataFrames, Arrow, DuckDB)."""
@@ -1199,6 +1201,86 @@ def network_from_tables(
     init_col_name = "initial_stage" if has_stage else "initial_area"
     init_col = _as_float64_array(cell_cols[init_col_name], init_col_name, "cells")
 
+    section_map: dict[int, Any] = {}
+    if sections is not None or section_bins is not None:
+        if sections is None or section_bins is None:
+            raise ValueError("provide both sections and section_bins tables together")
+        from ._core import SECTION_BIN_DTYPE
+        from ._hydraulics import CrossSection
+
+        sec_cols = _extract_columns(sections, "sections")
+        _require_columns(sec_cols, ("table_id", "dh", "n_left", "n_main", "n_right"), "sections")
+        s_tids = _as_int_array(sec_cols["table_id"], "table_id", "sections")
+        s_dh = _as_float64_array(sec_cols["dh"], "dh", "sections")
+        s_nl = _as_float64_array(sec_cols["n_left"], "n_left", "sections")
+        s_nm = _as_float64_array(sec_cols["n_main"], "n_main", "sections")
+        s_nr = _as_float64_array(sec_cols["n_right"], "n_right", "sections")
+        s_bed = (
+            _as_float64_array(sec_cols["bed_m"], "bed_m", "sections") if "bed_m" in sec_cols else np.zeros(len(s_tids))
+        )
+
+        bin_cols = _extract_columns(section_bins, "section_bins")
+        _require_columns(
+            bin_cols,
+            (
+                "table_id",
+                "bin_index",
+                "area",
+                "top_width",
+                "i1_over_g",
+                "a_left",
+                "a_right",
+                "k0_left",
+                "k0_main",
+                "k0_right",
+            ),
+            "section_bins",
+        )
+        b_tids = _as_int_array(bin_cols["table_id"], "table_id", "section_bins")
+        b_idxs = _as_int_array(bin_cols["bin_index"], "bin_index", "section_bins")
+        b_area = _as_float64_array(bin_cols["area"], "area", "section_bins")
+        b_tw = _as_float64_array(bin_cols["top_width"], "top_width", "section_bins")
+        b_i1 = _as_float64_array(bin_cols["i1_over_g"], "i1_over_g", "section_bins")
+        b_al = _as_float64_array(bin_cols["a_left"], "a_left", "section_bins")
+        b_ar = _as_float64_array(bin_cols["a_right"], "a_right", "section_bins")
+        b_kl = _as_float64_array(bin_cols["k0_left"], "k0_left", "section_bins")
+        b_km = _as_float64_array(bin_cols["k0_main"], "k0_main", "section_bins")
+        b_kr = _as_float64_array(bin_cols["k0_right"], "k0_right", "section_bins")
+
+        bins_by_tid: dict[int, list[int]] = {}
+        for row_i, tid in enumerate(b_tids):
+            bins_by_tid.setdefault(int(tid), []).append(row_i)
+        for i in range(len(s_tids)):
+            tid = int(s_tids[i])
+            rows_b = bins_by_tid.get(tid, [])
+            if len(rows_b) < 2:
+                raise ValueError(f"section table_id {tid} requires at least 2 bins")
+            r_arr = np.asarray(rows_b, dtype=np.intp)
+            ord_b = np.argsort(b_idxs[r_arr], kind="stable")
+            r_sorted = r_arr[ord_b]
+            arr = np.empty(len(r_sorted), dtype=SECTION_BIN_DTYPE)
+            arr["area"] = b_area[r_sorted]
+            arr["top_width"] = b_tw[r_sorted]
+            arr["i1_over_g"] = b_i1[r_sorted]
+            arr["a_left"] = b_al[r_sorted]
+            arr["a_right"] = b_ar[r_sorted]
+            arr["k0_left"] = b_kl[r_sorted]
+            arr["k0_main"] = b_km[r_sorted]
+            arr["k0_right"] = b_kr[r_sorted]
+            section_map[tid] = CrossSection(
+                dh=float(s_dh[i]),
+                bins=arr,
+                n_left=float(s_nl[i]),
+                n_main=float(s_nm[i]),
+                n_right=float(s_nr[i]),
+                bed_m=float(s_bed[i]),
+            )
+
+    sec_id_col = _as_int_array(cell_cols["section_id"], "section_id", "cells") if "section_id" in cell_cols else None
+    nl_col = _as_float64_array(cell_cols["n_left"], "n_left", "cells") if "n_left" in cell_cols else None
+    nm_col = _as_float64_array(cell_cols["n_main"], "n_main", "cells") if "n_main" in cell_cols else None
+    nr_col = _as_float64_array(cell_cols["n_right"], "n_right", "cells") if "n_right" in cell_cols else None
+
     reach_rows: dict[str, list[int]] = {}
     if "cell_index" in cell_cols:
         cell_idx_col = _as_int_array(cell_cols["cell_index"], "cell_index", "cells")
@@ -1225,6 +1307,19 @@ def network_from_tables(
     net = cls(epoch=resolved_epoch)
     for r, idxs in reach_rows.items():
         sl = np.asarray(idxs, dtype=np.intp)
+        reach_sec = None
+        reach_nl = None
+        reach_nm = None
+        reach_nr = None
+        if sec_id_col is not None:
+            r_tids = sec_id_col[sl]
+            if np.any(r_tids >= 0):
+                if np.any(r_tids < 0):
+                    raise ValueError(f"reach {r!r} mixes tabulated and non-tabulated cells in cells table")
+                reach_sec = [section_map[int(t)] for t in r_tids]
+                reach_nl = nl_col[sl] if nl_col is not None else None
+                reach_nm = nm_col[sl] if nm_col is not None else None
+                reach_nr = nr_col[sl] if nr_col is not None else None
         net.add_reach(
             r,
             dx=dx_col[sl],
@@ -1234,6 +1329,10 @@ def network_from_tables(
             manning=manning_col[sl] if manning_col is not None else 0.0,
             storage_depth=s_depth_col[sl] if s_depth_col is not None else 0.0,
             storage_slope=s_slope_col[sl] if s_slope_col is not None else 0.0,
+            section=reach_sec,
+            n_left=reach_nl,
+            n_main=reach_nm,
+            n_right=reach_nr,
             initial_discharge=q_col[sl] if q_col is not None else 0.0,
             initial_stage=init_col[sl] if has_stage else None,
             initial_area=init_col[sl] if has_area else None,
@@ -1304,21 +1403,45 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
         init_arr = np.empty(0, dtype=np.dtype([("area", np.float64), ("discharge", np.float64)]))
         cell_index_arr = np.empty(0, dtype=np.int64)
 
-    cells_table = pa.table(
-        {
-            "reach": pa.array(reach_names, type=pa.string()),
-            "cell_index": pa.array(cell_index_arr, type=pa.int64()),
-            "dx": pa.array(cells_arr["dx"], type=pa.float64()),
-            "bed": pa.array(cells_arr["bed"], type=pa.float64()),
-            "width": pa.array(cells_arr["width"], type=pa.float64()),
-            "side_slope": pa.array(cells_arr["side_slope"], type=pa.float64()),
-            "manning": pa.array(cells_arr["manning"], type=pa.float64()),
-            "storage_depth": pa.array(cells_arr["storage_depth"], type=pa.float64()),
-            "storage_slope": pa.array(cells_arr["storage_slope"], type=pa.float64()),
-            "initial_area": pa.array(init_arr["area"], type=pa.float64()),
-            "initial_discharge": pa.array(init_arr["discharge"], type=pa.float64()),
-        }
-    )
+    cells_dict: dict[str, Any] = {
+        "reach": pa.array(reach_names, type=pa.string()),
+        "cell_index": pa.array(cell_index_arr, type=pa.int64()),
+        "dx": pa.array(cells_arr["dx"], type=pa.float64()),
+        "bed": pa.array(cells_arr["bed"], type=pa.float64()),
+        "width": pa.array(cells_arr["width"], type=pa.float64()),
+        "side_slope": pa.array(cells_arr["side_slope"], type=pa.float64()),
+        "manning": pa.array(cells_arr["manning"], type=pa.float64()),
+        "storage_depth": pa.array(cells_arr["storage_depth"], type=pa.float64()),
+        "storage_slope": pa.array(cells_arr["storage_slope"], type=pa.float64()),
+        "initial_area": pa.array(init_arr["area"], type=pa.float64()),
+        "initial_discharge": pa.array(init_arr["discharge"], type=pa.float64()),
+    }
+    has_sec_tables = bool(getattr(network, "_section_tables", None))
+    if has_sec_tables:
+        from ._core import INVALID_SECTION
+
+        sec_ids: list[np.ndarray] = []
+        sec_nl: list[np.ndarray] = []
+        sec_nm: list[np.ndarray] = []
+        sec_nr: list[np.ndarray] = []
+        for r_cells, r_cs in zip(network._cells, network._cell_sections):
+            if r_cs is not None:
+                tids = r_cs["table_id"].astype(np.int64)
+                tids = np.where(r_cs["table_id"] == np.uint32(INVALID_SECTION), -1, tids)
+                sec_ids.append(tids)
+                sec_nl.append(r_cs["n_left"])
+                sec_nm.append(r_cs["n_main"])
+                sec_nr.append(r_cs["n_right"])
+            else:
+                sec_ids.append(np.full(len(r_cells), -1, dtype=np.int64))
+                sec_nl.append(np.zeros(len(r_cells), dtype=np.float64))
+                sec_nm.append(np.zeros(len(r_cells), dtype=np.float64))
+                sec_nr.append(np.zeros(len(r_cells), dtype=np.float64))
+        cells_dict["section_id"] = pa.array(np.concatenate(sec_ids), type=pa.int64())
+        cells_dict["n_left"] = pa.array(np.concatenate(sec_nl), type=pa.float64())
+        cells_dict["n_main"] = pa.array(np.concatenate(sec_nm), type=pa.float64())
+        cells_dict["n_right"] = pa.array(np.concatenate(sec_nr), type=pa.float64())
+    cells_table = pa.table(cells_dict)
     if network.epoch is not None:
         cells_table = cells_table.replace_schema_metadata({"epoch": format_epoch_iso(network.epoch)})
 
@@ -1412,6 +1535,51 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
         "boundary_series": boundary_series_table,
         "gauges": gauges_table,
     }
+    if has_sec_tables:
+        sec_tids, sec_dh, sec_nl_t, sec_nm_t, sec_nr_t, sec_bed_t = [], [], [], [], [], []
+        b_tid, b_idx, b_area, b_tw, b_i1, b_al, b_ar, b_kl, b_km, b_kr = [], [], [], [], [], [], [], [], [], []
+        for tid, sec in enumerate(network._section_tables):
+            sec_tids.append(tid)
+            sec_dh.append(sec.dh)
+            sec_nl_t.append(sec.n_left)
+            sec_nm_t.append(sec.n_main)
+            sec_nr_t.append(sec.n_right)
+            sec_bed_t.append(sec.bed_m)
+            nb = len(sec.bins)
+            b_tid.append(np.full(nb, tid, dtype=np.int64))
+            b_idx.append(np.arange(nb, dtype=np.int64))
+            b_area.append(sec.bins["area"])
+            b_tw.append(sec.bins["top_width"])
+            b_i1.append(sec.bins["i1_over_g"])
+            b_al.append(sec.bins["a_left"])
+            b_ar.append(sec.bins["a_right"])
+            b_kl.append(sec.bins["k0_left"])
+            b_km.append(sec.bins["k0_main"])
+            b_kr.append(sec.bins["k0_right"])
+        out["sections"] = pa.table(
+            {
+                "table_id": pa.array(sec_tids, type=pa.int64()),
+                "dh": pa.array(sec_dh, type=pa.float64()),
+                "n_left": pa.array(sec_nl_t, type=pa.float64()),
+                "n_main": pa.array(sec_nm_t, type=pa.float64()),
+                "n_right": pa.array(sec_nr_t, type=pa.float64()),
+                "bed_m": pa.array(sec_bed_t, type=pa.float64()),
+            }
+        )
+        out["section_bins"] = pa.table(
+            {
+                "table_id": pa.array(np.concatenate(b_tid), type=pa.int64()),
+                "bin_index": pa.array(np.concatenate(b_idx), type=pa.int64()),
+                "area": pa.array(np.concatenate(b_area), type=pa.float64()),
+                "top_width": pa.array(np.concatenate(b_tw), type=pa.float64()),
+                "i1_over_g": pa.array(np.concatenate(b_i1), type=pa.float64()),
+                "a_left": pa.array(np.concatenate(b_al), type=pa.float64()),
+                "a_right": pa.array(np.concatenate(b_ar), type=pa.float64()),
+                "k0_left": pa.array(np.concatenate(b_kl), type=pa.float64()),
+                "k0_main": pa.array(np.concatenate(b_km), type=pa.float64()),
+                "k0_right": pa.array(np.concatenate(b_kr), type=pa.float64()),
+            }
+        )
     if network._serial_links:
         out["links"] = pa.table(
             {

@@ -12,6 +12,7 @@ enum BufferSlot : uint {
     rk_stage_slot, boundary_sample_slot,
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     source_bits_slot, source_span_slot, source_slot, structure_slot,
+    cell_section_slot, section_table_slot, section_bin_slot,
     rk_phase_slot
 };
 
@@ -26,6 +27,7 @@ struct DeviceOptions {
     uint partials;
     uint sources;
     uint structures;
+    uint section_tables;
 };
 
 struct Clock {
@@ -54,6 +56,18 @@ constant uint invalid_flux = 2;
 constant uint invalid_step = 4;
 constant uint invalid_rk_stage = 8;
 
+constant bool has_tables [[function_constant(0)]];
+
+inline Section<float> cell_sec(uint idx, uint table_count,
+                               device const CellSection<float>* cs,
+                               device const SectionTableHeader<float>* st,
+                               device const SectionBin<float>* sb) {
+    if (!has_tables || table_count == 0) {
+        return inactive_section<float>();
+    }
+    return make_section<float>(st, sb, table_count, cs[idx]);
+}
+
 inline float group_max(float value, threadgroup float* wave_max, uint lane,
                        uint wave, uint wave_width, uint group_width) {
     const float reduced = simd_max(value);
@@ -79,6 +93,9 @@ inline float checked_rate(State<float> state, float rate, device atomic_uint& er
 
 kernel void initial_cfl(device const Cell<float>* cells [[buffer(cell_slot)]],
                         device const State<float>* input [[buffer(state_in_slot)]],
+                        device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                        device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                        device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                         constant DeviceOptions& options [[buffer(options_slot)]],
                         device float* partials [[buffer(partial_slot)]],
                         device atomic_uint& errors [[buffer(error_slot)]],
@@ -92,7 +109,8 @@ kernel void initial_cfl(device const Cell<float>* cells [[buffer(cell_slot)]],
     float rate = 0.0f;
     if (gid < options.cells) {
         const auto state = input[gid];
-        rate = checked_rate(state, cfl_rate(cells[gid], state), errors);
+        const auto sec = cell_sec(gid, options.section_tables, cell_sections, section_tables, section_bins);
+        rate = checked_rate(state, cfl_rate(cells[gid], state, sec), errors);
     }
     threadgroup float wave_max[32];
     const float maximum = group_max(rate, wave_max, lane, wave, wave_width, group_width);
@@ -166,6 +184,9 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
                             device const Junction* junctions [[buffer(junction_slot)]],
                             device const Structure<float>* structures [[buffer(structure_slot)]],
                             device const State<float>* input [[buffer(state_in_slot)]],
+                            device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                            device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                            device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                             device PortFlux<float>* fluxes [[buffer(flux_slot)]],
                             constant DeviceOptions& options [[buffer(options_slot)]],
                             device const Clock& clock [[buffer(clock_slot)]],
@@ -179,8 +200,9 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
     if (gid < options.boundaries) {
         const auto boundary = boundaries[gid];
         const auto port = ports[boundary.port];
+        const auto sec = cell_sec(port.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const auto flux = boundary_flux(cells[port.cell], input[port.cell], port,
-                                        boundary, clock.forcing_time, samples);
+                                        boundary, clock.forcing_time, samples, sec);
         if (!finite_flux(flux)) {
             atomic_fetch_or_explicit(&errors, invalid_flux, memory_order_relaxed);
         }
@@ -195,9 +217,13 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
         const auto first = ports[junction.ports[0]];
         const auto second = ports[junction.ports[1]];
         const auto third = ports[junction.ports[2]];
+        const auto s1 = cell_sec(first.cell, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto s2 = cell_sec(second.cell, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto s3 = cell_sec(third.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const auto flux = junction_flux(cells[first.cell], input[first.cell], first,
                                         cells[second.cell], input[second.cell], second,
-                                        cells[third.cell], input[third.cell], third);
+                                        cells[third.cell], input[third.cell], third,
+                                        s1, s2, s3);
         if (!finite_flux(flux.first) || !finite_flux(flux.second) || !finite_flux(flux.third)) {
             atomic_fetch_or_explicit(&errors, invalid_flux, memory_order_relaxed);
         }
@@ -208,9 +234,11 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
         const auto st = structures[gid - options.boundaries - options.junctions];
         const auto first = ports[st.ports[0]];
         const auto second = ports[st.ports[1]];
+        const auto s1 = cell_sec(first.cell, options.section_tables, cell_sections, section_tables, section_bins);
+        const auto s2 = cell_sec(second.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const auto flux = structure_flux(cells[first.cell], input[first.cell], first,
                                          cells[second.cell], input[second.cell], second,
-                                         st, clock.forcing_time, samples);
+                                         st, clock.forcing_time, samples, s1, s2);
         if (!finite_flux(flux.first) || !finite_flux(flux.second)) {
             atomic_fetch_or_explicit(&errors, invalid_flux, memory_order_relaxed);
         }
@@ -220,27 +248,37 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
 }
 
 inline PortFlux<float> left_face(uint left, Cell<float> cell, venant::detail::Water<float> water,
-                                device const Cell<float>* cells, device const State<float>* input,
-                                device const PortFlux<float>* fluxes) {
+                                 Section<float> sec, uint section_table_count,
+                                 device const Cell<float>* cells, device const State<float>* input,
+                                 device const PortFlux<float>* fluxes,
+                                 device const CellSection<float>* cell_sections,
+                                 device const SectionTableHeader<float>* section_tables,
+                                 device const SectionBin<float>* section_bins) {
     if (left & port_bit) {
         return fluxes[left & ~port_bit];
     }
     const auto section = cells[left];
-    const auto neighbor = venant::detail::water(section, input[left]);
-    const auto face = venant::detail::reconstructed_flux(section, neighbor, cell, water);
+    const auto left_sec = cell_sec(left, section_table_count, cell_sections, section_tables, section_bins);
+    const auto neighbor = venant::detail::water(section, input[left], left_sec);
+    const auto face = venant::detail::reconstructed_flux(section, neighbor, cell, water, left_sec, sec);
     return {face.mass, face.right_momentum};
 }
 
 inline InterfaceFlux<float> right_face(uint right, Cell<float> cell, venant::detail::Water<float> water,
+                                       Section<float> sec, uint section_table_count,
                                        device const Cell<float>* cells, device const State<float>* input,
-                                       device const PortFlux<float>* fluxes) {
+                                       device const PortFlux<float>* fluxes,
+                                       device const CellSection<float>* cell_sections,
+                                       device const SectionTableHeader<float>* section_tables,
+                                       device const SectionBin<float>* section_bins) {
     if (right & port_bit) {
         const auto flux = fluxes[right & ~port_bit];
         return {flux.mass, flux.momentum, 0.0f};
     }
     const auto section = cells[right];
-    const auto neighbor = venant::detail::water(section, input[right]);
-    return venant::detail::reconstructed_flux(cell, water, section, neighbor);
+    const auto right_sec = cell_sec(right, section_table_count, cell_sections, section_tables, section_bins);
+    const auto neighbor = venant::detail::water(section, input[right], right_sec);
+    return venant::detail::reconstructed_flux(cell, water, section, neighbor, sec, right_sec);
 }
 
 inline bool has_cell_source(uint cell_index, uint source_count, device const uint* source_bits) {
@@ -266,18 +304,18 @@ inline float cell_lateral_q(uint cell_index, float time, uint source_count,
 template<bool KeepDepth>
 inline venant::detail::UpdatedCell<float> advance_compensated(
     Cell<float> cell, State<float> state, thread float& area_err,
-    PortFlux<float> left, PortFlux<float> right, float dt) {
+    PortFlux<float> left, PortFlux<float> right, float dt, Section<float> sec) {
     const float ratio = dt / cell.dx;
     float a = state.area;
     accumulate(ratio * (left.mass - right.mass), a, area_err);
     float q = state.discharge + ratio * (left.momentum - right.momentum);
-    if (a >= 0.0f && a <= area(cell, venant::detail::dry_depth<float>())) {
-        return {{a, 0.0f}, KeepDepth ? depth(cell, a) : 0.0f};
+    if (a >= 0.0f && a <= area(cell, venant::detail::dry_depth<float>(), sec)) {
+        return {{a, 0.0f}, KeepDepth ? depth(cell, a, sec) : 0.0f};
     }
-    const bool has_drag = cell.manning != 0.0f && q != 0.0f && a > 0.0f;
-    const float h = KeepDepth || has_drag ? depth(cell, a) : 0.0f;
+    const bool has_drag = venant::detail::has_friction(cell, sec) && q != 0.0f && a > 0.0f;
+    const float h = KeepDepth || has_drag ? depth(cell, a, sec) : 0.0f;
     if (has_drag) {
-        q = venant::detail::manning_discharge(cell, q, h, dt);
+        q = venant::detail::manning_discharge(cell, q, h, dt, sec);
     }
     return {{a, q}, h};
 }
@@ -286,7 +324,7 @@ template<bool KeepDepth>
 inline venant::detail::UpdatedCell<float> advance_compensated_lateral(
     Cell<float> cell, State<float> state, float u_streamwise, thread float& area_err,
     PortFlux<float> left, PortFlux<float> right, float q_lat, float dt,
-    thread venant::detail::LateralIncrement<float>& lat_out) {
+    thread venant::detail::LateralIncrement<float>& lat_out, Section<float> sec) {
     const float ratio = dt / cell.dx;
     const float delta_a_face = ratio * (left.mass - right.mass);
     const float true_start_a = max(0.0f, state.area - area_err);
@@ -301,42 +339,47 @@ inline venant::detail::UpdatedCell<float> advance_compensated_lateral(
         accumulate(lat_out.delta_area, a, area_err);
     }
     float q = state.discharge + ratio * (left.momentum - right.momentum) + lat_out.delta_discharge;
-    if (a >= 0.0f && a <= area(cell, venant::detail::dry_depth<float>())) {
-        return {{a, 0.0f}, KeepDepth ? depth(cell, a) : 0.0f};
+    if (a >= 0.0f && a <= area(cell, venant::detail::dry_depth<float>(), sec)) {
+        return {{a, 0.0f}, KeepDepth ? depth(cell, a, sec) : 0.0f};
     }
-    const bool has_drag = cell.manning != 0.0f && q != 0.0f && a > 0.0f;
-    const float h = KeepDepth || has_drag ? depth(cell, a) : 0.0f;
+    const bool has_drag = venant::detail::has_friction(cell, sec) && q != 0.0f && a > 0.0f;
+    const float h = KeepDepth || has_drag ? depth(cell, a, sec) : 0.0f;
     if (has_drag) {
-        q = venant::detail::manning_discharge(cell, q, h, dt);
+        q = venant::detail::manning_discharge(cell, q, h, dt, sec);
     }
     return {{a, q}, h};
 }
 
-inline State<float> step_cell(uint index, Cell<float> cell, float dt, float forcing_time,
-                              uint source_count, device const Cell<float>* cells,
+inline State<float> step_cell(uint index, Cell<float> cell, Section<float> sec, float dt, float forcing_time,
+                              uint source_count, uint section_table_count, device const Cell<float>* cells,
                               device const Links* links, device const State<float>* input,
                               device const float* area_err_in, device const PortFlux<float>* fluxes,
                               device const uint* source_bits, device const SourceSpan* source_spans,
                               device const LateralSource<float>* sources,
-                              device const BoundarySample<float>* samples) {
+                              device const BoundarySample<float>* samples,
+                              device const CellSection<float>* cell_sections,
+                              device const SectionTableHeader<float>* section_tables,
+                              device const SectionBin<float>* section_bins) {
     const auto state = input[index];
-    const auto water = venant::detail::water(cell, state);
+    const auto water = venant::detail::water(cell, state, sec);
     const auto link = links[index];
-    const auto left = left_face(link.left, cell, water, cells, input, fluxes);
-    const auto right = right_face(link.right, cell, water, cells, input, fluxes);
+    const auto left = left_face(link.left, cell, water, sec, section_table_count, cells, input, fluxes,
+                                cell_sections, section_tables, section_bins);
+    const auto right = right_face(link.right, cell, water, sec, section_table_count, cells, input, fluxes,
+                                  cell_sections, section_tables, section_bins);
     float err = area_err_in[index];
     if (source_count != 0 && has_cell_source(index, source_count, source_bits)) {
         const float q_lat = cell_lateral_q(index, forcing_time, source_count,
                                            source_bits, source_spans, sources, samples);
         venant::detail::LateralIncrement<float> lat{};
         return advance_compensated_lateral<false>(
-            cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat).state;
+            cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat, sec).state;
     }
-    return advance_compensated<false>(cell, state, err, left, {right.mass, right.left_momentum}, dt).state;
+    return advance_compensated<false>(cell, state, err, left, {right.mass, right.left_momentum}, dt, sec).state;
 }
 
-inline float2 hydrograph_sample(Cell<float> cell, State<float> state) {
-    return {cell.bed + depth(cell, state.area), state.discharge};
+inline float2 hydrograph_sample(Cell<float> cell, State<float> state, Section<float> sec) {
+    return {cell.bed + depth(cell, state.area, sec), state.discharge};
 }
 
 kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
@@ -346,6 +389,9 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                          device const float* area_err_in [[buffer(area_err_in_slot)]],
                          device float* area_err_out [[buffer(area_err_out_slot)]],
                          device const PortFlux<float>* fluxes [[buffer(flux_slot)]],
+                         device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                         device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                         device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                          constant DeviceOptions& options [[buffer(options_slot)]],
                          device const Clock& clock [[buffer(clock_slot)]],
                          device float* partials [[buffer(partial_slot)]],
@@ -375,14 +421,17 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
     Cell<float> cell{};
     State<float> state{};
     Links link{};
+    Section<float> sec = inactive_section<float>();
     venant::detail::Water<float> water{};
     InterfaceFlux<float> right{};
     if (valid_cell) {
         cell = cells[cell_index];
         state = input[cell_index];
         link = links[cell_index];
-        water = venant::detail::water(cell, state);
-        right = right_face(link.right, cell, water, cells, input, fluxes);
+        sec = cell_sec(cell_index, options.section_tables, cell_sections, section_tables, section_bins);
+        water = venant::detail::water(cell, state, sec);
+        right = right_face(link.right, cell, water, sec, options.section_tables, cells, input, fluxes,
+                           cell_sections, section_tables, section_bins);
     }
     const float2 preceding = simd_shuffle_up(float2(right.mass, right.right_momentum), 1);
 
@@ -392,7 +441,8 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
         // right face belongs to this cell. Other links follow the index table.
         const auto left = cell_index > 0 && link.left == cell_index - 1
                               ? PortFlux<float>{preceding.x, preceding.y}
-                              : left_face(link.left, cell, water, cells, input, fluxes);
+                              : left_face(link.left, cell, water, sec, options.section_tables, cells, input, fluxes,
+                                          cell_sections, section_tables, section_bins);
         float err = area_err_in[cell_index];
         venant::detail::UpdatedCell<float> update;
         if (options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits)) {
@@ -400,7 +450,7 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                                                source_bits, source_spans, sources, boundary_samples);
             venant::detail::LateralIncrement<float> lat{};
             update = advance_compensated_lateral<true>(
-                cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat);
+                cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat, sec);
             const auto span = source_spans[cell_index];
             const uint vol_idx = options.boundaries + span.volume_slot;
             auto vol = volumes[vol_idx];
@@ -409,10 +459,10 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
             volumes[vol_idx] = vol;
         } else {
             update = advance_compensated<true>(cell, state, err, left,
-                                               {right.mass, right.left_momentum}, dt);
+                                               {right.mass, right.left_momentum}, dt, sec);
         }
         const auto next = update.state;
-        rate = checked_rate(next, venant::detail::rate(cell, venant::detail::water(cell, update.h, next)), errors);
+        rate = checked_rate(next, venant::detail::rate(cell, venant::detail::water(cell, update.h, next, sec), sec), errors);
         output[cell_index] = next;
         area_err_out[cell_index] = err;
         if (clock.write_sample) {
@@ -421,12 +471,17 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
             for (ulong j = cell_index; j < options.gauges; j += options.cells) {
                 const uint gauge = gauges[j];
                 const auto section = cells[gauge];
+                const auto gauge_sec = gauge == cell_index
+                                           ? sec
+                                           : cell_sec(gauge, options.section_tables, cell_sections, section_tables, section_bins);
                 const auto gauge_state = gauge == cell_index
                                              ? next
-                                             : step_cell(gauge, section, dt, clock.forcing_time, options.sources,
+                                             : step_cell(gauge, section, gauge_sec, dt, clock.forcing_time,
+                                                         options.sources, options.section_tables,
                                                          cells, links, input, area_err_in, fluxes,
-                                                         source_bits, source_spans, sources, boundary_samples);
-                samples[clock.interval * options.gauges + j] = hydrograph_sample(section, gauge_state);
+                                                         source_bits, source_spans, sources, boundary_samples,
+                                                         cell_sections, section_tables, section_bins);
+                samples[clock.interval * options.gauges + j] = hydrograph_sample(section, gauge_state, gauge_sec);
             }
         }
     }
@@ -439,13 +494,17 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
 
 kernel void initial_samples(device const Cell<float>* cells [[buffer(cell_slot)]],
                             device const State<float>* input [[buffer(state_in_slot)]],
+                            device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                            device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                            device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                             constant DeviceOptions& options [[buffer(options_slot)]],
                             device const uint* gauges [[buffer(gauge_slot)]],
                             device float2* samples [[buffer(sample_slot)]],
                             uint gid [[thread_position_in_grid]]) {
     if (gid < options.gauges) {
         const auto cell = gauges[gid];
-        samples[gid] = hydrograph_sample(cells[cell], input[cell]);
+        const auto sec = cell_sec(cell, options.section_tables, cell_sections, section_tables, section_bins);
+        samples[gid] = hydrograph_sample(cells[cell], input[cell], sec);
     }
 }
 
@@ -491,8 +550,10 @@ kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
               device reverse::Event<float>* time_bar [[buffer(7)]], \
               device const BoundarySample<float>* rating_samples [[buffer(8)]], \
               device reverse::StructNode<float>* structs [[buffer(9)]], \
+              device const SectionTableHeader<float>* section_tables [[buffer(11)]], \
+              device const SectionBin<float>* section_bins [[buffer(12)]], \
               uint i [[thread_position_in_grid]]) { \
-    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar,rating_samples,structs}; \
+    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar,rating_samples,structs,section_tables,section_bins}; \
     BODY \
 }
 
