@@ -75,7 +75,7 @@ static_assert(sizeof(SectionBin<float>) == 32);
 static_assert(sizeof(Links) == 8 && sizeof(Port) == 8 && sizeof(Junction) == 12);
 static_assert(sizeof(Boundary<float>) == 32 && sizeof(BoundarySample<float>) == 8);
 static_assert(sizeof(LateralSource<float>) == 36 && sizeof(SourceSpan) == 12);
-static_assert(sizeof(Structure<float>) == 52);
+static_assert(sizeof(Structure<float>) == 88);
 static_assert(sizeof(PortFlux<float>) == 8);
 static_assert(sizeof(DeviceOptions) == 44 && sizeof(Clock) == 24);
 static_assert(sizeof(Interval) == 8 && sizeof(Volume) == 16 && sizeof(DeviceSample) == 8);
@@ -536,13 +536,22 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         for (std::size_t i = 0; i < input.structures.size(); ++i) {
             const auto& st = input.structures[i];
             structures[i] = {{st.ports[0], st.ports[1]}, st.kind, st.first_sample, st.sample_count,
-                             st.reserved, as_float(st.crest), positive_float(st.width),
+                             st.sensor_cell, st.rtc_first_sample, st.rtc_sample_count, st.flags,
+                             st.group_count, as_float(st.crest), positive_float(st.width),
                              positive_float(st.discharge_coeff), as_float(st.base),
-                             as_float(st.amplitude), as_float(st.start), as_float(st.duration)};
+                             as_float(st.amplitude), as_float(st.start), as_float(st.duration),
+                             as_float(st.aux0), as_float(st.aux1), as_float(st.aux2),
+                             as_float(st.aux3), as_float(st.aux4)};
             for (Index j = 1; j < st.sample_count; ++j) {
                 const Index index = st.first_sample + j;
                 if (!(boundary_samples[index].time > boundary_samples[index - 1].time)) {
                     throw std::invalid_argument("structure opening series times are indistinguishable in Metal FP32");
+                }
+            }
+            for (Index j = 1; j < st.rtc_sample_count; ++j) {
+                const Index index = st.rtc_first_sample + j;
+                if (!(boundary_samples[index].time > boundary_samples[index - 1].time)) {
+                    throw std::invalid_argument("structure RTC sensor stages are indistinguishable in Metal FP32");
                 }
             }
         }
@@ -782,7 +791,7 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
             pipeline(device,library,@"va_prepare"), pipeline(device,library,@"va_evolve"),
             pipeline(device,library,@"va_inject"), pipeline(device,library,@"va_update"),
             pipeline(device,library,@"va_faces"), pipeline(device,library,@"va_recon"),
-            pipeline(device,library,@"va_time")};
+            pipeline(device,library,@"va_rtc"), pipeline(device,library,@"va_time")};
         auto nodes = upload(device,r.nodes,@"Pullback nodes");
         auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+1),@"Replay");
         auto loads = upload(device,r.loads,@"Forcing");

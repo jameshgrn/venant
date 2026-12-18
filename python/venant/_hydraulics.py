@@ -13,8 +13,10 @@ from scipy.optimize import brentq, least_squares
 from ._core import (
     _ERR_BUF_CAP,
     BOUNDARY_SAMPLE_DTYPE,
+    BRIDGE_STRUCTURE,
     CELL_DTYPE,
     CELL_SECTION_DTYPE,
+    CULVERT_STRUCTURE,
     DISCHARGE_BOUNDARY,
     DRY_DEPTH,
     GATE_STRUCTURE,
@@ -22,16 +24,20 @@ from ._core import (
     INVALID_SECTION,
     LEFT_END,
     NORMAL_BOUNDARY,
+    PUMP_STRUCTURE,
     RATING_BOUNDARY,
     RIGHT_END,
     SECTION_BIN_DTYPE,
     SECTION_TABLE_DTYPE,
     STAGE_BOUNDARY,
+    STRUCTURE_FLAG_CIRCULAR,
     TIDE_GATE_STRUCTURE,
     WALL_BOUNDARY,
+    WEIR_STRUCTURE,
     _check_status,
     _data_ptr,
     _get_library,
+    depth_from_total_area,
     section_area_from_depth,
     section_depth_from_area,
     section_hydraulics_from_depth,
@@ -757,23 +763,19 @@ def _smoothstep01(x: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _structure_discharge(
-    kind: int,
-    crest: float,
-    width: float,
-    cd: float,
-    opening: float,
-    za: float,
-    zb: float,
-) -> float:
-    h1 = max(0.0, za - crest)
-    h2 = max(0.0, zb - crest)
+def _ssqrt_reg(dx: float, eps: float) -> float:
+    return dx / float(np.sqrt(np.sqrt(dx * dx + eps * eps)))
+
+
+def _soft_min_pos(a: float, b: float) -> float:
+    eps = 0.02 * max(max(a, b), 1e-4)
+    d = a - b
+    return max(0.0, 0.5 * (a + b - float(np.sqrt(d * d + eps * eps))))
+
+
+def _villemonte_weir(h1: float, h2: float, width: float, cd: float) -> float:
     hu = max(h1, h2)
     if hu <= DRY_DEPTH:
-        return 0.0
-    if kind == GATE_STRUCTURE and opening <= DRY_DEPTH:
-        return 0.0
-    if kind == TIDE_GATE_STRUCTURE and za <= zb:
         return 0.0
     sqrt2g = float(np.sqrt(2.0 * GRAVITY))
     h1_32 = h1 * float(np.sqrt(h1))
@@ -785,63 +787,267 @@ def _structure_discharge(
     r16 = float(np.sqrt(r8))
     r32 = float(np.sqrt(r16))
     sub_factor = 1.00003125 * u_s / (r8 * r32)
-    q_weir = (2.0 / 3.0) * cd * sqrt2g * width * hu_32 * sub_factor
-    use_orifice = kind == GATE_STRUCTURE or (kind == TIDE_GATE_STRUCTURE and opening > DRY_DEPTH)
-    if use_orifice and hu > opening:
-        w_orif = _smoothstep01((hu / opening - 1.0) * 4.0)
-        dh_signed = (h1 - h2 * _smoothstep01(h2 / opening)) if h1 >= h2 else -(h2 - h1 * _smoothstep01(h1 / opening))
+    return (2.0 / 3.0) * cd * sqrt2g * width * hu_32 * sub_factor
+
+
+def _circular_barrel_section(diam: float, depth: float) -> tuple[float, float]:
+    pi = float(np.pi)
+    u = min(max(depth / diam, 0.0), 1.0)
+    x = 2.0 * u - 1.0
+    ax = abs(x)
+    one_m_ax = max(1e-12, 1.0 - ax)
+    s_quad = float(np.sqrt(max(1e-12, 1.0 - x * x)))
+    as_approx = 1.5707963267948966 - float(np.sqrt(one_m_ax)) * (
+        1.5707963267948966 - 0.2121144 * ax + 0.0742610 * ax * ax - 0.0187293 * ax * ax * ax
+    )
+    sign_x = 1.0 if x >= 0.0 else -1.0
+    theta = min(2.0 * pi, max(0.0, pi + 2.0 * sign_x * as_approx))
+    a_frac = min(1.0, max(0.0, (theta + 2.0 * x * s_quad) / (2.0 * pi)))
+    p_frac = theta / (2.0 * pi)
+    return 0.25 * pi * diam * diam * a_frac, pi * diam * p_frac
+
+
+def _eval_piecewise_clamped(x: float, xs: np.ndarray, ys: np.ndarray) -> float:
+    return float(np.interp(x, xs, ys))
+
+
+@dataclass(frozen=True, slots=True)
+class _WarmStructureMember:
+    kind: int
+    flags: int
+    crest: float
+    width: float
+    cd: float
+    control_t0: float
+    aux0: float
+    aux1: float
+    aux2: float
+    aux3: float
+    aux4: float
+    curve_x: np.ndarray | None
+    curve_y: np.ndarray | None
+    rtc_x: np.ndarray | None
+    rtc_y: np.ndarray | None
+    sensor_mode: int  # 0 = fixed/remote, 1 = port_a (za), 2 = port_b (zb)
+
+
+@dataclass(frozen=True, slots=True)
+class _WarmStructureGroup:
+    name: str
+    members: tuple[_WarmStructureMember, ...]
+
+
+def _structure_member_discharge(m: _WarmStructureMember, za: float, zb: float) -> float:
+    if m.rtc_x is not None and m.rtc_y is not None:
+        if m.sensor_mode == 1:
+            ctrl = _eval_piecewise_clamped(za, m.rtc_x, m.rtc_y)
+        elif m.sensor_mode == 2:
+            ctrl = _eval_piecewise_clamped(zb, m.rtc_x, m.rtc_y)
+        else:
+            ctrl = m.control_t0
+    else:
+        ctrl = m.control_t0
+
+    sqrt2g = float(np.sqrt(2.0 * GRAVITY))
+    if m.kind in (WEIR_STRUCTURE, GATE_STRUCTURE, TIDE_GATE_STRUCTURE):
+        opening = max(0.0, ctrl)
+        h1 = max(0.0, za - m.crest)
+        h2 = max(0.0, zb - m.crest)
+        hu = max(h1, h2)
+        if hu <= DRY_DEPTH:
+            return 0.0
+        if m.kind == GATE_STRUCTURE and opening <= DRY_DEPTH:
+            return 0.0
+        if m.kind == TIDE_GATE_STRUCTURE and za <= zb:
+            return 0.0
+        q_weir = _villemonte_weir(h1, h2, m.width, m.cd)
+        use_orifice = m.kind == GATE_STRUCTURE or (m.kind == TIDE_GATE_STRUCTURE and opening > DRY_DEPTH)
+        if use_orifice and hu > opening:
+            w_orif = _smoothstep01((hu / opening - 1.0) * 4.0)
+            dh_signed = (
+                (h1 - h2 * _smoothstep01(h2 / opening)) if h1 >= h2 else -(h2 - h1 * _smoothstep01(h1 / opening))
+            )
+            eps_h = 0.01 * max(hu, 0.05)
+            q_orif = m.cd * m.width * opening * sqrt2g * _ssqrt_reg(dh_signed, eps_h)
+            return (1.0 - w_orif) * q_weir + w_orif * q_orif
+        return q_weir
+
+    if m.kind == CULVERT_STRUCTURE:
+        inv_a = m.crest
+        inv_b = m.aux4
+        span = m.width
+        height = max(DRY_DEPTH, ctrl)
+        length = m.aux0
+        manning = m.aux1
+        barrels = m.aux2
+        k_loss = m.aux3
+        circular = (m.flags & STRUCTURE_FLAG_CIRCULAR) != 0
+        z_sill = max(inv_a, inv_b)
+        h1 = max(0.0, za - z_sill)
+        h2 = max(0.0, zb - z_sill)
+        hu = max(h1, h2)
+        if hu <= DRY_DEPTH or barrels <= 0.0 or span <= 0.0:
+            return 0.0
+        pi = float(np.pi)
+        a_full = 0.25 * pi * span * span if circular else span * height
+        p_full = pi * span if circular else 2.0 * (span + height)
+        w_eff = a_full / height
         eps_h = 0.01 * max(hu, 0.05)
-        dh_reg = dh_signed / float(np.sqrt(np.sqrt(dh_signed * dh_signed + eps_h * eps_h)))
-        q_orif = cd * width * opening * sqrt2g * dh_reg
-        return (1.0 - w_orif) * q_weir + w_orif * q_orif
-    return q_weir
+        q_weir = _villemonte_weir(h1, h2, w_eff, m.cd)
+        q_in = q_weir
+        if hu > height:
+            w_orif = _smoothstep01((hu / height - 1.0) * 4.0)
+            dh_in = (h1 - h2 * _smoothstep01(h2 / height)) if h1 >= h2 else -(h2 - h1 * _smoothstep01(h1 / height))
+            q_orif = m.cd * a_full * sqrt2g * _ssqrt_reg(dh_in, eps_h)
+            q_in = (1.0 - w_orif) * q_weir + w_orif * q_orif
+        hb1 = min(max(0.0, za - inv_a), height)
+        hb2 = min(max(0.0, zb - inv_b), height)
+        y_avg = max(0.5 * min(hu, height), 0.5 * (hb1 + hb2))
+        y_b = min(height, max(1e-3 * height, y_avg))
+        if circular:
+            ab_raw, pb_raw = _circular_barrel_section(span, y_b)
+            a_b = max(1e-6 * a_full, ab_raw)
+            p_b = max(1e-4 * p_full, pb_raw)
+        else:
+            a_b = span * y_b
+            w_full = _smoothstep01((hu / height - 0.85) * 6.6666667)
+            p_b = (span + 2.0 * y_b) * (1.0 - w_full) + p_full * w_full
+        rh = a_b / p_b
+        r_loss = k_loss / (2.0 * GRAVITY * a_b * a_b)
+        r_fric = (
+            (manning * manning * length) / (a_b * a_b * (rh ** (4.0 / 3.0)))
+            if (manning > 0.0 and length > 0.0)
+            else 0.0
+        )
+        r_tot = max(1e-12, r_loss + r_fric)
+        dz = (za - max(zb, inv_b)) if za >= zb else -(zb - max(za, inv_a))
+        q_out = _ssqrt_reg(dz, eps_h) / float(np.sqrt(r_tot))
+        q_one = q_out
+        if q_in * q_out > 0.0:
+            q_one = (1.0 if q_out >= 0.0 else -1.0) * _soft_min_pos(abs(q_in), abs(q_out))
+        return barrels * q_one
+
+    if m.kind == BRIDGE_STRUCTURE:
+        z_bed = m.crest
+        b_open = m.width
+        cd_open = m.cd
+        z_low = ctrl
+        z_deck = m.aux0
+        b_deck = m.aux1
+        cd_deck = m.aux2
+        k_pier = m.aux3
+        h_open = z_low - z_bed
+        h1 = max(0.0, za - z_bed)
+        h2 = max(0.0, zb - z_bed)
+        hu = max(h1, h2)
+        q_under = 0.0
+        if hu > DRY_DEPTH and h_open > DRY_DEPTH:
+            eps_h = 0.01 * max(hu, 0.05)
+            h_avg = min(0.5 * (h1 + h2), h_open)
+            q_free = (cd_open / float(np.sqrt(1.0 + k_pier))) * b_open * h_avg * sqrt2g * _ssqrt_reg(za - zb, eps_h)
+            q_under = q_free
+            if hu > h_open:
+                w_p = _smoothstep01((hu / h_open - 1.0) * 4.0)
+                dh_p = (h1 - h2 * _smoothstep01(h2 / h_open)) if h1 >= h2 else -(h2 - h1 * _smoothstep01(h1 / h_open))
+                q_press = cd_open * b_open * h_open * sqrt2g * _ssqrt_reg(dh_p, eps_h)
+                q_under = (1.0 - w_p) * q_free + w_p * q_press
+        q_over = (
+            _villemonte_weir(max(0.0, za - z_deck), max(0.0, zb - z_deck), b_deck, cd_deck) if b_deck > 0.0 else 0.0
+        )
+        return q_under + q_over
+
+    if m.kind == PUMP_STRUCTURE:
+        speed = max(0.0, ctrl)
+        h_sub = za - m.crest
+        if h_sub <= DRY_DEPTH or speed <= 0.0:
+            return 0.0
+        intake_factor = _smoothstep01(h_sub / max(1e-3, m.aux0))
+        lift_head = zb - za
+        if m.curve_x is not None and m.curve_y is not None:
+            q_curve = max(0.0, _eval_piecewise_clamped(lift_head, m.curve_x, m.curve_y))
+        elif m.aux1 > 0.0:
+            ramp = max(0.05 * m.aux1, 0.05)
+            q_curve = m.width * _smoothstep01((m.aux1 - lift_head) / ramp)
+        else:
+            q_curve = m.width
+        return speed * m.cd * intake_factor * q_curve
+
+    return 0.0
+
+
+def _structure_group_discharge(grp: _WarmStructureGroup, za: float, zb: float) -> float:
+    return sum(_structure_member_discharge(m, za, zb) for m in grp.members)
+
+
+def _group_sill_floor(grp: _WarmStructureGroup) -> float:
+    sills: list[float] = []
+    for m in grp.members:
+        if m.kind == CULVERT_STRUCTURE:
+            sills.append(max(m.crest, m.aux4))
+        else:
+            sills.append(m.crest)
+    return min(sills)
 
 
 def _invert_structure_head(
-    kind: int,
-    name: str,
-    crest: float,
-    width: float,
-    cd: float,
-    opening: float,
+    grp: _WarmStructureGroup,
     z_known: float,
     from_end: int,
     q_ab: float,
 ) -> float:
-    if abs(q_ab) <= 1e-12:
+    sill = _group_sill_floor(grp)
+    has_pump = any(m.kind == PUMP_STRUCTURE for m in grp.members)
+    if abs(q_ab) <= 1e-12 and not has_pump:
         return z_known
-    if kind == TIDE_GATE_STRUCTURE and q_ab < -1e-12:
-        raise ValueError(f"warm_start tide gate {name!r} blocks reverse steady flow ({q_ab:.3g} m^3/s)")
-    if kind == GATE_STRUCTURE and opening <= DRY_DEPTH:
-        raise ValueError(f"warm_start closed gate {name!r} cannot convey steady flow ({q_ab:.3g} m^3/s)")
 
     if from_end == RIGHT_END:
         zb = z_known
-        if q_ab > 0.0:
-            lo = max(crest, zb)
-            hi = lo + 1.0
-            while _structure_discharge(kind, crest, width, cd, opening, hi, zb) < q_ab:
+        if q_ab >= 0.0:
+            lo = sill if has_pump else max(sill, zb)
+            if _structure_group_discharge(grp, lo, zb) >= q_ab - 1e-9 * max(1.0, abs(q_ab)):
+                if abs(_structure_group_discharge(grp, lo, zb) - q_ab) <= 1e-9 * max(1.0, abs(q_ab)):
+                    return lo
+                if has_pump:
+                    # Drop below sill until intake shuts off.
+                    lo_p = min(sill, zb) - 1.0
+                    while _structure_group_discharge(grp, lo_p, zb) > q_ab and (sill - lo_p) < 1e4:
+                        lo_p -= max(1.0, sill - lo_p)
+                    hi = max(sill, zb) + 1.0
+                    if _structure_group_discharge(grp, lo_p, zb) <= q_ab <= _structure_group_discharge(grp, hi, zb):
+                        return float(
+                            brentq(
+                                lambda za: _structure_group_discharge(grp, za, zb) - q_ab,
+                                lo_p,
+                                hi,
+                                xtol=1e-12,
+                                rtol=1e-12,
+                            )
+                        )
+            hi = max(lo, zb) + 1.0
+            while _structure_group_discharge(grp, hi, zb) < q_ab:
                 hi += hi - lo
                 if hi - lo > 1e6:
-                    raise ValueError(f"warm_start failed to bracket headwater at structure {name!r}")
+                    raise ValueError(f"warm_start failed to bracket headwater at structure {grp.name!r}")
             return float(
                 brentq(
-                    lambda za: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
+                    lambda za: _structure_group_discharge(grp, za, zb) - q_ab,
                     lo,
                     hi,
                     xtol=1e-12,
                     rtol=1e-12,
                 )
             )
-        q_min = _structure_discharge(kind, crest, width, cd, opening, crest, zb)
+        q_min = _structure_group_discharge(grp, sill, zb)
         if q_min > q_ab + 1e-9 * abs(q_ab):
-            raise ValueError(f"warm_start tailwater at structure {name!r} cannot supply reverse flow {q_ab:.3g} m^3/s")
+            raise ValueError(
+                f"warm_start tailwater at structure {grp.name!r} cannot supply reverse flow {q_ab:.3g} m^3/s"
+            )
         if abs(q_min - q_ab) <= 1e-9 * abs(q_ab):
-            return crest
+            return sill
         return float(
             brentq(
-                lambda za: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
-                crest,
+                lambda za: _structure_group_discharge(grp, za, zb) - q_ab,
+                sill,
                 zb,
                 xtol=1e-12,
                 rtol=1e-12,
@@ -849,30 +1055,36 @@ def _invert_structure_head(
         )
 
     za = z_known
-    if q_ab > 0.0:
-        q_max = _structure_discharge(kind, crest, width, cd, opening, za, crest)
-        if q_max < q_ab - 1e-9 * abs(q_ab):
-            raise ValueError(f"warm_start headwater at structure {name!r} cannot pass steady flow {q_ab:.3g} m^3/s")
-        if abs(q_max - q_ab) <= 1e-9 * abs(q_ab):
-            return crest
+    if q_ab >= 0.0:
+        lo_b = sill
+        q_max = _structure_group_discharge(grp, za, lo_b)
+        if q_max < q_ab - 1e-9 * max(1.0, abs(q_ab)):
+            raise ValueError(f"warm_start headwater at structure {grp.name!r} cannot pass steady flow {q_ab:.3g} m^3/s")
+        if abs(q_max - q_ab) <= 1e-9 * max(1.0, abs(q_ab)):
+            return lo_b
+        hi_b = max(za, lo_b) + (1.0 if has_pump else 0.0)
+        while _structure_group_discharge(grp, za, hi_b) > q_ab:
+            hi_b += max(1.0, hi_b - lo_b)
+            if hi_b - lo_b > 1e6:
+                raise ValueError(f"warm_start failed to bracket tailwater at structure {grp.name!r}")
         return float(
             brentq(
-                lambda zb: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
-                crest,
-                za,
+                lambda zb: _structure_group_discharge(grp, za, zb) - q_ab,
+                lo_b,
+                hi_b,
                 xtol=1e-12,
                 rtol=1e-12,
             )
         )
-    lo = max(crest, za)
+    lo = max(sill, za)
     hi = lo + 1.0
-    while _structure_discharge(kind, crest, width, cd, opening, za, hi) > q_ab:
+    while _structure_group_discharge(grp, za, hi) > q_ab:
         hi += hi - lo
         if hi - lo > 1e6:
-            raise ValueError(f"warm_start failed to bracket tailwater at structure {name!r}")
+            raise ValueError(f"warm_start failed to bracket tailwater at structure {grp.name!r}")
     return float(
         brentq(
-            lambda zb: _structure_discharge(kind, crest, width, cd, opening, za, zb) - q_ab,
+            lambda zb: _structure_group_discharge(grp, za, zb) - q_ab,
             lo,
             hi,
             xtol=1e-12,
@@ -1016,7 +1228,7 @@ def _evaluate_spanning_plan(
     stage_seeds: dict[int, float],
     discharges: np.ndarray,
     edge_qlats: list[np.ndarray],
-    open_structures: list[tuple[int, str, float, float, float, float]] | tuple[()] = (),
+    open_structures: list[_WarmStructureGroup] | tuple[()] = (),
     reach_sections: list[np.ndarray | None] | None = None,
     section_tables: np.ndarray | None = None,
     section_bins: np.ndarray | None = None,
@@ -1041,10 +1253,8 @@ def _evaluate_spanning_plan(
             reach_stages[e_idx] = stages
             node_stage[v_node] = z_v
         else:
-            kind, name, crest, width, cd, opening = open_structures[e_idx - n_reaches]
-            node_stage[v_node] = _invert_structure_head(
-                kind, name, crest, width, cd, opening, node_stage[u_node], from_end, float(discharges[e_idx])
-            )
+            grp = open_structures[e_idx - n_reaches]
+            node_stage[v_node] = _invert_structure_head(grp, node_stage[u_node], from_end, float(discharges[e_idx]))
 
     residuals = np.empty(len(chords), dtype=np.float64)
     for m, e_idx in enumerate(chords):
@@ -1079,10 +1289,8 @@ def _evaluate_spanning_plan(
                 residuals[m] = node_stage[n_right] - z_right_pred
             reach_stages[e_idx] = stages
         else:
-            kind, name, crest, width, cd, opening = open_structures[e_idx - n_reaches]
-            z_left_pred = _invert_structure_head(
-                kind, name, crest, width, cd, opening, node_stage[n_right], RIGHT_END, q_left
-            )
+            grp = open_structures[e_idx - n_reaches]
+            z_left_pred = _invert_structure_head(grp, node_stage[n_right], RIGHT_END, q_left)
             residuals[m] = z_left_pred - node_stage[n_left]
 
     return [s for s in reach_stages if s is not None], residuals
@@ -1115,7 +1323,7 @@ def _solve_discharge_and_stages(
     a_eq: np.ndarray,
     b_eq: np.ndarray,
     edge_qlats: list[np.ndarray],
-    open_structures: list[tuple[int, str, float, float, float, float]],
+    open_structures: list[_WarmStructureGroup],
     reach_sections: list[np.ndarray | None] | None = None,
     section_tables: np.ndarray | None = None,
     section_bins: np.ndarray | None = None,
@@ -1308,41 +1516,121 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
     n_reaches = len(network._reaches)
     prescribed: dict[int, float] = {}
 
-    open_structures: list[tuple[int, str, float, float, float, float]] = []
+    open_structures: list[_WarmStructureGroup] = []
     structure_edges: list[tuple[int, int]] = []
     structure_port_links: list[tuple[int, int, int]] = []
-    for st in getattr(network, "_structures", ()):
-        opening_t0 = (
-            0.0
-            if st.kind == 0
-            else max(
-                0.0,
-                _evaluate_forcing_at(
-                    st.base,
-                    st.amplitude,
-                    st.start,
-                    st.duration,
-                    st.first_sample,
-                    st.sample_count,
-                    all_samples,
-                    t0_val,
-                ),
+    all_cells = np.concatenate(network._cells) if network._cells else np.empty(0, dtype=CELL_DTYPE)
+    all_init = np.concatenate(network._initial) if network._initial else np.empty(0)
+    raw_structs = list(getattr(network, "_structures", ()))
+    st_idx = 0
+    while st_idx < len(raw_structs):
+        st0 = raw_structs[st_idx]
+        st_end = st_idx + 1
+        while (
+            st_end < len(raw_structs)
+            and raw_structs[st_end].port_a == st0.port_a
+            and raw_structs[st_end].port_b == st0.port_b
+        ):
+            st_end += 1
+        cell_a = network._ports[st0.port_a][0]
+        cell_b = network._ports[st0.port_b][0]
+        members: list[_WarmStructureMember] = []
+        any_open = False
+        for st in raw_structs[st_idx:st_end]:
+            curve_x: np.ndarray | None = None
+            curve_y: np.ndarray | None = None
+            rtc_x: np.ndarray | None = None
+            rtc_y: np.ndarray | None = None
+            sensor_mode = 0
+            if st.kind == PUMP_STRUCTURE and st.sample_count >= 2:
+                span = all_samples[st.first_sample : st.first_sample + st.sample_count]
+                curve_x = span["time"]
+                curve_y = span["value"]
+            if st.sensor_cell != INVALID_SECTION and st.rtc_sample_count >= 2:
+                rspan = all_samples[st.rtc_first_sample : st.rtc_first_sample + st.rtc_sample_count]
+                rtc_x = rspan["time"]
+                rtc_y = rspan["value"]
+                if st.sensor_cell == cell_a:
+                    sensor_mode = 1
+                elif st.sensor_cell == cell_b:
+                    sensor_mode = 2
+                sc = st.sensor_cell
+                c_sc = all_cells[sc]
+                h_sc = float(
+                    depth_from_total_area(
+                        float(all_init[sc]["area"]),
+                        float(c_sc["width"]),
+                        float(c_sc["side_slope"]),
+                        float(c_sc["storage_depth"]),
+                        float(c_sc["storage_slope"]),
+                    )
+                )
+                z_sc = float(c_sc["bed"]) + h_sc
+                ctrl_t0 = _eval_piecewise_clamped(z_sc, rtc_x, rtc_y)
+            elif st.kind == WEIR_STRUCTURE:
+                ctrl_t0 = 0.0
+            elif st.kind in (CULVERT_STRUCTURE, BRIDGE_STRUCTURE):
+                ctrl_t0 = float(st.base)
+            elif st.kind == PUMP_STRUCTURE:
+                ctrl_t0 = max(
+                    0.0,
+                    _evaluate_forcing_at(st.base, st.amplitude, st.start, st.duration, 0, 0, all_samples, t0_val),
+                )
+            else:
+                ctrl_t0 = max(
+                    0.0,
+                    _evaluate_forcing_at(
+                        st.base,
+                        st.amplitude,
+                        st.start,
+                        st.duration,
+                        st.first_sample,
+                        st.sample_count,
+                        all_samples,
+                        t0_val,
+                    ),
+                )
+            is_closed = (st.kind == GATE_STRUCTURE and ctrl_t0 <= DRY_DEPTH and sensor_mode == 0) or (
+                st.kind == PUMP_STRUCTURE and ctrl_t0 <= 0.0 and sensor_mode == 0
             )
-        )
+            if not is_closed:
+                any_open = True
+            members.append(
+                _WarmStructureMember(
+                    kind=st.kind,
+                    flags=st.flags,
+                    crest=st.crest,
+                    width=st.width,
+                    cd=st.discharge_coeff,
+                    control_t0=ctrl_t0,
+                    aux0=st.aux0,
+                    aux1=st.aux1,
+                    aux2=st.aux2,
+                    aux3=st.aux3,
+                    aux4=st.aux4,
+                    curve_x=curve_x,
+                    curve_y=curve_y,
+                    rtc_x=rtc_x,
+                    rtc_y=rtc_y,
+                    sensor_mode=sensor_mode,
+                )
+            )
         node_a = next_node
         next_node += 1
         node_b = next_node
         next_node += 1
-        port_to_node[st.port_a] = node_a
-        port_to_node[st.port_b] = node_b
-        if st.kind == GATE_STRUCTURE and opening_t0 <= DRY_DEPTH:
+        port_to_node[st0.port_a] = node_a
+        port_to_node[st0.port_b] = node_b
+        if not any_open:
             prescribed[node_a] = 0.0
             prescribed[node_b] = 0.0
         else:
             e_idx = n_reaches + len(open_structures)
-            open_structures.append((st.kind, st.name, st.crest, st.width, st.discharge_coeff, opening_t0))
+            grp_name = "+".join(st.name for st in raw_structs[st_idx:st_end])
+            open_structures.append(_WarmStructureGroup(name=grp_name, members=tuple(members)))
             structure_edges.append((node_a, node_b))
-            structure_port_links.append((st.port_a, st.port_b, e_idx))
+            structure_port_links.append((st0.port_a, st0.port_b, e_idx))
+        st_idx = st_end
 
     for boundary in network._boundaries:
         port, kind_id = boundary[0], boundary[1]

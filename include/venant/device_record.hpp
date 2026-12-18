@@ -9,7 +9,7 @@
 
 namespace venant::reverse {
 
-enum Pass { prepare_faces, advance, observation, update_bar, face_bar, recon_bar, clock_bar };
+enum Pass { prepare_faces, advance, observation, update_bar, face_bar, recon_bar, rtc_bar, clock_bar };
 
 // Evaluate a forcing and expose the same interpolation coefficients for
 // both its time derivative and its sparse parameter transpose.
@@ -70,6 +70,8 @@ template<class T> struct Record {
         p.second = tr.scheme == Scheme::second_order;
         p.compensated = tr.compensated;
         p.section_table_count = c.cell_sections.empty() ? 0 : Index(c.section_tables.size());
+        p.struct_count = Index(c.structures.size());
+        p.rtc_count = 0;
         for (std::size_t i = 0; i < c.section_tables.size(); ++i) {
             const auto& h = c.section_tables[i];
             section_tables[i] = {h.bin_offset, h.bin_count, T(h.dh), T(h.inv_dh)};
@@ -112,7 +114,12 @@ template<class T> struct Record {
         }
         for (std::size_t i=0; i<c.structures.size(); ++i) {
             const auto& s = c.structures[i];
-            structs[i] = {s.kind, 0, T(s.crest), T(s.width), T(s.discharge_coeff), {T(0), T(0), T(0)}};
+            structs[i] = {s.kind, s.flags, s.group_count, s.sensor_cell,
+                          s.first_sample, s.sample_count, s.rtc_first_sample, s.rtc_sample_count,
+                          none, none, none, 0,
+                          T(s.crest), T(s.width), T(s.discharge_coeff), T(s.base),
+                          T(s.aux0), T(s.aux1), T(s.aux2), T(s.aux3), T(s.aux4),
+                          {T(0), T(0), T(0), T(0)}, T(0)};
         }
         for (Index i=0; i<ends.size(); ++i) {
             ends[i].port = c.ports[i];
@@ -123,6 +130,7 @@ template<class T> struct Record {
             for (auto i : j.ports) std::copy(j.ports,j.ports+3,ends[i].ids);
         for (Index sid=0; sid<c.structures.size(); ++sid) {
             const auto& s = c.structures[sid];
+            if (s.group_count == 0) continue;
             for (auto i : s.ports) {
                 ends[i].kind = end_structure;
                 ends[i].ids[0] = s.ports[0];
@@ -157,11 +165,23 @@ template<class T> struct Record {
                     } else if (e.kind < end_structure) {
                         e.force = p.count++;
                     } else if (e.kind == end_structure && e.ids[0] == pid) {
-                        const auto& st = c.structures[e.ids[2]];
-                        if (st.kind != weir_structure) {
-                            const Index slot = p.count++;
-                            ends[e.ids[0]].force = slot;
-                            ends[e.ids[1]].force = slot;
+                        const Index leader = e.ids[2];
+                        const Index gcount = c.structures[leader].group_count > 0 ? c.structures[leader].group_count : 1;
+                        for (Index g = 0; g < gcount; ++g) {
+                            const Index sid = leader + g;
+                            const auto& st = c.structures[sid];
+                            if (st.sensor_cell != invalid_section && st.rtc_sample_count >= 2) {
+                                structs[sid].rtc_slot = p.count;
+                                p.count += 2;
+                                p.rtc_count++;
+                            } else if (st.kind == gate_structure || st.kind == tide_gate_structure ||
+                                       st.kind == pump_structure) {
+                                structs[sid].force_slot = p.count++;
+                            }
+                            if (st.kind == pump_structure && st.sample_count >= 2) {
+                                structs[sid].curve_slot = p.count;
+                                p.count += 2;
+                            }
                         }
                     }
                 }
@@ -184,9 +204,17 @@ template<class T> struct Record {
                         loads[base+ends[b.port].force] = forcing(b,c,t);
                     }
                 }
-                for (const auto& st : c.structures) {
-                    if (st.kind != weir_structure) {
-                        loads[base+ends[st.ports[0]].force] = forcing(st,c,t);
+                for (std::size_t sid = 0; sid < c.structures.size(); ++sid) {
+                    const auto& st = c.structures[sid];
+                    if (structs[sid].force_slot != none) {
+                        if (st.kind == pump_structure) {
+                            Structure<double> pulse_only = st;
+                            pulse_only.first_sample = 0;
+                            pulse_only.sample_count = 0;
+                            loads[base + structs[sid].force_slot] = forcing(pulse_only, c, t);
+                        } else {
+                            loads[base + structs[sid].force_slot] = forcing(st, c, t);
+                        }
                     }
                 }
                 for (const auto& s : c.sources) {
@@ -239,6 +267,7 @@ template<class T> struct Record {
                     run(update_bar, upd_lanes * p.n);
                     run(face_bar, 16 * p.n);
                     run(recon_bar, recon_lanes * p.n);
+                    if (p.rtc_count) run(rtc_bar, 1);
                 }
                 run(clock_bar,Index(events.size())*group);
             }
@@ -257,7 +286,7 @@ template<class T> struct Record {
             }
         }
         for (std::size_t j=0; j<c.structures.size(); ++j) {
-            g.structures[j] = {structs[j].bar[0], structs[j].bar[1], structs[j].bar[2], 0.0};
+            g.structures[j] = {structs[j].bar[0], structs[j].bar[1], structs[j].bar[2], structs[j].bar[3]};
         }
         for (std::size_t i=0; i<ticks.size(); ++i) {
             for (Index phase=0; phase<=p.second; ++phase) {
@@ -278,8 +307,32 @@ template<class T> struct Record {
                 }
                 for (std::size_t j=0; j<c.structures.size(); ++j) {
                     const auto& st = c.structures[j];
-                    if (st.kind != weir_structure) {
-                        forcing(st,c,t,loads[base+ends[st.ports[0]].force].bar,&g,&g.structures[j].base);
+                    const auto& sn = structs[j];
+                    if (sn.force_slot != none) {
+                        if (st.kind == pump_structure) {
+                            Structure<double> pulse_only = st;
+                            pulse_only.first_sample = 0;
+                            pulse_only.sample_count = 0;
+                            forcing(pulse_only, c, t, loads[base + sn.force_slot].bar, &g, &g.structures[j].base);
+                        } else {
+                            forcing(st, c, t, loads[base + sn.force_slot].bar, &g, &g.structures[j].base);
+                        }
+                    }
+                    if (sn.rtc_slot != none) {
+                        const auto l0 = loads[base + sn.rtc_slot];
+                        const auto l1 = loads[base + sn.rtc_slot + 1];
+                        const Index seg_lo = st.rtc_first_sample + static_cast<Index>(l0.value);
+                        const Index seg_hi = st.rtc_first_sample + static_cast<Index>(l1.value);
+                        if (seg_lo < g.samples.size()) g.samples[seg_lo] += l0.bar;
+                        if (seg_hi < g.samples.size()) g.samples[seg_hi] += l1.bar;
+                    }
+                    if (sn.curve_slot != none) {
+                        const auto l0 = loads[base + sn.curve_slot];
+                        const auto l1 = loads[base + sn.curve_slot + 1];
+                        const Index seg_lo = st.first_sample + static_cast<Index>(l0.value);
+                        const Index seg_hi = st.first_sample + static_cast<Index>(l1.value);
+                        if (seg_lo < g.samples.size()) g.samples[seg_lo] += l0.bar;
+                        if (seg_hi < g.samples.size()) g.samples[seg_hi] += l1.bar;
                     }
                 }
                 for (std::size_t j=0; j<c.sources.size(); ++j) {

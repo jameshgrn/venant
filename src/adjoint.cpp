@@ -183,9 +183,12 @@ struct StepWork {
         for (std::size_t i = 0; i < structs.size(); ++i) {
             const auto& s = c.structures[i];
             structs[i] = {{s.ports[0], s.ports[1]}, s.kind, s.first_sample, s.sample_count,
-                          s.reserved, input<T>(s.crest), input<T>(s.width),
-                          input<T>(s.discharge_coeff), input<T>(s.base), T(s.amplitude),
-                          T(s.start), T(s.duration)};
+                          s.sensor_cell, s.rtc_first_sample, s.rtc_sample_count,
+                          s.flags, s.group_count,
+                          input<T>(s.crest), input<T>(s.width),
+                          input<T>(s.discharge_coeff), input<T>(s.base),
+                          T(s.amplitude), T(s.start), T(s.duration),
+                          T(s.aux0), T(s.aux1), T(s.aux2), T(s.aux3), T(s.aux4)};
         }
         for (std::size_t i = 0; i < samples.size(); ++i) {
             const auto& b = c.boundary_samples[i];
@@ -250,12 +253,27 @@ struct StepWork {
             ports[k] = {f.second.mass, f.second.momentum + b.correction};
             ports[l] = {f.third.mass, f.third.momentum + d.correction};
         }
-        for (const auto& s : structs) {
+        const BoundarySample<T>* samples_ptr = samples.empty() ? nullptr : samples.data();
+        const CellSection<T>* cell_sections_ptr =
+            cell_sections.empty() ? nullptr : cell_sections.data();
+        const SectionTableHeader<double>* section_tables_ptr =
+            c.section_tables.empty() ? nullptr : c.section_tables.data();
+        const SectionBin<double>* section_bins_ptr =
+            c.section_bins.empty() ? nullptr : c.section_bins.data();
+        const Index sec_table_count =
+            cell_sections.empty() ? Index{0} : static_cast<Index>(c.section_tables.size());
+        for (std::size_t idx = 0; idx < structs.size(); ++idx) {
+            const auto& s = structs[idx];
+            if (s.group_count == 0) continue;
             const auto [i, k] = s.ports;
             auto p = c.ports[i], q = c.ports[k];
             auto a = endpoint(p), b = endpoint(q);
-            const auto f = structure_flux(a.geom, a.state, p, b.geom, b.state, q, s, time,
-                                          samples.data(), a.section, b.section);
+            const auto f = structure_group_flux(
+                a.geom, a.state, p, b.geom, b.state, q,
+                structs.data(), static_cast<Index>(idx), time,
+                cells.data(), u.data(), samples_ptr,
+                cell_sections_ptr, section_tables_ptr, section_bins_ptr, sec_table_count,
+                a.section, b.section);
             ports[i] = {f.first.mass, f.first.momentum + a.correction};
             ports[k] = {f.second.mass, f.second.momentum + b.correction};
         }

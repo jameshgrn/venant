@@ -15,8 +15,10 @@ from ._core import (
     AUTO_GPU_MIN_CELLS,
     BOUNDARY_DTYPE,
     BOUNDARY_SAMPLE_DTYPE,
+    BRIDGE_STRUCTURE,
     CELL_DTYPE,
     CELL_SECTION_DTYPE,
+    CULVERT_STRUCTURE,
     DISCHARGE_BOUNDARY,
     DRY_DEPTH,
     GATE_STRUCTURE,
@@ -29,6 +31,7 @@ from ._core import (
     NORMAL_BOUNDARY,
     PORT_BIT,
     PORT_DTYPE,
+    PUMP_STRUCTURE,
     RATING_BOUNDARY,
     RIGHT_END,
     SAMPLE_DTYPE,
@@ -38,6 +41,7 @@ from ._core import (
     STAGE_BOUNDARY,
     STATE_DTYPE,
     STRUCTURE_DTYPE,
+    STRUCTURE_FLAG_CIRCULAR,
     STRUCTURE_GRAD_DTYPE,
     TIDE_GATE_STRUCTURE,
     WALL_BOUNDARY,
@@ -190,6 +194,17 @@ class _StructureSpec:
     duration: float
     first_sample: int
     sample_count: int
+    sensor_cell: int = INVALID_SECTION
+    sensor_reach: str | None = None
+    sensor_distance_m: float | None = None
+    rtc_first_sample: int = 0
+    rtc_sample_count: int = 0
+    flags: int = 0
+    aux0: float = 0.0
+    aux1: float = 0.0
+    aux2: float = 0.0
+    aux3: float = 0.0
+    aux4: float = 0.0
 
 
 def _lerp_scalar(left_val: float, right_val: float, weight: float) -> float:
@@ -352,6 +367,7 @@ class Network:
         self._lateral_names: set[str] = set()
         self._structures: list[_StructureSpec] = []
         self._structure_names: set[str] = set()
+        self._structure_pairs: set[tuple[int, int]] = set()
         self._section_tables: list[CrossSection] = []
         self._section_id_map: dict[int, int] = {}
         self._cell_sections: list[np.ndarray | None] = []
@@ -785,6 +801,22 @@ class Network:
             raise ValueError(f"invalid or duplicate structure name {name!r}")
         return name
 
+    def _resolve_sensor_cell(self, sensor: tuple[str, float]) -> tuple[int, str, float]:
+        if not isinstance(sensor, tuple) or len(sensor) != 2:
+            raise ValueError("sensor must be a (reach_name, distance_m) tuple")
+        reach, distance_m = sensor
+        if reach not in self._reaches:
+            raise ValueError(f"unknown sensor reach {reach!r}")
+        info = self._reaches[reach]
+        dist = float(distance_m)
+        if not np.isfinite(dist) or dist < 0.0 or dist > info.length + 1e-9:
+            raise ValueError(f"sensor distance_m={dist} out of reach {reach!r} range [0, {info.length}]")
+        reach_dx = self._cells[self._reach_indices[reach]]["dx"]
+        edges = np.concatenate(([0.0], np.cumsum(reach_dx)))
+        local_idx = int(np.searchsorted(edges, min(dist, info.length), side="right") - 1)
+        local_idx = min(max(local_idx, 0), info.count - 1)
+        return info.first + local_idx, reach, dist
+
     def _add_structure(
         self,
         upstream_reach: str,
@@ -803,22 +835,42 @@ class Network:
         duration: float,
         times: Any = None,
         openings: Any = None,
+        curve_x: Any = None,
+        curve_y: Any = None,
+        sensor: tuple[str, float] | None = None,
+        control_stages: Any = None,
+        control_values: Any = None,
+        flags: int = 0,
+        aux0: float = 0.0,
+        aux1: float = 0.0,
+        aux2: float = 0.0,
+        aux3: float = 0.0,
+        aux4: float = 0.0,
         name: str | None = None,
     ) -> str:
         port_a = self._resolve_port(upstream_reach, upstream_end)
         port_b = self._resolve_port(downstream_reach, downstream_end)
         if port_a == port_b:
             raise ValueError("structure endpoints must be distinct")
-        if port_a in self._assigned_ports:
-            raise ValueError(f"endpoint ({upstream_reach!r}, {upstream_end!r}) is already assigned")
-        if port_b in self._assigned_ports:
-            raise ValueError(f"endpoint ({downstream_reach!r}, {downstream_end!r}) is already assigned")
+        is_parallel = (port_a, port_b) in self._structure_pairs
+        if not is_parallel:
+            if port_a in self._assigned_ports:
+                raise ValueError(
+                    f"endpoint ({upstream_reach!r}, {upstream_end!r}) is already assigned; "
+                    "parallel structures must share the same (upstream, downstream) port orientation"
+                )
+            if port_b in self._assigned_ports:
+                raise ValueError(
+                    f"endpoint ({downstream_reach!r}, {downstream_end!r}) is already assigned; "
+                    "parallel structures must share the same (upstream, downstream) port orientation"
+                )
 
         crest_f = float(crest)
         width_f = float(width)
         cd_f = float(discharge_coeff)
-        if not (np.isfinite(crest_f) and np.isfinite(width_f) and np.isfinite(cd_f)):
-            raise ValueError("structure crest, width, and discharge_coeff must be finite")
+        aux_vals = (float(aux0), float(aux1), float(aux2), float(aux3), float(aux4))
+        if not (np.isfinite(crest_f) and np.isfinite(width_f) and np.isfinite(cd_f) and all(np.isfinite(aux_vals))):
+            raise ValueError("structure numeric parameters must be finite")
         if width_f <= 0.0:
             raise ValueError(f"structure width must be positive, got {width_f}")
         if cd_f <= 0.0:
@@ -846,47 +898,119 @@ class Network:
                 raise ValueError("gate opening times must be strictly increasing")
             if (o_arr < 0.0).any():
                 raise ValueError("gate openings must be non-negative")
-            first_sample = self._boundary_sample_count
             sample_count = len(t_arr)
             samples = np.empty(sample_count, dtype=BOUNDARY_SAMPLE_DTYPE)
             samples["time"] = t_arr
             samples["value"] = o_arr
             base_f = amp_f = start_f = dur_f = 0.0
         else:
+            if curve_x is not None or curve_y is not None:
+                if curve_x is None or curve_y is None:
+                    raise ValueError("pump head-discharge curve requires both heads and discharges")
+                x_arr = np.asarray(curve_x, dtype=np.float64)
+                y_arr = np.asarray(curve_y, dtype=np.float64)
+                if x_arr.ndim != 1 or y_arr.ndim != 1 or x_arr.shape != y_arr.shape or len(x_arr) < 2:
+                    raise ValueError("pump head-discharge curve requires 1D arrays of equal length >= 2")
+                if not (np.isfinite(x_arr).all() and np.isfinite(y_arr).all()):
+                    raise ValueError("pump head-discharge curve values must be finite")
+                if not (np.diff(x_arr) > 0.0).all():
+                    raise ValueError("pump curve heads must be strictly increasing")
+                if (y_arr < 0.0).any():
+                    raise ValueError("pump curve discharges must be non-negative")
+                sample_count = len(x_arr)
+                samples = np.empty(sample_count, dtype=BOUNDARY_SAMPLE_DTYPE)
+                samples["time"] = x_arr
+                samples["value"] = y_arr
             base_f = float(base)
             amp_f = float(amplitude)
             start_f = float(start)
             dur_f = float(duration)
             if not all(np.isfinite((base_f, amp_f, start_f, dur_f))):
-                raise ValueError("structure opening parameters must be finite")
-            if base_f < 0.0 or (amp_f < 0.0 and base_f + amp_f < 0.0):
-                raise ValueError("structure opening must be non-negative")
+                raise ValueError("structure base/pulse parameters must be finite")
+            if kind != BRIDGE_STRUCTURE and (base_f < 0.0 or (amp_f < 0.0 and base_f + amp_f < 0.0)):
+                raise ValueError("structure opening/speed must be non-negative")
             if dur_f < 0.0 or (amp_f != 0.0 and dur_f == 0.0):
-                raise ValueError("structure opening pulse duration must be >= 0 (and > 0 when amplitude != 0)")
+                raise ValueError("structure pulse duration must be >= 0 (and > 0 when amplitude != 0)")
+
+        sensor_cell = INVALID_SECTION
+        sensor_reach: str | None = None
+        sensor_dist: float | None = None
+        rtc_first_sample = 0
+        rtc_sample_count = 0
+        rtc_samples: np.ndarray | None = None
+        if sensor is not None or control_stages is not None or control_values is not None:
+            if sensor is None or control_stages is None or control_values is None:
+                raise ValueError("sensor RTC requires sensor=(reach, distance_m), control_stages, and control_values")
+            if kind not in (GATE_STRUCTURE, TIDE_GATE_STRUCTURE, PUMP_STRUCTURE):
+                raise ValueError("sensor RTC is only supported for gate, tide_gate, and pump structures")
+            if amp_f != 0.0 or start_f != 0.0 or dur_f != 0.0:
+                raise ValueError("cannot combine sensor RTC with pulse amplitude/start/duration")
+            sensor_cell, sensor_reach, sensor_dist = self._resolve_sensor_cell(sensor)
+            z_arr = np.asarray(control_stages, dtype=np.float64)
+            v_arr = np.asarray(control_values, dtype=np.float64)
+            if z_arr.ndim != 1 or v_arr.ndim != 1 or z_arr.shape != v_arr.shape or len(z_arr) < 2:
+                raise ValueError("control_stages and control_values must be 1D arrays of equal length >= 2")
+            if not (np.isfinite(z_arr).all() and np.isfinite(v_arr).all()):
+                raise ValueError("control_stages and control_values must be finite")
+            if not (np.diff(z_arr) > 0.0).all():
+                raise ValueError("control_stages must be strictly increasing")
+            if (v_arr < 0.0).any():
+                raise ValueError("control_values must be non-negative")
+            rtc_sample_count = len(z_arr)
+            rtc_samples = np.empty(rtc_sample_count, dtype=BOUNDARY_SAMPLE_DTYPE)
+            rtc_samples["time"] = z_arr
+            rtc_samples["value"] = v_arr
 
         self._assigned_ports.add(port_a)
         self._assigned_ports.add(port_b)
+        self._structure_pairs.add((port_a, port_b))
         self._structure_names.add(resolved_name)
         if samples is not None:
+            first_sample = self._boundary_sample_count
             self._boundary_samples.append(samples)
             self._boundary_sample_count += sample_count
-        self._structures.append(
-            _StructureSpec(
-                name=resolved_name,
-                port_a=port_a,
-                port_b=port_b,
-                kind=kind,
-                crest=crest_f,
-                width=width_f,
-                discharge_coeff=cd_f,
-                base=base_f,
-                amplitude=amp_f,
-                start=start_f,
-                duration=dur_f,
-                first_sample=first_sample,
-                sample_count=sample_count,
-            )
+        if rtc_samples is not None:
+            rtc_first_sample = self._boundary_sample_count
+            self._boundary_samples.append(rtc_samples)
+            self._boundary_sample_count += rtc_sample_count
+
+        spec = _StructureSpec(
+            name=resolved_name,
+            port_a=port_a,
+            port_b=port_b,
+            kind=kind,
+            crest=crest_f,
+            width=width_f,
+            discharge_coeff=cd_f,
+            base=base_f,
+            amplitude=amp_f,
+            start=start_f,
+            duration=dur_f,
+            first_sample=first_sample,
+            sample_count=sample_count,
+            sensor_cell=sensor_cell,
+            sensor_reach=sensor_reach,
+            sensor_distance_m=sensor_dist,
+            rtc_first_sample=rtc_first_sample,
+            rtc_sample_count=rtc_sample_count,
+            flags=int(flags),
+            aux0=aux_vals[0],
+            aux1=aux_vals[1],
+            aux2=aux_vals[2],
+            aux3=aux_vals[3],
+            aux4=aux_vals[4],
         )
+        if is_parallel:
+            # Keep parallel structures sharing (port_a, port_b) contiguous.
+            insert_at = len(self._structures)
+            for idx in range(len(self._structures) - 1, -1, -1):
+                cur = self._structures[idx]
+                if cur.port_a == port_a and cur.port_b == port_b:
+                    insert_at = idx + 1
+                    break
+            self._structures.insert(insert_at, spec)
+        else:
+            self._structures.append(spec)
         return resolved_name
 
     def add_weir(
@@ -933,14 +1057,22 @@ class Network:
         duration: float = 0.0,
         times: Any = None,
         openings: Any = None,
+        sensor: tuple[str, float] | None = None,
+        control_stages: Any = None,
+        control_values: Any = None,
         upstream_end: ReachEnd = "right",
         downstream_end: ReachEnd = "left",
         name: str | None = None,
     ) -> str:
-        """Connect two reaches across an inline sluice or radial gate with fixed or scheduled opening."""
+        """Connect two reaches across an inline sluice or radial gate with fixed, scheduled, or sensor-RTC opening."""
         has_series = times is not None or openings is not None
-        if (opening is not None) == has_series:
-            raise ValueError("add_gate requires either scalar opening or (times, openings) series, not both")
+        has_rtc = sensor is not None or control_stages is not None or control_values is not None
+        modes = int(opening is not None) + int(has_series) + int(has_rtc)
+        if modes != 1:
+            raise ValueError(
+                "add_gate requires exactly one of scalar opening, (times, openings) series, "
+                "or (sensor, control_stages, control_values) RTC"
+            )
         return self._add_structure(
             upstream_reach,
             downstream_reach,
@@ -957,6 +1089,9 @@ class Network:
             duration=duration,
             times=times,
             openings=openings,
+            sensor=sensor,
+            control_stages=control_stages,
+            control_values=control_values,
             name=name,
         )
 
@@ -969,11 +1104,17 @@ class Network:
         width: float,
         opening: float = 0.0,
         discharge_coeff: float = 0.60,
+        sensor: tuple[str, float] | None = None,
+        control_stages: Any = None,
+        control_values: Any = None,
         upstream_end: ReachEnd = "right",
         downstream_end: ReachEnd = "left",
         name: str | None = None,
     ) -> str:
         """Connect two reaches across a one-way tide flap gate blocking flow from downstream to upstream."""
+        has_rtc = sensor is not None or control_stages is not None or control_values is not None
+        if has_rtc and opening != 0.0:
+            raise ValueError("add_tide_gate cannot combine non-zero scalar opening with sensor RTC")
         return self._add_structure(
             upstream_reach,
             downstream_reach,
@@ -984,10 +1125,197 @@ class Network:
             crest=crest,
             width=width,
             discharge_coeff=discharge_coeff,
-            base=opening,
+            base=0.0 if has_rtc else opening,
             amplitude=0.0,
             start=0.0,
             duration=0.0,
+            sensor=sensor,
+            control_stages=control_stages,
+            control_values=control_values,
+            name=name,
+        )
+
+    def add_culvert(
+        self,
+        upstream_reach: str,
+        downstream_reach: str,
+        *,
+        invert_up: float,
+        invert_dn: float | None = None,
+        span: float | None = None,
+        height: float | None = None,
+        diameter: float | None = None,
+        length: float = 20.0,
+        manning: float = 0.013,
+        barrels: int = 1,
+        entrance_loss: float = 0.5,
+        exit_loss: float = 1.0,
+        discharge_coeff: float = 0.60,
+        upstream_end: ReachEnd = "right",
+        downstream_end: ReachEnd = "left",
+        name: str | None = None,
+    ) -> str:
+        """Connect two reaches across a multi-barrel box or circular culvert (inlet + outlet control)."""
+        has_circ = diameter is not None
+        has_box = span is not None or height is not None
+        if has_circ == has_box:
+            raise ValueError("add_culvert requires either diameter (circular) or (span, height) (box), not both")
+        if has_circ:
+            assert diameter is not None
+            width_f = height_f = float(diameter)
+            flags = STRUCTURE_FLAG_CIRCULAR
+        else:
+            if span is None or height is None:
+                raise ValueError("box culvert requires both span and height")
+            width_f = float(span)
+            height_f = float(height)
+            flags = 0
+        if height_f <= 0.0:
+            raise ValueError(f"culvert height/diameter must be positive, got {height_f}")
+        length_f = float(length)
+        manning_f = float(manning)
+        barrels_f = float(barrels)
+        k_loss = float(entrance_loss) + float(exit_loss)
+        inv_up_f = float(invert_up)
+        inv_dn_f = inv_up_f if invert_dn is None else float(invert_dn)
+        if length_f < 0.0 or manning_f < 0.0 or barrels_f <= 0.0 or k_loss < 0.0:
+            raise ValueError("culvert requires length >= 0, manning >= 0, barrels > 0, and loss >= 0")
+        return self._add_structure(
+            upstream_reach,
+            downstream_reach,
+            upstream_end=upstream_end,
+            downstream_end=downstream_end,
+            kind=CULVERT_STRUCTURE,
+            prefix="culvert",
+            crest=inv_up_f,
+            width=width_f,
+            discharge_coeff=discharge_coeff,
+            base=height_f,
+            amplitude=0.0,
+            start=0.0,
+            duration=0.0,
+            flags=flags,
+            aux0=length_f,
+            aux1=manning_f,
+            aux2=barrels_f,
+            aux3=k_loss,
+            aux4=inv_dn_f,
+            name=name,
+        )
+
+    def add_bridge(
+        self,
+        upstream_reach: str,
+        downstream_reach: str,
+        *,
+        bed_elevation: float,
+        width: float,
+        low_chord: float,
+        deck_crest: float | None = None,
+        deck_width: float = 0.0,
+        discharge_coeff: float = 0.80,
+        deck_discharge_coeff: float = 0.58,
+        pier_loss: float = 0.0,
+        upstream_end: ReachEnd = "right",
+        downstream_end: ReachEnd = "left",
+        name: str | None = None,
+    ) -> str:
+        """Connect two reaches across a bridge opening with pier loss, pressure flow, and optional deck overtopping."""
+        bed_f = float(bed_elevation)
+        low_f = float(low_chord)
+        if not (low_f > bed_f):
+            raise ValueError(f"bridge low_chord ({low_f}) must exceed bed_elevation ({bed_f})")
+        deck_crest_f = low_f if deck_crest is None else float(deck_crest)
+        deck_w_f = float(deck_width)
+        deck_cd_f = float(deck_discharge_coeff)
+        pier_k_f = float(pier_loss)
+        if deck_w_f < 0.0 or (deck_w_f > 0.0 and deck_cd_f <= 0.0) or pier_k_f < 0.0:
+            raise ValueError(
+                "bridge requires deck_width >= 0, positive deck_discharge_coeff when active, pier_loss >= 0"
+            )
+        return self._add_structure(
+            upstream_reach,
+            downstream_reach,
+            upstream_end=upstream_end,
+            downstream_end=downstream_end,
+            kind=BRIDGE_STRUCTURE,
+            prefix="bridge",
+            crest=bed_f,
+            width=width,
+            discharge_coeff=discharge_coeff,
+            base=low_f,
+            amplitude=0.0,
+            start=0.0,
+            duration=0.0,
+            aux0=deck_crest_f,
+            aux1=deck_w_f,
+            aux2=deck_cd_f,
+            aux3=pier_k_f,
+            aux4=0.0,
+            name=name,
+        )
+
+    def add_pump(
+        self,
+        upstream_reach: str,
+        downstream_reach: str,
+        *,
+        intake_elevation: float,
+        capacity: float | None = None,
+        heads: Any = None,
+        discharges: Any = None,
+        speed: float = 1.0,
+        amplitude: float = 0.0,
+        start: float = 0.0,
+        duration: float = 0.0,
+        sensor: tuple[str, float] | None = None,
+        control_stages: Any = None,
+        control_values: Any = None,
+        efficiency: float = 1.0,
+        shutoff_depth: float = 0.2,
+        max_head: float = 0.0,
+        upstream_end: ReachEnd = "right",
+        downstream_end: ReachEnd = "left",
+        name: str | None = None,
+    ) -> str:
+        """Connect two reaches across a directed pump with rated capacity or Q(dH) curve and optional sensor-RTC."""
+        has_curve = heads is not None or discharges is not None
+        if (capacity is not None) == has_curve:
+            raise ValueError("add_pump requires either scalar capacity or (heads, discharges) curve, not both")
+        if has_curve:
+            q_arr = np.asarray(discharges, dtype=np.float64)
+            width_f = max(float(np.max(q_arr)), 1e-6) if q_arr.size else 1.0
+        else:
+            assert capacity is not None
+            width_f = float(capacity)
+            if width_f <= 0.0:
+                raise ValueError(f"pump capacity must be positive, got {width_f}")
+        shutoff_f = float(shutoff_depth)
+        max_h_f = float(max_head)
+        if shutoff_f <= 0.0 or max_h_f < 0.0:
+            raise ValueError("pump requires shutoff_depth > 0 and max_head >= 0")
+        has_rtc = sensor is not None or control_stages is not None or control_values is not None
+        return self._add_structure(
+            upstream_reach,
+            downstream_reach,
+            upstream_end=upstream_end,
+            downstream_end=downstream_end,
+            kind=PUMP_STRUCTURE,
+            prefix="pump",
+            crest=intake_elevation,
+            width=width_f,
+            discharge_coeff=efficiency,
+            base=0.0 if has_rtc else speed,
+            amplitude=amplitude,
+            start=start,
+            duration=duration,
+            curve_x=heads,
+            curve_y=discharges,
+            sensor=sensor,
+            control_stages=control_stages,
+            control_values=control_values,
+            aux0=shutoff_f,
+            aux1=max_h_f,
             name=name,
         )
 
@@ -1431,21 +1759,44 @@ class Network:
 
         if self._structures:
             structures = np.empty(len(self._structures), dtype=STRUCTURE_DTYPE)
-            for idx, s in enumerate(self._structures):
-                structures[idx] = (
-                    (port_map[s.port_a], port_map[s.port_b]),
-                    s.kind,
-                    s.first_sample,
-                    s.sample_count,
-                    0,
-                    s.crest,
-                    s.width,
-                    s.discharge_coeff,
-                    s.base,
-                    s.amplitude,
-                    s.start,
-                    s.duration,
-                )
+            n_st = len(self._structures)
+            idx = 0
+            while idx < n_st:
+                s0 = self._structures[idx]
+                end = idx + 1
+                while (
+                    end < n_st
+                    and self._structures[end].port_a == s0.port_a
+                    and self._structures[end].port_b == s0.port_b
+                ):
+                    end += 1
+                gcount = end - idx
+                for j in range(idx, end):
+                    s = self._structures[j]
+                    structures[j] = (
+                        (port_map[s.port_a], port_map[s.port_b]),
+                        s.kind,
+                        s.first_sample,
+                        s.sample_count,
+                        s.sensor_cell,
+                        s.rtc_first_sample,
+                        s.rtc_sample_count,
+                        s.flags,
+                        gcount if j == idx else 0,
+                        s.crest,
+                        s.width,
+                        s.discharge_coeff,
+                        s.base,
+                        s.amplitude,
+                        s.start,
+                        s.duration,
+                        s.aux0,
+                        s.aux1,
+                        s.aux2,
+                        s.aux3,
+                        s.aux4,
+                    )
+                idx = end
         else:
             structures = np.empty(0, dtype=STRUCTURE_DTYPE)
 

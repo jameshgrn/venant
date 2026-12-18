@@ -408,6 +408,10 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
             st_k["ports"] += po
             has_series = st_k["sample_count"] > 0
             st_k["first_sample"] = np.where(has_series, st_k["first_sample"] + so, st_k["first_sample"])
+            has_sensor = st_k["sensor_cell"] != np.uint32(INVALID_SECTION)
+            st_k["sensor_cell"] = np.where(has_sensor, st_k["sensor_cell"] + co, st_k["sensor_cell"])
+            has_rtc = st_k["rtc_sample_count"] > 0
+            st_k["rtc_first_sample"] = np.where(has_rtc, st_k["rtc_first_sample"] + so, st_k["rtc_first_sample"])
             struct_parts.append(st_k)
 
         if len(case.boundary_samples):
@@ -678,10 +682,13 @@ def sweep_ensemble(
     ports["cell"] += co
     junctions["ports"] += po[:, :, None]
     structures["ports"] += po[:, :, None]
+    has_sensor = structures["sensor_cell"] != np.uint32(INVALID_SECTION)
+    structures["sensor_cell"] = np.where(has_sensor, structures["sensor_cell"] + co, structures["sensor_cell"])
     boundaries["port"] += po
     sources["cell"] += co
     for rows in (boundaries, sources, structures):
         rows["first_sample"] += (rows["sample_count"] > 0) * (runs * len(base.boundary_samples))
+    structures["rtc_first_sample"] += (structures["rtc_sample_count"] > 0) * (runs * len(base.boundary_samples))
 
     for name, info in base_network._reaches.items():
         sl = slice(info.first, info.first + info.count)

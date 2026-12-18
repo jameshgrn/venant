@@ -34,6 +34,10 @@ RATING_BOUNDARY = 4
 WEIR_STRUCTURE = 0
 GATE_STRUCTURE = 1
 TIDE_GATE_STRUCTURE = 2
+CULVERT_STRUCTURE = 3
+BRIDGE_STRUCTURE = 4
+PUMP_STRUCTURE = 5
+STRUCTURE_FLAG_CIRCULAR = 1
 INVALID_SECTION = 0xFFFFFFFF
 
 BACKENDS: dict[str, int] = {
@@ -147,7 +151,11 @@ STRUCTURE_DTYPE = np.dtype(
         ("kind", np.uint32),
         ("first_sample", np.uint32),
         ("sample_count", np.uint32),
-        ("reserved", np.uint32),
+        ("sensor_cell", np.uint32),
+        ("rtc_first_sample", np.uint32),
+        ("rtc_sample_count", np.uint32),
+        ("flags", np.uint32),
+        ("group_count", np.uint32),
         ("crest", np.float64),
         ("width", np.float64),
         ("discharge_coeff", np.float64),
@@ -155,6 +163,11 @@ STRUCTURE_DTYPE = np.dtype(
         ("amplitude", np.float64),
         ("start", np.float64),
         ("duration", np.float64),
+        ("aux0", np.float64),
+        ("aux1", np.float64),
+        ("aux2", np.float64),
+        ("aux3", np.float64),
+        ("aux4", np.float64),
     ],
     align=True,
 )
@@ -208,7 +221,7 @@ SECTION_GRAD_DTYPE = np.dtype(
     align=True,
 )
 
-_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56, 80, 32, 32, 24, 64, 24)
+_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56, 136, 32, 32, 24, 64, 24)
 _ACTUAL_ITEMSIZES = tuple(
     dt.itemsize
     for dt in (

@@ -294,11 +294,17 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                section_bins.empty() ? nullptr : section_bins.data(),
                cell_sections.data(),
                static_cast<Index>(section_tables.size())};
-    } else {
-        (void)cell_sections;
-        (void)section_tables;
-        (void)section_bins;
     }
+    const BoundarySample<T>* samples_ptr =
+        boundary_samples.empty() ? nullptr : boundary_samples.data();
+    const CellSection<T>* cell_sections_ptr =
+        cell_sections.empty() ? nullptr : cell_sections.data();
+    const SectionTableHeader<T>* section_tables_ptr =
+        section_tables.empty() ? nullptr : section_tables.data();
+    const SectionBin<T>* section_bins_ptr =
+        section_bins.empty() ? nullptr : section_bins.data();
+    const Index sec_table_count =
+        cell_sections.empty() ? Index{0} : static_cast<Index>(section_tables.size());
     const auto times = sample_times(options);
     const auto count = cells.size();
     const bool second_order = scheme == Scheme::second_order;
@@ -529,15 +535,20 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
             for (auto i = tile * structure_count / tiles;
                  i < (tile + 1) * structure_count / tiles; ++i) {
                 const auto st = structures[i];
+                if (st.group_count == 0) continue;
                 const auto first = input.ports[st.ports[0]];
                 const auto second = input.ports[st.ports[1]];
                 const auto f1 = endpoint_face(first, reconstructions[first.cell]);
                 const auto f2 = endpoint_face(second, reconstructions[second.cell]);
                 const auto s1 = sec(first.cell);
                 const auto s2 = sec(second.cell);
-                auto flux = structure_flux(face_geometry(f1), face_state(f1, s1), first,
-                                           face_geometry(f2), face_state(f2, s2), second,
-                                           st, forcing_time, boundary_samples.data(), s1, s2);
+                auto flux = structure_group_flux(
+                    face_geometry(f1), face_state(f1, s1), first,
+                    face_geometry(f2), face_state(f2, s2), second,
+                    structures.data(), static_cast<Index>(i), forcing_time,
+                    cells.data(), state_in.data(), samples_ptr,
+                    cell_sections_ptr, section_tables_ptr, section_bins_ptr, sec_table_count,
+                    s1, s2);
                 flux.first.momentum += f1.pressure_correction;
                 flux.second.momentum += f2.pressure_correction;
                 if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
@@ -741,12 +752,15 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     for (auto i = tile * structure_count / tiles;
                          i < (tile + 1) * structure_count / tiles; ++i) {
                         const auto st = structures[i];
+                        if (st.group_count == 0) continue;
                         const auto first = input.ports[st.ports[0]];
                         const auto second = input.ports[st.ports[1]];
-                        const auto flux = structure_flux(
+                        const auto flux = structure_group_flux(
                             cells[first.cell], current[first.cell], first,
                             cells[second.cell], current[second.cell], second,
-                            st, static_cast<T>(time), boundary_samples.data(),
+                            structures.data(), static_cast<Index>(i), static_cast<T>(time),
+                            cells.data(), current.data(), samples_ptr,
+                            cell_sections_ptr, section_tables_ptr, section_bins_ptr, sec_table_count,
                             sec(first.cell), sec(second.cell));
                         if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
                             invalid_ports[tile] = 1;
@@ -949,17 +963,30 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     }
     for (const auto& st : input.structures) {
         structures.push_back({{st.ports[0], st.ports[1]}, st.kind, st.first_sample, st.sample_count,
-                              st.reserved, as_float(st.crest, "structure crest"),
+                              st.sensor_cell, st.rtc_first_sample, st.rtc_sample_count,
+                              st.flags, st.group_count,
+                              as_float(st.crest, "structure crest"),
                               positive_float(st.width, "structure width"),
                               positive_float(st.discharge_coeff, "structure discharge_coeff"),
-                              as_float(st.base, "structure opening base"),
-                              as_float(st.amplitude, "structure opening amplitude"),
-                              as_float(st.start, "structure opening start"),
-                              as_float(st.duration, "structure opening duration")});
+                              as_float(st.base, "structure base"),
+                              as_float(st.amplitude, "structure amplitude"),
+                              as_float(st.start, "structure start"),
+                              as_float(st.duration, "structure duration"),
+                              as_float(st.aux0, "structure aux0"),
+                              as_float(st.aux1, "structure aux1"),
+                              as_float(st.aux2, "structure aux2"),
+                              as_float(st.aux3, "structure aux3"),
+                              as_float(st.aux4, "structure aux4")});
         for (Index j = 1; j < st.sample_count; ++j) {
             const Index i = st.first_sample + j;
             if (!(samples[i].time > samples[i - 1].time)) {
-                throw std::invalid_argument("structure opening series times are indistinguishable in FP32");
+                throw std::invalid_argument("structure series abscissae are indistinguishable in FP32");
+            }
+        }
+        for (Index j = 1; j < st.rtc_sample_count; ++j) {
+            const Index i = st.rtc_first_sample + j;
+            if (!(samples[i].time > samples[i - 1].time)) {
+                throw std::invalid_argument("structure RTC curve stages are indistinguishable in FP32");
             }
         }
     }
