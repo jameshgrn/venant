@@ -7,7 +7,7 @@ Apple-silicon Metal + NVIDIA CUDA (single- & multi-GPU sharded) + multicore CPU 
 - **SI units everywhere**: length/elevation/stage/depth in `m`, area in `m²`, discharge in `m³/s`, velocity in `m/s`, time in `s`, Manning roughness $n$ in `s/m^(1/3)` (`g = 9.80665 m/s²`).
 - **32-byte GPU cell ABI**: `sizeof(venant::Cell<float>) == 32` bytes (`sizeof(venant::Cell<double>) == sizeof(VenantCell) == 64` bytes). Never bloat `Cell<T>`.
 - **Reach orientation**: each reach runs from `"left"` (index `0`, `distance_m = 0`) to `"right"` (index `count - 1`, `distance_m = length`). `discharge` is signed along the reach (**positive toward `"right"`**, negative on flow reversal).
-- **All-regime ports, junctions, & wet/dry interiors**: interior cells, `"wall"` boundaries, `stage` boundaries, `discharge` boundaries, and 3-way `junctions` handle dry (`depth = 0`, perched tributaries, draining mudflats) and transcritical/supercritical (`Fr >= 1`) states without `NaN` crashes while conserving mass (`net.inspect(...)` flags dry/supercritical open ports as warnings).
+- **All-regime ports, junctions, structures, & wet/dry interiors**: interior cells, `"wall"`/`stage`/`discharge`/`normal`/`rating` boundaries, 3-way `junctions`, inline structures (`weir`, `gate`, `tide_gate`, `culvert`, `bridge`, `pump`, parallel compound groups, sensor-RTC), and quasi-2D storage cells/links handle dry (`depth = 0`, perched tributaries, draining mudflats) and transcritical/supercritical (`Fr >= 1`) states without `NaN` crashes while conserving mass (`net.inspect(...)` flags dry/supercritical open ports as warnings).
 - **Workflow rule for real rivers**: always run `net.warm_start()` (native C++ 1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known.
 
 ## Build & Selective Testing
@@ -33,14 +33,21 @@ uv run --no-sync ty check python tests benchmarks
 import duckdb
 import venant
 
-# Optional: fit surveyed (station_m, elevation_m) transect to trapezoid
-sec = venant.fit_transect(stations_m, elevations_m, stage_range=(2.0, 12.0), manning=0.028)
+# Optional: surveyed 3-zone compound cross-section (or fit_transect to trapezoid)
+xs = venant.CrossSection.from_transect(stations_m, elevations_m, manning=(0.06, 0.028, 0.06), banks=(40.0, 120.0))
 
 net = venant.Network()
-net.add_reach("main", dx=250.0, bed=bed_z, width=sec.width_m, side_slope=sec.side_slope,
-              manning=sec.manning, storage_depth=4.5, storage_slope=20.0, initial_stage=bed_z + 2.0)
+net.add_reach("main", dx=250.0, bed=bed_z, section=xs, initial_stage=bed_z + 2.0)
 net.add_series_boundary("main", "left", "discharge", times=[0.0, 86400.0], values=[800.0, 2400.0])
-net.add_pulse_boundary("main", "right", "stage", base=10.0)
+net.add_normal_boundary("main", "right", slope=2e-4)  # or add_rating_boundary / add_pulse_boundary(..., "stage")
+# Optional inline structures (stack multiple on the same reach pair for parallel compound dams) & sensor-RTC:
+# net.add_weir / add_gate(..., sensor=(reach, dist), control_stages=..., control_values=...) / add_tide_gate
+# net.add_culvert / add_bridge / add_pump(..., heads=..., discharges=..., sensor=...)
+# Optional quasi-2D floodplain storage cells (DEM hypsometry + levee/breach/inter-basin links):
+# curve = venant.StorageCurve.from_dem(dem_2d, cell_area_m2=100.0)
+# net.add_storage_cell("polder", curve=curve, initial_volume=0.0, rainfall=0.0)
+# net.add_levee_link("main", "polder", crest=12.0, length=500.0, start_m=1000.0, end_m=2000.0, kind="weir")
+# net.add_storage_link("polder", "polder_2", crest=11.0, width=40.0, kind="orifice", opening=1.5)
 # Optional point or distributed lateral inflows (> 0) and diversions/losses (< 0):
 net.add_lateral_series("main", times=[0.0, 86400.0], values=[-120.0, -350.0], distance_m=3000.0, name="diversion")
 net.add_lateral_pulse("main", base=25.0, start_m=500.0, end_m=2500.0, name="runoff")
@@ -86,11 +93,11 @@ ens = venant.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0
 # Query all runs at once in DuckDB:
 con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").show()
 ```
-Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`, `lateral_scale`, `source_scale:<name>`.
+Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `n_left`/`n_main`/`n_right` (and `*_scale`, `:<reach>`), `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`, `lateral_scale`, `source_scale:<name>`.
 
 ### 4. Checkpointed Discrete Adjoints, Batched `ensemble_vjp`, & PyTorch/JAX Bridges
 
-Compute exact discrete vector-Jacobian products (`VJPResult`: `forward`, `d_bed`, `d_width`, `d_side_slope`, `d_manning`, `d_storage_depth`, `d_storage_slope`, `d_initial_area`, `d_initial_discharge`, `d_boundary_base`, `d_boundary_samples`, `d_source_base`, `d_source_scale`) on `"cpu"`, `"metal"`, `"cuda"`, or `"cuda-fp64"`:
+Compute exact discrete vector-Jacobian products (`VJPResult`: `forward`, `d_bed`, `d_width`, `d_side_slope`, `d_manning`, `d_n_left`, `d_n_main`, `d_n_right`, `d_storage_depth`, `d_storage_slope`, `d_initial_area`, `d_initial_discharge`, `d_boundary_base`, `d_boundary_samples`, `d_source_base`, `d_source_scale`, `d_structure_crest`, `d_structure_width`, `d_structure_coeff`, `d_structure_base`, `d_storage_initial`, `d_storage_rainfall`, `d_storage_link_crest`, `d_storage_link_width`, `d_storage_link_coeff`) on `"cpu"`, `"metal"`, `"cuda"`, or `"cuda-fp64"`:
 
 ```python
 # Single-pass checkpointed forward + reverse loss gradient (ideal for L-BFGS-B inversion):
