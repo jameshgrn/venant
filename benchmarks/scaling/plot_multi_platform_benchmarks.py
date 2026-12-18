@@ -35,7 +35,13 @@ def _configure_style() -> None:
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
-            "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+            "font.sans-serif": ["Helvetica", "Helvetica Neue", "Arial", "DejaVu Sans"],
+            "mathtext.fontset": "custom",
+            "mathtext.rm": "Helvetica",
+            "mathtext.it": "Helvetica:italic",
+            "mathtext.bf": "Helvetica:bold",
+            "mathtext.sf": "Helvetica",
+            "mathtext.fallback": "stixsans",
             "font.size": 8.4,
             "axes.labelsize": 8.8,
             "xtick.labelsize": 7.6,

@@ -13,6 +13,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
+from matplotlib.legend_handler import HandlerTuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -32,7 +33,13 @@ def _configure_style() -> None:
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
-            "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+            "font.sans-serif": ["Helvetica", "Helvetica Neue", "Arial", "DejaVu Sans"],
+            "mathtext.fontset": "custom",
+            "mathtext.rm": "Helvetica",
+            "mathtext.it": "Helvetica:italic",
+            "mathtext.bf": "Helvetica:bold",
+            "mathtext.sf": "Helvetica",
+            "mathtext.fallback": "stixsans",
             "font.size": 8.5,
             "axes.labelsize": 8.8,
             "xtick.labelsize": 7.7,
@@ -110,50 +117,45 @@ def render_observed_rivers(repo_root: Path, out_dir: Path, artifact_dir: Path | 
     c2_ca = df_c2[df_c2["gauge"] == "cairo"].sort_values("archive_time")
     c1_ca = df_c1[df_c1["gauge"] == "cairo"].sort_values("archive_time")
 
-    ax_a.scatter(c2_tl["archive_time"], c2_tl["observed_stage_m"], s=9, marker="d", color=C_TEAL, zorder=4)
-    ax_a.plot(
+    sc_tl = ax_a.scatter(c2_tl["archive_time"], c2_tl["observed_stage_m"], s=9, marker="d", color=C_TEAL, zorder=4)
+    (ln_tl,) = ax_a.plot(
         c2_tl["archive_time"],
         c2_tl["modeled_stage_m"],
         color=C_TEAL,
         linewidth=1.35,
         zorder=3,
-        label="Thompson Ldg. 2nd (RMSE 1.73 m, ♦ obs.)",
     )
-    ax_a.plot(
+    (ln_tl_cal,) = ax_a.plot(
         corps_tl["archive_time"],
         corps_tl["modeled_stage_m"],
         color=C_TEAL,
         linestyle=":",
         linewidth=1.25,
         zorder=4,
-        label="Thompson Ldg. USACE n (cal., 0.55 m)",
     )
-    ax_a.scatter(c2_bp["archive_time"], c2_bp["observed_stage_m"], s=9, marker="^", color=C_OCHRE, zorder=4)
-    ax_a.plot(
+    sc_bp = ax_a.scatter(c2_bp["archive_time"], c2_bp["observed_stage_m"], s=9, marker="^", color=C_OCHRE, zorder=4)
+    (ln_bp,) = ax_a.plot(
         c2_bp["archive_time"],
         c2_bp["modeled_stage_m"],
         color=C_OCHRE,
         linewidth=1.35,
         zorder=3,
-        label="Birds Point 2nd (0.76 m, ▲ obs.)",
     )
-    ax_a.scatter(c2_ca["archive_time"], c2_ca["observed_stage_m"], s=11, color=C_INK, zorder=5)
-    ax_a.plot(
+    sc_ca = ax_a.scatter(c2_ca["archive_time"], c2_ca["observed_stage_m"], s=11, color=C_INK, zorder=5)
+    (ln_ca1,) = ax_a.plot(
         c1_ca["archive_time"],
         c1_ca["modeled_stage_m"],
         color=C_SLATE,
         linestyle="--",
         linewidth=1.1,
         zorder=3,
-        label="Cairo 1st (0.66 m)",
     )
-    ax_a.plot(
+    (ln_ca2,) = ax_a.plot(
         c2_ca["archive_time"],
         c2_ca["modeled_stage_m"],
         color=C_BLUE,
         linewidth=1.55,
         zorder=4,
-        label="Cairo 2nd (0.48 m, ● obs.)",
     )
     ax_a.set_ylabel("Water-surface elev. $\\eta$ (m NGVD29)")
     ax_a.set_xlabel("Date (Feb–Mar 1985, Miss.–Ohio)")
@@ -161,12 +163,21 @@ def render_observed_rivers(repo_root: Path, out_dir: Path, artifact_dir: Path | 
     ax_a.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
     ax_a.set_ylim(89.9, 102.3)
     ax_a.legend(
+        handles=[(ln_tl, sc_tl), ln_tl_cal, (ln_bp, sc_bp), ln_ca1, (ln_ca2, sc_ca)],
+        labels=[
+            "Thompson Ldg. 2nd / obs. (RMSE 1.73 m)",
+            "Thompson Ldg. USACE n (cal., 0.55 m)",
+            "Birds Point 2nd / obs. (0.76 m)",
+            "Cairo 1st (0.66 m)",
+            "Cairo 2nd / obs. (0.48 m)",
+        ],
+        handler_map={tuple: HandlerTuple(ndivide=None, pad=0.35)},
         loc="lower center",
         bbox_to_anchor=(0.50, -0.01),
         frameon=False,
         fontsize=5.6,
-        handlelength=1.35,
-        labelspacing=0.12,
+        handlelength=1.85,
+        labelspacing=0.14,
         borderpad=0.1,
     )
 
@@ -269,7 +280,7 @@ def render_observed_rivers(repo_root: Path, out_dir: Path, artifact_dir: Path | 
         ha="left",
     )
     ax_c.set_ylabel("Discharge $Q$ ($10^3$ m³/s)")
-    ax_c.set_xlabel("UTC date (Jan–Feb 2025, 64-reach N. Sac. Delta)")
+    ax_c.set_xlabel("UTC date (Jan–Feb 2025, 53-reach N. Sac. Delta)")
     ax_c.set_xticks(pd.to_datetime(["2025-01-30", "2025-02-01", "2025-02-03", "2025-02-05", "2025-02-07"]))
     ax_c.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
     ax_c.set_ylim(-4.15, 6.45)
