@@ -152,6 +152,7 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
                        device const LateralSource<float>* sources [[buffer(source_slot)]],
                        device const BoundarySample<float>* samples [[buffer(boundary_sample_slot)]],
                        device Volume* volumes [[buffer(volume_slot)]],
+                       device const float* storage_lat [[buffer(storage_lat_slot)]],
                        device atomic_uint& errors [[buffer(error_slot)]],
                        uint gid [[thread_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
@@ -230,9 +231,14 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
         float err = area_err_in[cell_index];
         float delta_a_total = delta_a_face;
         float dq1 = ratio * (left.momentum - right.left_momentum);
-        if (options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits)) {
-            const float q_lat = cell_lateral_q(cell_index, clock.forcing_time, options.sources,
-                                               source_bits, source_spans, sources, samples);
+        const bool has_src = options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits);
+        if (has_src || has_storage) {
+            const float q_src = has_src
+                                    ? cell_lateral_q(cell_index, clock.forcing_time, options.sources,
+                                                     source_bits, source_spans, sources, samples)
+                                    : 0.0f;
+            const float q_st = has_storage ? storage_lat[cell_index] : 0.0f;
+            const float q_lat = q_src + q_st;
             const float true_start_a = max(0.0f, stage_state.area - err);
             const float a_avail = max(0.0f, true_start_a + delta_a_face);
             const float u = venant::detail::water(cell, stage_state, sec).u;
@@ -245,12 +251,15 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
                 accumulate(delta_a_total, a, err);
             }
             dq1 += lat.delta_discharge;
-            const auto span = source_spans[cell_index];
-            const uint vol_idx = options.boundaries + span.volume_slot;
-            auto vol = volumes[vol_idx];
-            accumulate(0.5f * lat.volume, vol.net, vol.net_error);
-            accumulate(0.5f * abs(lat.volume), vol.gross, vol.gross_error);
-            volumes[vol_idx] = vol;
+            if (has_src) {
+                const auto span = source_spans[cell_index];
+                const uint vol_idx = options.boundaries + span.volume_slot;
+                auto vol = volumes[vol_idx];
+                const float src_vol = has_storage ? (lat.volume - dt * q_st) : lat.volume;
+                accumulate(0.5f * src_vol, vol.net, vol.net_error);
+                accumulate(0.5f * abs(src_vol), vol.gross, vol.gross_error);
+                volumes[vol_idx] = vol;
+            }
         } else {
             accumulate(delta_a_total, a, err);
         }
@@ -284,6 +293,7 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
                       device const LateralSource<float>* sources [[buffer(source_slot)]],
                       device const BoundarySample<float>* samples [[buffer(boundary_sample_slot)]],
                       device Volume* volumes [[buffer(volume_slot)]],
+                      device const float* storage_lat [[buffer(storage_lat_slot)]],
                       device atomic_uint& errors [[buffer(error_slot)]],
                       uint gid [[thread_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
@@ -364,21 +374,29 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
         float delta_a2 = delta_a_face2;
         float euler_area = stage_state.area + delta_a2;
         float dq2 = ratio * (left.momentum - right.left_momentum);
-        if (options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits)) {
-            const float q_lat2 = cell_lateral_q(cell_index, clock.forcing_time + dt, options.sources,
-                                                source_bits, source_spans, sources, samples);
+        const bool has_src = options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits);
+        if (has_src || has_storage) {
+            const float q_src2 = has_src
+                                     ? cell_lateral_q(cell_index, clock.forcing_time + dt, options.sources,
+                                                      source_bits, source_spans, sources, samples)
+                                     : 0.0f;
+            const float q_st2 = has_storage ? storage_lat[cell_index] : 0.0f;
+            const float q_lat2 = q_src2 + q_st2;
             const float a_avail2 = max(0.0f, stage_state.area + delta_a_face2);
             const float u2 = venant::detail::water(cell, stage_state, sec).u;
             const auto lat2 = venant::detail::resolve_lateral(cell, u2, a_avail2, q_lat2, dt);
             delta_a2 = lat2.clamped_to_dry ? -max(0.0f, stage_state.area) : (delta_a_face2 + lat2.delta_area);
             euler_area = lat2.clamped_to_dry ? 0.0f : (stage_state.area + delta_a2);
             dq2 += lat2.delta_discharge;
-            const auto span = source_spans[cell_index];
-            const uint vol_idx = options.boundaries + span.volume_slot;
-            auto vol = volumes[vol_idx];
-            accumulate(0.5f * lat2.volume, vol.net, vol.net_error);
-            accumulate(0.5f * abs(lat2.volume), vol.gross, vol.gross_error);
-            volumes[vol_idx] = vol;
+            if (has_src) {
+                const auto span = source_spans[cell_index];
+                const uint vol_idx = options.boundaries + span.volume_slot;
+                auto vol = volumes[vol_idx];
+                const float src_vol = has_storage ? (lat2.volume - dt * q_st2) : lat2.volume;
+                accumulate(0.5f * src_vol, vol.net, vol.net_error);
+                accumulate(0.5f * abs(src_vol), vol.gross, vol.gross_error);
+                volumes[vol_idx] = vol;
+            }
         }
         if (!(euler_area >= 0.0f && isfinite(euler_area) && isfinite(dq2))) {
             atomic_fetch_or_explicit(&errors, invalid_rk_stage, memory_order_relaxed);

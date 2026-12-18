@@ -429,6 +429,60 @@ void validate(const Case& input, const Options& options) {
             throw std::invalid_argument("lateral source series must cover the simulation time");
         }
     }
+    if (input.storage_cells.size() >= port_bit || input.storage_links.size() >= port_bit) {
+        throw std::invalid_argument("storage cell or link count exceeds 32-bit index capacity");
+    }
+    for (std::size_t si = 0; si < input.storage_cells.size(); ++si) {
+        const auto& sc = input.storage_cells[si];
+        if (!std::isfinite(sc.initial_volume) || sc.initial_volume < 0 || !std::isfinite(sc.rainfall)) {
+            throw std::invalid_argument("invalid storage cell initial volume or rainfall at index " + std::to_string(si));
+        }
+        const std::size_t first = sc.first_sample;
+        const std::size_t length = sc.sample_count;
+        if (length < 2 || input.boundary_samples.size() >= port_bit ||
+            first >= input.boundary_samples.size() || length > input.boundary_samples.size() - first) {
+            throw std::invalid_argument("invalid storage cell hypsometric curve span at index " + std::to_string(si));
+        }
+        for (std::size_t k = first; k < first + length; ++k) {
+            const auto pt = input.boundary_samples[k];
+            if (!std::isfinite(pt.time) || !std::isfinite(pt.value) || pt.value < 0 ||
+                (k == first && pt.value != 0.0) ||
+                (k != first && (!(pt.time > input.boundary_samples[k - 1].time) ||
+                                !(pt.value > input.boundary_samples[k - 1].value)))) {
+                throw std::invalid_argument(
+                    "storage cell curve requires strictly increasing elevations and volumes starting at 0");
+            }
+        }
+    }
+    for (std::size_t li = 0; li < input.storage_links.size(); ++li) {
+        const auto& l = input.storage_links[li];
+        if (l.mode > storage_link_basin || l.law > storage_law_culvert ||
+            l.target_idx >= input.storage_cells.size() ||
+            (l.mode == storage_link_river && l.source_idx >= count) ||
+            (l.mode == storage_link_basin && (l.source_idx >= input.storage_cells.size() || l.source_idx == l.target_idx))) {
+            throw std::invalid_argument("invalid storage link endpoints or mode at index " + std::to_string(li));
+        }
+        if (!std::isfinite(l.crest) || !std::isfinite(l.width) || !std::isfinite(l.discharge_coeff) ||
+            l.discharge_coeff <= 0 || !std::isfinite(l.aux0) || !std::isfinite(l.aux1) ||
+            !std::isfinite(l.aux2) || !std::isfinite(l.aux3)) {
+            throw std::invalid_argument("invalid storage link numeric parameters at index " + std::to_string(li));
+        }
+        if (l.law == storage_law_breach) {
+            if (l.width < 0 || l.aux1 < 0 || (l.width + l.aux1) <= 0 || l.aux3 < 0) {
+                throw std::invalid_argument("invalid breach storage link parameters at index " + std::to_string(li));
+            }
+        } else {
+            if (l.width <= 0) {
+                throw std::invalid_argument("storage link width must be positive at index " + std::to_string(li));
+            }
+            if (l.law == storage_law_orifice && l.aux0 <= 0) {
+                throw std::invalid_argument("orifice storage link requires positive opening height");
+            }
+            if (l.law == storage_law_culvert && (l.aux0 <= 0 || l.aux1 < 0 || l.aux2 < 0 || l.aux3 < 0)) {
+                throw std::invalid_argument("culvert storage link requires height > 0 and non-negative length/manning/loss");
+            }
+        }
+    }
 }
 
 namespace {

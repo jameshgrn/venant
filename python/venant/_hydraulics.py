@@ -52,12 +52,106 @@ if TYPE_CHECKING:
 __all__ = [
     "CrossSection",
     "FittedSection",
+    "StorageCurve",
     "fit_transect",
     "transect_properties",
     "warm_start_network",
 ]
 
 _STAGE_FIT_SAMPLES = 32
+
+
+@dataclass(frozen=True, slots=True)
+class StorageCurve:
+    """Piecewise-linear hypsometric volume(elevation) curve for a 0D floodplain storage cell."""
+
+    elevations: np.ndarray
+    volumes: np.ndarray
+
+    def __post_init__(self) -> None:
+        z = np.ascontiguousarray(self.elevations, dtype=np.float64)
+        v = np.ascontiguousarray(self.volumes, dtype=np.float64)
+        if z.ndim != 1 or v.ndim != 1 or z.shape != v.shape or len(z) < 2:
+            raise ValueError("StorageCurve requires 1D elevations and volumes arrays of equal length >= 2")
+        if not (np.isfinite(z).all() and np.isfinite(v).all()):
+            raise ValueError("StorageCurve elevations and volumes must be finite")
+        if not (np.diff(z) > 0.0).all():
+            raise ValueError("StorageCurve elevations must be strictly increasing")
+        if v[0] != 0.0 or not (np.diff(v) > 0.0).all():
+            raise ValueError("StorageCurve volumes must start at 0.0 and be strictly increasing")
+        z.setflags(write=False)
+        v.setflags(write=False)
+        object.__setattr__(self, "elevations", z)
+        object.__setattr__(self, "volumes", v)
+
+    @property
+    def floor_m(self) -> float:
+        return float(self.elevations[0])
+
+    def volume(self, stage: float) -> float:
+        """Evaluate storage volume (m^3) at stage (m), clamping at 0 below floor and extrapolating linearly above top."""
+        z = float(stage)
+        if z <= float(self.elevations[0]):
+            return 0.0
+        if z >= float(self.elevations[-1]):
+            surf = float(self.volumes[-1] - self.volumes[-2]) / float(self.elevations[-1] - self.elevations[-2])
+            return float(self.volumes[-1]) + (z - float(self.elevations[-1])) * surf
+        return float(np.interp(z, self.elevations, self.volumes))
+
+    def stage(self, volume: float) -> float:
+        """Invert storage volume (m^3) to water-surface elevation (m)."""
+        v = max(0.0, float(volume))
+        if v <= 0.0:
+            return float(self.elevations[0])
+        if v >= float(self.volumes[-1]):
+            surf = float(self.volumes[-1] - self.volumes[-2]) / float(self.elevations[-1] - self.elevations[-2])
+            return float(self.elevations[-1]) + (v - float(self.volumes[-1])) / surf
+        return float(np.interp(v, self.volumes, self.elevations))
+
+    @classmethod
+    def from_dem(
+        cls,
+        dem_m: Any,
+        cell_area_m2: float,
+        *,
+        bins: int = 32,
+        nodata: float | None = None,
+    ) -> StorageCurve:
+        """Build a hypsometric `StorageCurve` from a 1D/2D DEM elevation array and pixel area (m^2)."""
+        area_px = float(cell_area_m2)
+        if not (np.isfinite(area_px) and area_px > 0.0):
+            raise ValueError(f"cell_area_m2 must be finite and positive, got {area_px}")
+        if bins < 1:
+            raise ValueError(f"bins must be >= 1, got {bins}")
+        raw = np.asarray(dem_m, dtype=np.float64).ravel()
+        mask = np.isfinite(raw)
+        if nodata is not None:
+            mask &= raw != float(nodata)
+        z_valid = np.sort(raw[mask])
+        if z_valid.size == 0:
+            raise ValueError("DEM contains no valid finite pixels")
+        z_min = float(z_valid[0])
+        z_max = float(z_valid[-1])
+        if z_max <= z_min:
+            return cls(
+                elevations=np.array([z_min, z_min + 1.0], dtype=np.float64),
+                volumes=np.array([0.0, float(z_valid.size) * area_px], dtype=np.float64),
+            )
+        z_knots = np.linspace(z_min, z_max, int(bins) + 1, dtype=np.float64)
+        prefix = np.concatenate(([0.0], np.cumsum(z_valid)))
+        counts = np.searchsorted(z_valid, z_knots, side="left")
+        vols = area_px * (counts * z_knots - prefix[counts])
+        vols[0] = 0.0
+        keep_z = [float(z_knots[0])]
+        keep_v = [0.0]
+        for zk, vk in zip(z_knots[1:], vols[1:]):
+            if float(vk) > keep_v[-1] and float(zk) > keep_z[-1]:
+                keep_z.append(float(zk))
+                keep_v.append(float(vk))
+        if len(keep_z) < 2:
+            keep_z.append(z_max + 1.0)
+            keep_v.append(float(z_valid.size) * area_px)
+        return cls(elevations=np.asarray(keep_z, dtype=np.float64), volumes=np.asarray(keep_v, dtype=np.float64))
 
 
 @dataclass(frozen=True, slots=True)

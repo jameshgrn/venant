@@ -22,6 +22,8 @@ struct Case {
     std::vector<CellSection<double>> cell_sections;
     std::vector<SectionTableHeader<double>> section_tables;
     std::vector<SectionBin<double>> section_bins;
+    std::vector<StorageCell<double>> storage_cells;
+    std::vector<StorageLink<double>> storage_links;
 };
 
 struct Trajectory;
@@ -50,6 +52,11 @@ struct Sample {
     double discharge;
 };
 
+struct StorageSample {
+    double stage;
+    double volume;
+};
+
 struct Result {
     std::string device;
     double gpu_seconds = 0.0;
@@ -58,6 +65,8 @@ struct Result {
     double gross_boundary_volume = 0.0; // Time integral of absolute flow at each external port.
     std::vector<Sample> samples; // Time-major, then in Case::gauges order, including t=0.
     std::vector<State<double>> final;
+    std::vector<StorageSample> storage_samples; // Time-major, then in Case::storage_cells order, including t=0.
+    std::vector<double> storage_final;
 };
 
 // Run only validated cases. Both implementations clip steps at output times.

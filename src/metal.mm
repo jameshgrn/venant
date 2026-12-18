@@ -23,7 +23,7 @@ enum BufferSlot : Index {
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     source_bits_slot, source_span_slot, source_slot, structure_slot,
     cell_section_slot, section_table_slot, section_bin_slot,
-    buffer_count, rk_phase_slot = buffer_count
+    storage_lat_slot, buffer_count, rk_phase_slot = buffer_count
 };
 
 struct DeviceOptions {
@@ -66,6 +66,18 @@ struct DeviceSample {
     float discharge;
 };
 
+struct StorageOptions {
+    Index storage_count;
+    Index storage_link_count;
+    Index second_order;
+    Index volume_index;
+};
+
+struct DeviceStorageSample {
+    float stage;
+    float volume;
+};
+
 static_assert(rk_phase_slot < 31);
 static_assert(sizeof(Index) == 4 && sizeof(float) == 4);
 static_assert(sizeof(Cell<float>) == 32 && sizeof(State<float>) == 8);
@@ -76,9 +88,12 @@ static_assert(sizeof(Links) == 8 && sizeof(Port) == 8 && sizeof(Junction) == 12)
 static_assert(sizeof(Boundary<float>) == 32 && sizeof(BoundarySample<float>) == 8);
 static_assert(sizeof(LateralSource<float>) == 36 && sizeof(SourceSpan) == 12);
 static_assert(sizeof(Structure<float>) == 88);
+static_assert(sizeof(StorageCell<float>) == 16);
+static_assert(sizeof(StorageLink<float>) == 52);
 static_assert(sizeof(PortFlux<float>) == 8);
 static_assert(sizeof(DeviceOptions) == 44 && sizeof(Clock) == 24);
 static_assert(sizeof(Interval) == 8 && sizeof(Volume) == 16 && sizeof(DeviceSample) == 8);
+static_assert(sizeof(StorageOptions) == 16 && sizeof(DeviceStorageSample) == 8);
 
 std::string error_text(NSError* error) {
     if (const char* text = [[error localizedDescription] UTF8String]) {
@@ -107,9 +122,10 @@ id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> librar
     return result;
 }
 
-MTLFunctionConstantValues* table_constants(bool use_tables) {
+MTLFunctionConstantValues* pipeline_constants(bool use_tables, bool use_storage) {
     MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
     [constants setConstantValue:&use_tables type:MTLDataTypeBool atIndex:0];
+    [constants setConstantValue:&use_storage type:MTLDataTypeBool atIndex:1];
     return constants;
 }
 
@@ -121,8 +137,10 @@ struct ForwardPipelines {
     id<MTLComputePipelineState> initial = nil;
     id<MTLComputePipelineState> predict = nil;
     id<MTLComputePipelineState> sample = nil;
+    id<MTLComputePipelineState> storage_step = nil;
     id<MTLComputePipelineState> save_clock = nil;
     id<MTLComputePipelineState> save_state = nil;
+    id<MTLComputePipelineState> save_storage = nil;
 };
 
 struct CachedLibrary {
@@ -130,6 +148,7 @@ struct CachedLibrary {
     id<MTLComputePipelineState> choose = nil;
     id<MTLComputePipelineState> save_clock = nil;
     id<MTLComputePipelineState> save_state = nil;
+    id<MTLComputePipelineState> save_storage = nil;
     struct Specialized {
         id<MTLComputePipelineState> reduction = nil;
         id<MTLComputePipelineState> initial = nil;
@@ -139,11 +158,13 @@ struct CachedLibrary {
         id<MTLComputePipelineState> predict_second = nil;
         id<MTLComputePipelineState> update_second = nil;
         id<MTLComputePipelineState> sample_second = nil;
-    } specialized[2];
+        id<MTLComputePipelineState> storage_step = nil;
+    } specialized[4];
 };
 
 ForwardPipelines forward_pipelines(id<MTLDevice> device, const std::filesystem::path& metallib,
-                                   bool second_order, bool use_tables, bool need_trace) {
+                                   bool second_order, bool use_tables, bool use_storage,
+                                   bool need_trace) {
     static auto& mu = *new std::mutex();
     static auto& cache = *new std::unordered_map<std::string, CachedLibrary>();
     std::lock_guard<std::mutex> lock(mu);
@@ -177,14 +198,14 @@ ForwardPipelines forward_pipelines(id<MTLDevice> device, const std::filesystem::
     auto get_specialized = [&](__strong id<MTLComputePipelineState>& slot, NSString* name) -> id<MTLComputePipelineState> {
         if (!slot) {
             if (!constants) {
-                constants = table_constants(use_tables);
+                constants = pipeline_constants(use_tables, use_storage);
             }
             slot = pipeline(device, entry.library, name, constants);
         }
         return slot;
     };
 
-    auto& spec = entry.specialized[use_tables ? 1 : 0];
+    auto& spec = entry.specialized[(use_tables ? 2 : 0) | (use_storage ? 1 : 0)];
     ForwardPipelines out;
     out.reduction = get_specialized(spec.reduction, @"initial_cfl");
     out.choose = get_plain(entry.choose, @"choose_step");
@@ -198,9 +219,15 @@ ForwardPipelines forward_pipelines(id<MTLDevice> device, const std::filesystem::
         out.endpoints = get_specialized(spec.endpoints_first, @"endpoint_series_fluxes");
         out.update = get_specialized(spec.update_first, @"update_cells");
     }
+    if (use_storage) {
+        out.storage_step = get_specialized(spec.storage_step, @"storage_step");
+    }
     if (need_trace) {
         out.save_clock = get_plain(entry.save_clock, @"save_clock");
         out.save_state = get_plain(entry.save_state, @"save_state");
+        if (use_storage) {
+            out.save_storage = get_plain(entry.save_storage, @"save_storage");
+        }
     }
     return out;
 }
@@ -384,8 +411,12 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             ? Index{0}
             : as_index(input.section_tables.size());
         const bool use_tables = section_table_count != 0;
+        const std::size_t storage_count = input.storage_cells.size();
+        const bool use_storage = storage_count != 0;
+        const Index storage_count_u32 = as_index(storage_count);
+        const Index storage_link_count_u32 = as_index(input.storage_links.size());
         const auto pipes = forward_pipelines(
-            device, metallib, second_order, use_tables, options.trace != nullptr);
+            device, metallib, second_order, use_tables, use_storage, options.trace != nullptr);
         const auto reduction = pipes.reduction;
         const auto choose = pipes.choose;
         const auto endpoints = pipes.endpoints;
@@ -393,6 +424,8 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         const auto initial = pipes.initial;
         const auto predict = pipes.predict;
         const auto sample = pipes.sample;
+        const auto storage_step_pipe = pipes.storage_step;
+        const auto save_storage_pipe = pipes.save_storage;
         if (second_order && [predict threadExecutionWidth] != [update threadExecutionWidth]) {
             throw std::runtime_error("mismatched Metal SIMD width");
         }
@@ -422,7 +455,11 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         if (!input.gauges.empty() && times.size() > std::numeric_limits<Index>::max() / input.gauges.size()) {
             throw std::invalid_argument("too many Metal hydrograph samples");
         }
+        if (use_storage && times.size() > std::numeric_limits<Index>::max() / storage_count) {
+            throw std::invalid_argument("too many Metal storage samples");
+        }
         const auto sample_count = times.size() * input.gauges.size();
+        const auto storage_sample_count = times.size() * storage_count;
         const auto interval_count = as_index(times.size() - 1);
 
         std::vector<Index> source_bits((input.cells.size() + 31) / 32, 0);
@@ -465,7 +502,8 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         buffers[clock_slot] = buffer<Clock>(device, 1, @"Clock");
         buffers[partial_slot] = buffer<float>(device, update_groups, @"CFL partial maxima");
         buffers[interval_slot] = buffer<Interval>(device, interval_count, @"Output intervals");
-        const std::size_t volume_count = input.boundaries.size() + active_source_cells;
+        const std::size_t volume_count = input.boundaries.size() + active_source_cells + (use_storage ? 1 : 0);
+        const Index storage_vol_index = as_index(input.boundaries.size() + active_source_cells);
         buffers[volume_slot] = buffer<Volume>(device, volume_count, @"Boundary volumes");
         buffers[gauge_slot] = upload(device, input.gauges, @"Gauge locations");
         buffers[sample_slot] = buffer<DeviceSample>(device, sample_count, @"Hydrograph samples");
@@ -473,9 +511,28 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         buffers[area_err_in_slot] = buffer<float>(device, input.cells.size(), @"Area error A");
         buffers[area_err_out_slot] = buffer<float>(device, input.cells.size(), @"Area error B");
         buffers[source_bits_slot] = upload(device, source_bits, @"Lateral source bitset");
+        buffers[storage_lat_slot] = buffer<float>(
+            device, use_storage ? input.cells.size() : 1, @"Storage lateral exchange");
+        std::fill_n(contents<float>(buffers[storage_lat_slot]), use_storage ? input.cells.size() : 1, 0.0f);
         if (second_order) {
             buffers[rk_stage_slot] = buffer<State<float>>(device, input.cells.size(), @"RK predictor");
             buffers[rk_delta_area_slot] = buffer<RKCarry<float>>(device, input.cells.size(), @"RK predictor carry");
+        }
+        id<MTLBuffer> storage_cells_buf = nil;
+        id<MTLBuffer> storage_links_buf = nil;
+        id<MTLBuffer> storage_vol_buf = nil;
+        id<MTLBuffer> storage_mid_buf = nil;
+        id<MTLBuffer> storage_q0_buf = nil;
+        id<MTLBuffer> storage_q1_buf = nil;
+        id<MTLBuffer> storage_samples_buf = nil;
+        if (use_storage) {
+            storage_cells_buf = buffer<StorageCell<float>>(device, storage_count, @"Storage cells");
+            storage_links_buf = buffer<StorageLink<float>>(device, input.storage_links.size(), @"Storage links");
+            storage_vol_buf = buffer<float>(device, storage_count, @"Storage volumes");
+            storage_mid_buf = buffer<float>(device, storage_count, @"Storage RK mid volumes");
+            storage_q0_buf = buffer<float>(device, storage_count, @"Storage net flows phase 0");
+            storage_q1_buf = buffer<float>(device, storage_count, @"Storage net flows phase 1");
+            storage_samples_buf = buffer<DeviceStorageSample>(device, storage_sample_count, @"Storage samples");
         }
 
         auto* cells = contents<Cell<float>>(buffers[cell_slot]);
@@ -555,6 +612,57 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                 }
             }
         }
+        if (use_storage) {
+            auto* storage_cells = contents<StorageCell<float>>(storage_cells_buf);
+            auto* storage_vol = contents<float>(storage_vol_buf);
+            auto* storage_mid = contents<float>(storage_mid_buf);
+            auto* storage_q0 = contents<float>(storage_q0_buf);
+            auto* storage_q1 = contents<float>(storage_q1_buf);
+            auto* storage_samples_raw = contents<DeviceStorageSample>(storage_samples_buf);
+            for (std::size_t i = 0; i < storage_count; ++i) {
+                const auto& sc = input.storage_cells[i];
+                for (Index j = 1; j < sc.sample_count; ++j) {
+                    const Index index = sc.first_sample + j;
+                    if (!(boundary_samples[index].time > boundary_samples[index - 1].time) ||
+                        !(boundary_samples[index].value > boundary_samples[index - 1].value)) {
+                        throw std::invalid_argument(
+                            "storage cell elevation-volume knots are indistinguishable in Metal FP32");
+                    }
+                }
+                const float v0 = as_float(sc.initial_volume);
+                storage_cells[i] = {sc.first_sample, sc.sample_count, v0, as_float(sc.rainfall)};
+                storage_vol[i] = v0;
+                storage_mid[i] = v0;
+                storage_q0[i] = 0.0f;
+                storage_q1[i] = 0.0f;
+                const auto sh = storage_stage_and_area<float>(
+                    sc.first_sample, sc.sample_count, v0, boundary_samples);
+                storage_samples_raw[i] = {sh.stage, v0};
+            }
+            auto* storage_links = contents<StorageLink<float>>(storage_links_buf);
+            if (input.storage_links.empty()) {
+                storage_links[0] = {};
+            } else {
+                for (std::size_t i = 0; i < input.storage_links.size(); ++i) {
+                    const auto& sl = input.storage_links[i];
+                    const float width_f = sl.law == storage_law_breach
+                        ? as_float(sl.width)
+                        : positive_float(sl.width);
+                    const float aux0_f = (sl.law == storage_law_orifice || sl.law == storage_law_culvert)
+                        ? positive_float(sl.aux0)
+                        : as_float(sl.aux0);
+                    storage_links[i] = {
+                        sl.mode, sl.law, sl.source_idx, sl.target_idx, sl.src_deg, sl.tgt_deg,
+                        as_float(sl.crest), width_f, positive_float(sl.discharge_coeff),
+                        aux0_f, as_float(sl.aux1), as_float(sl.aux2), as_float(sl.aux3)
+                    };
+                }
+            }
+        }
+        const StorageOptions storage_opts{
+            storage_count_u32, storage_link_count_u32,
+            second_order ? Index{1} : Index{0}, storage_vol_index
+        };
         auto* cell_sections = contents<CellSection<float>>(buffers[cell_section_slot]);
         if (input.cell_sections.empty()) {
             cell_sections[0] = {invalid_section, 0, 0.0f, 0.0f, 0.0f};
@@ -613,10 +721,32 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         const auto bytes = 3 * input.cells.size() * sizeof(float);
         const unsigned windows = bytes <= (8u << 20) ? 4 : 1;
         id<MTLBuffer> clocks = nil;
+        id<MTLBuffer> storage_page = nil;
         if (trace) {
             trace->compensated = true;
             clocks = buffer<Clock>(device, windows * Trajectory::window, @"Step clocks");
+            if (use_storage) {
+                storage_page = buffer<float>(device, windows * storage_count, @"Storage checkpoints");
+            }
         }
+        auto dispatch_storage = [&](id<MTLComputeCommandEncoder> enc) {
+            static constexpr Index kStorageSlots[8] = {
+                link_slot, port_slot, boundary_slot, junction_slot,
+                flux_slot, partial_slot, interval_slot, gauge_slot
+            };
+            [enc setBuffer:storage_cells_buf offset:0 atIndex:link_slot];
+            [enc setBuffer:storage_links_buf offset:0 atIndex:port_slot];
+            [enc setBuffer:storage_vol_buf offset:0 atIndex:boundary_slot];
+            [enc setBuffer:storage_mid_buf offset:0 atIndex:junction_slot];
+            [enc setBuffer:storage_q0_buf offset:0 atIndex:flux_slot];
+            [enc setBuffer:storage_q1_buf offset:0 atIndex:partial_slot];
+            [enc setBuffer:storage_samples_buf offset:0 atIndex:interval_slot];
+            [enc setBytes:&storage_opts length:sizeof(storage_opts) atIndex:gauge_slot];
+            dispatch(enc, storage_step_pipe, 1, 1);
+            for (Index slot : kStorageSlots) {
+                [enc setBuffer:buffers[slot] offset:0 atIndex:slot];
+            }
+        };
         const unsigned default_steps = trace ? Trajectory::window : options.batch_steps != 0
             ? options.batch_steps
             : static_cast<unsigned>(std::clamp<std::size_t>(
@@ -664,6 +794,16 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                         [encoder setBuffer:page offset:(step/Trajectory::window)*bytes atIndex:rk_phase_slot];
                         dispatch(encoder,snapshot,groups_for(input.cells.size(),128),128);
                     }
+                    if (trace && use_storage && step % Trajectory::window == 0) {
+                        [encoder setBuffer:storage_vol_buf offset:0 atIndex:boundary_slot];
+                        [encoder setBuffer:storage_page
+                                    offset:(step / Trajectory::window) * storage_count * sizeof(float)
+                                   atIndex:rk_phase_slot];
+                        [encoder setBytes:&storage_count_u32 length:sizeof(storage_count_u32) atIndex:gauge_slot];
+                        dispatch(encoder, save_storage_pipe, groups_for(storage_count, 128), 128);
+                        [encoder setBuffer:buffers[boundary_slot] offset:0 atIndex:boundary_slot];
+                        [encoder setBuffer:buffers[gauge_slot] offset:0 atIndex:gauge_slot];
+                    }
                     // The previous update supplied the CFL partials for this step.
                     dispatch(encoder, choose, 1, choose_width);
                     if (trace) {
@@ -671,17 +811,27 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                         dispatch(encoder, save, 1, 1);
                     }
                     if (second_order) {
-                        if (endpoint_groups != 0) {
+                        if (endpoint_groups != 0 || use_storage) {
                             const Index phase = 0;
                             [encoder setBytes:&phase length:sizeof(phase) atIndex:rk_phase_slot];
-                            dispatch(encoder, endpoints, endpoint_groups, endpoint_width);
+                            if (endpoint_groups != 0) {
+                                dispatch(encoder, endpoints, endpoint_groups, endpoint_width);
+                            }
+                            if (use_storage) {
+                                dispatch_storage(encoder);
+                            }
                         }
                         dispatch(encoder, predict, update_groups, update_width);
-                        if (endpoint_groups != 0) {
+                        if (endpoint_groups != 0 || use_storage) {
                             [encoder setBuffer:buffers[rk_stage_slot] offset:0 atIndex:state_in_slot];
                             const Index phase = 1;
                             [encoder setBytes:&phase length:sizeof(phase) atIndex:rk_phase_slot];
-                            dispatch(encoder, endpoints, endpoint_groups, endpoint_width);
+                            if (endpoint_groups != 0) {
+                                dispatch(encoder, endpoints, endpoint_groups, endpoint_width);
+                            }
+                            if (use_storage) {
+                                dispatch_storage(encoder);
+                            }
                             [encoder setBuffer:in_buf offset:0 atIndex:state_in_slot];
                         }
                         dispatch(encoder, update, update_groups, update_width);
@@ -691,6 +841,11 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     } else {
                         if (endpoint_groups != 0) {
                             dispatch(encoder, endpoints, endpoint_groups, endpoint_width);
+                        }
+                        if (use_storage) {
+                            const Index phase = 0;
+                            [encoder setBytes:&phase length:sizeof(phase) atIndex:rk_phase_slot];
+                            dispatch_storage(encoder);
                         }
                         dispatch(encoder, update, update_groups, update_width);
                     }
@@ -726,6 +881,13 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                         });
                         for (unsigned j=0; j<clock->steps-previous_steps; j+=Trajectory::window)
                             trace->snapshots.push_back({owner,(j/Trajectory::window)*bytes});
+                    }
+                    if (use_storage) {
+                        const auto* raw_storage = contents<float>(storage_page);
+                        for (unsigned j = 0; j < clock->steps - previous_steps; j += Trajectory::window) {
+                            const float* src = raw_storage + (j / Trajectory::window) * storage_count;
+                            trace->storage_checkpoints.emplace_back(src, src + storage_count);
+                        }
                     }
                     const auto* recorded = contents<Clock>(clocks);
                     for (unsigned j = 0; j < clock->steps - previous_steps; ++j) {
@@ -766,6 +928,25 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             const double area = std::max(0.0, static_cast<double>(final[i].area) - final_err[i]);
             result.final.push_back({area, final[i].discharge});
         }
+        if (use_storage) {
+            const auto* s_samples = contents<DeviceStorageSample>(storage_samples_buf);
+            result.storage_samples.reserve(storage_sample_count);
+            for (std::size_t i = 0; i < storage_sample_count; ++i) {
+                const auto s = s_samples[i];
+                if (!std::isfinite(s.stage) || !std::isfinite(s.volume)) {
+                    throw std::runtime_error("Metal solver generated a nonfinite storage sample");
+                }
+                result.storage_samples.push_back({s.stage, s.volume});
+            }
+            const auto* s_final = contents<float>(storage_vol_buf);
+            result.storage_final.reserve(storage_count);
+            for (std::size_t i = 0; i < storage_count; ++i) {
+                if (!std::isfinite(s_final[i])) {
+                    throw std::runtime_error("Metal solver generated a nonfinite final storage volume");
+                }
+                result.storage_final.push_back(s_final[i]);
+            }
+        }
         return result;
     }
 }
@@ -775,9 +956,10 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
 #include "venant/device_record.hpp"
 
 namespace venant {
-void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge) {
+void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge,
+                   const double* storage_stage, const double* storage_volume) {
     @autoreleasepool {
-        reverse::Record<float> r(tr,g,stage,discharge);
+        reverse::Record<float> r(tr,g,stage,discharge,storage_stage,storage_volume);
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
         NSError* error = nil;
@@ -791,7 +973,9 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
             pipeline(device,library,@"va_prepare"), pipeline(device,library,@"va_evolve"),
             pipeline(device,library,@"va_inject"), pipeline(device,library,@"va_update"),
             pipeline(device,library,@"va_faces"), pipeline(device,library,@"va_recon"),
-            pipeline(device,library,@"va_rtc"), pipeline(device,library,@"va_time")};
+            pipeline(device,library,@"va_rtc"), pipeline(device,library,@"va_time"),
+            pipeline(device,library,@"va_storage_fwd"), pipeline(device,library,@"va_storage_obs"),
+            pipeline(device,library,@"va_storage_bar")};
         auto nodes = upload(device,r.nodes,@"Pullback nodes");
         auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+1),@"Replay");
         auto loads = upload(device,r.loads,@"Forcing");
@@ -802,6 +986,15 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         if (r.section_tables.empty()) *contents<SectionTableHeader<float>>(sec_tables) = {0, 0, 0.0f, 0.0f};
         auto sec_bins = upload(device,r.section_bins,@"Section bins");
         if (r.section_bins.empty()) *contents<SectionBin<float>>(sec_bins) = {};
+        auto snodes = upload(device,r.storage_nodes,@"Storage adjoint nodes");
+        if (r.storage_nodes.empty()) *contents<reverse::StorageNode<float>>(snodes) = {};
+        auto sframes = buffer<reverse::StorageFrame<float>>(
+            device,std::max<std::size_t>(1,r.storage_nodes.size())*(Trajectory::window+1),@"Storage replay");
+        if (r.storage_nodes.empty()) *contents<reverse::StorageFrame<float>>(sframes) = {};
+        auto slinks = upload(device,r.storage_links,@"Storage link adjoints");
+        if (r.storage_links.empty()) *contents<reverse::StorageLinkNode<float>>(slinks) = {};
+        auto sobs = upload(device,r.storage_obs,@"Storage observations");
+        if (r.storage_obs.empty()) *contents<reverse::StorageObs<float>>(sobs) = {};
         id<MTLBuffer> buffers[] = {nodes,frames,upload(device,r.ends,@"Ports"),loads,
                                    upload(device,r.ticks,@"Steps"),upload(device,r.obs,@"Observations"),
                                    time,rsamples,structs};
@@ -819,12 +1012,18 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         r.execute([&](const Trajectory::Snapshot* checkpoint) {
             if (!checkpoint)
                 std::copy(r.initial.begin(),r.initial.end(),contents<reverse::Frame<float>>(frames));
+            if (r.p.storage_count)
+                std::copy(r.storage_initial.begin(),r.storage_initial.end(),contents<reverse::StorageFrame<float>>(sframes));
             commands = [queue commandBuffer];
             enc = [commands computeCommandEncoder];
             if (!enc) throw std::runtime_error("failed to encode Metal reverse step");
             for (unsigned i=0; i<9; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:1+i];
             [enc setBuffer:sec_tables offset:0 atIndex:11];
             [enc setBuffer:sec_bins offset:0 atIndex:12];
+            [enc setBuffer:snodes offset:0 atIndex:13];
+            [enc setBuffer:sframes offset:0 atIndex:14];
+            [enc setBuffer:slinks offset:0 atIndex:15];
+            [enc setBuffer:sobs offset:0 atIndex:16];
             if (checkpoint) {
                 [enc setBytes:&r.p length:sizeof(r.p) atIndex:0];
                 [enc setBuffer:(__bridge id<MTLBuffer>)checkpoint->page.get() offset:checkpoint->offset atIndex:10];
@@ -837,13 +1036,17 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
             [enc endEncoding];
             [commands commit];
             [pending addObject:commands];
-            if (paged || pending.count >= 32) drain();
+            if (paged || r.p.storage_count > 0 || pending.count >= 32) drain();
         });
         drain();
         std::copy_n(contents<reverse::Node<float>>(nodes),r.nodes.size(),r.nodes.data());
         std::copy_n(contents<reverse::Load<float>>(loads),r.loads.size(),r.loads.data());
         if (!r.structs.empty())
             std::copy_n(contents<reverse::StructNode<float>>(structs),r.structs.size(),r.structs.data());
+        if (!r.storage_nodes.empty())
+            std::copy_n(contents<reverse::StorageNode<float>>(snodes),r.storage_nodes.size(),r.storage_nodes.data());
+        if (!r.storage_links.empty())
+            std::copy_n(contents<reverse::StorageLinkNode<float>>(slinks),r.storage_links.size(),r.storage_links.data());
         r.collect(g);
     }
 }

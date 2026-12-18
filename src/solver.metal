@@ -13,7 +13,7 @@ enum BufferSlot : uint {
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     source_bits_slot, source_span_slot, source_slot, structure_slot,
     cell_section_slot, section_table_slot, section_bin_slot,
-    rk_phase_slot
+    storage_lat_slot, rk_phase_slot
 };
 
 struct DeviceOptions {
@@ -51,12 +51,20 @@ struct Volume {
     float gross_error;
 };
 
+struct StorageOptions {
+    uint storage_count;
+    uint storage_link_count;
+    uint second_order;
+    uint volume_index;
+};
+
 constant uint invalid_state = 1;
 constant uint invalid_flux = 2;
 constant uint invalid_step = 4;
 constant uint invalid_rk_stage = 8;
 
 constant bool has_tables [[function_constant(0)]];
+constant bool has_storage [[function_constant(1)]];
 
 inline Section<float> cell_sec(uint idx, uint table_count,
                                device const CellSection<float>* cs,
@@ -365,6 +373,7 @@ inline State<float> step_cell(uint index, Cell<float> cell, Section<float> sec, 
                               device const uint* source_bits, device const SourceSpan* source_spans,
                               device const LateralSource<float>* sources,
                               device const BoundarySample<float>* samples,
+                              device const float* storage_lat,
                               device const CellSection<float>* cell_sections,
                               device const SectionTableHeader<float>* section_tables,
                               device const SectionBin<float>* section_bins) {
@@ -376,12 +385,15 @@ inline State<float> step_cell(uint index, Cell<float> cell, Section<float> sec, 
     const auto right = right_face(link.right, cell, water, sec, section_table_count, cells, input, fluxes,
                                   cell_sections, section_tables, section_bins);
     float err = area_err_in[index];
-    if (source_count != 0 && has_cell_source(index, source_count, source_bits)) {
-        const float q_lat = cell_lateral_q(index, forcing_time, source_count,
-                                           source_bits, source_spans, sources, samples);
+    const bool has_src = source_count != 0 && has_cell_source(index, source_count, source_bits);
+    if (has_src || has_storage) {
+        const float q_src = has_src ? cell_lateral_q(index, forcing_time, source_count,
+                                                     source_bits, source_spans, sources, samples)
+                                    : 0.0f;
+        const float q_st = has_storage ? storage_lat[index] : 0.0f;
         venant::detail::LateralIncrement<float> lat{};
         return advance_compensated_lateral<false>(
-            cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat, sec).state;
+            cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_src + q_st, dt, lat, sec).state;
     }
     return advance_compensated<false>(cell, state, err, left, {right.mass, right.left_momentum}, dt, sec).state;
 }
@@ -410,6 +422,7 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                          device const LateralSource<float>* sources [[buffer(source_slot)]],
                          device const BoundarySample<float>* boundary_samples [[buffer(boundary_sample_slot)]],
                          device Volume* volumes [[buffer(volume_slot)]],
+                         device const float* storage_lat [[buffer(storage_lat_slot)]],
                          device atomic_uint& errors [[buffer(error_slot)]],
                          uint gid [[thread_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]],
@@ -453,18 +466,25 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                                           cell_sections, section_tables, section_bins);
         float err = area_err_in[cell_index];
         venant::detail::UpdatedCell<float> update;
-        if (options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits)) {
-            const float q_lat = cell_lateral_q(cell_index, clock.forcing_time, options.sources,
-                                               source_bits, source_spans, sources, boundary_samples);
+        const bool has_src = options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits);
+        if (has_src || has_storage) {
+            const float q_src = has_src
+                                    ? cell_lateral_q(cell_index, clock.forcing_time, options.sources,
+                                                     source_bits, source_spans, sources, boundary_samples)
+                                    : 0.0f;
+            const float q_st = has_storage ? storage_lat[cell_index] : 0.0f;
             venant::detail::LateralIncrement<float> lat{};
             update = advance_compensated_lateral<true>(
-                cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat, sec);
-            const auto span = source_spans[cell_index];
-            const uint vol_idx = options.boundaries + span.volume_slot;
-            auto vol = volumes[vol_idx];
-            accumulate(lat.volume, vol.net, vol.net_error);
-            accumulate(abs(lat.volume), vol.gross, vol.gross_error);
-            volumes[vol_idx] = vol;
+                cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_src + q_st, dt, lat, sec);
+            if (has_src) {
+                const auto span = source_spans[cell_index];
+                const uint vol_idx = options.boundaries + span.volume_slot;
+                auto vol = volumes[vol_idx];
+                const float src_vol = has_storage ? (lat.volume - dt * q_st) : lat.volume;
+                accumulate(src_vol, vol.net, vol.net_error);
+                accumulate(abs(src_vol), vol.gross, vol.gross_error);
+                volumes[vol_idx] = vol;
+            }
         } else {
             update = advance_compensated<true>(cell, state, err, left,
                                                {right.mass, right.left_momentum}, dt, sec);
@@ -488,6 +508,7 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                                                          options.sources, options.section_tables,
                                                          cells, links, input, area_err_in, fluxes,
                                                          source_bits, source_spans, sources, boundary_samples,
+                                                         storage_lat,
                                                          cell_sections, section_tables, section_bins);
                 samples[clock.interval * options.gauges + j] = hydrograph_sample(section, gauge_state, gauge_sec);
             }
@@ -513,6 +534,140 @@ kernel void initial_samples(device const Cell<float>* cells [[buffer(cell_slot)]
         const auto cell = gauges[gid];
         const auto sec = cell_sec(cell, options.section_tables, cell_sections, section_tables, section_bins);
         samples[gid] = hydrograph_sample(cells[cell], input[cell], sec);
+    }
+}
+
+kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
+                         device const StorageCell<float>* storage_cells [[buffer(link_slot)]],
+                         device const StorageLink<float>* storage_links [[buffer(port_slot)]],
+                         device float* storage_vol [[buffer(boundary_slot)]],
+                         device float* storage_mid [[buffer(junction_slot)]],
+                         device const State<float>* input [[buffer(state_in_slot)]],
+                         device float* storage_q0 [[buffer(flux_slot)]],
+                         constant DeviceOptions& options [[buffer(options_slot)]],
+                         device const Clock& clock [[buffer(clock_slot)]],
+                         device float* storage_q1 [[buffer(partial_slot)]],
+                         device float2* storage_samples [[buffer(interval_slot)]],
+                         device Volume* volumes [[buffer(volume_slot)]],
+                         constant StorageOptions& storage_opts [[buffer(gauge_slot)]],
+                         device atomic_uint& errors [[buffer(error_slot)]],
+                         device const BoundarySample<float>* boundary_samples [[buffer(boundary_sample_slot)]],
+                         device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                         device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                         device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
+                         device float* storage_lat [[buffer(storage_lat_slot)]],
+                         constant uint& phase [[buffer(rk_phase_slot)]],
+                         uint gid [[thread_position_in_grid]]) {
+    if (gid != 0) {
+        return;
+    }
+    const float dt = clock.dt;
+    if (dt <= 0.0f) {
+        return;
+    }
+    const uint S = storage_opts.storage_count;
+    const uint L = storage_opts.storage_link_count;
+    const float t = clock.forcing_time + (phase == 0 ? 0.0f : dt);
+    device float* q_buf = phase == 0 ? storage_q0 : storage_q1;
+    device const float* vol_in = phase == 0 ? storage_vol : storage_mid;
+
+    for (uint s = 0; s < S; ++s) {
+        q_buf[s] = 0.0f;
+    }
+    for (uint l = 0; l < L; ++l) {
+        const auto sl = storage_links[l];
+        if (sl.mode == storage_link_river) {
+            storage_lat[sl.source_idx] = 0.0f;
+        }
+    }
+    for (uint l = 0; l < L; ++l) {
+        const auto sl = storage_links[l];
+        float za = 0.0f;
+        float surf_a = 0.0f;
+        float avail_a = 0.0f;
+        if (sl.mode == storage_link_river) {
+            const auto c = cells[sl.source_idx];
+            const auto st = input[sl.source_idx];
+            const auto sec = cell_sec(sl.source_idx, options.section_tables,
+                                      cell_sections, section_tables, section_bins);
+            const float h = depth(c, st.area, sec);
+            za = c.bed + h;
+            surf_a = river_cell_surface_area(c, h, sec);
+            avail_a = st.area * c.dx;
+        } else {
+            const auto sc_a = storage_cells[sl.source_idx];
+            const float va = vol_in[sl.source_idx];
+            const auto sha = storage_stage_and_area(sc_a.first_sample, sc_a.sample_count,
+                                                    va, boundary_samples);
+            za = sha.stage;
+            surf_a = sha.area;
+            avail_a = va;
+        }
+        const auto sc_b = storage_cells[sl.target_idx];
+        const float vb = vol_in[sl.target_idx];
+        const auto shb = storage_stage_and_area(sc_b.first_sample, sc_b.sample_count,
+                                                vb, boundary_samples);
+        const float q = storage_link_discharge(sl, za, surf_a, avail_a,
+                                               shb.stage, shb.area, vb, t, dt);
+        if (!isfinite(q)) {
+            atomic_fetch_or_explicit(&errors, invalid_state, memory_order_relaxed);
+        }
+        if (sl.mode == storage_link_river) {
+            storage_lat[sl.source_idx] -= q;
+        } else {
+            q_buf[sl.source_idx] -= q;
+        }
+        q_buf[sl.target_idx] += q;
+    }
+
+    const bool final_phase = storage_opts.second_order == 0 || phase != 0;
+    Volume vol = final_phase ? volumes[storage_opts.volume_index] : Volume{0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint s = 0; s < S; ++s) {
+        const auto sc = storage_cells[s];
+        const float v0 = storage_vol[s];
+        const float q0 = storage_q0[s];
+        const float r = sc.rainfall;
+        float v_raw = 0.0f;
+        if (storage_opts.second_order == 0) {
+            v_raw = v0 + dt * (q0 + r);
+        } else if (phase == 0) {
+            v_raw = v0 + dt * (q0 + r);
+        } else {
+            const float q1 = storage_q1[s];
+            v_raw = v0 + 0.5f * dt * (q0 + q1 + 2.0f * r);
+        }
+        const float v_next = venant::detail::larger(0.0f, v_raw);
+        if (!isfinite(v_raw)) {
+            atomic_fetch_or_explicit(&errors, invalid_state, memory_order_relaxed);
+        }
+        if (storage_opts.second_order != 0 && phase == 0) {
+            storage_mid[s] = v_next;
+        } else {
+            storage_vol[s] = v_next;
+        }
+        if (final_phase) {
+            if (r != 0.0f) {
+                accumulate(dt * r, vol.net, vol.net_error);
+                accumulate(dt * abs(r), vol.gross, vol.gross_error);
+            }
+            if (clock.write_sample != 0) {
+                const auto sh = storage_stage_and_area(sc.first_sample, sc.sample_count,
+                                                       v_next, boundary_samples);
+                storage_samples[ulong(clock.interval) * ulong(S) + ulong(s)] = float2(sh.stage, v_next);
+            }
+        }
+    }
+    if (final_phase) {
+        volumes[storage_opts.volume_index] = vol;
+    }
+}
+
+kernel void save_storage(device const float* storage_vol [[buffer(boundary_slot)]],
+                         device float* out [[buffer(rk_phase_slot)]],
+                         constant uint& count [[buffer(gauge_slot)]],
+                         uint gid [[thread_position_in_grid]]) {
+    if (gid < count) {
+        out[gid] = storage_vol[gid];
     }
 }
 
@@ -560,8 +715,12 @@ kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
               device reverse::StructNode<float>* structs [[buffer(9)]], \
               device const SectionTableHeader<float>* section_tables [[buffer(11)]], \
               device const SectionBin<float>* section_bins [[buffer(12)]], \
+              device reverse::StorageNode<float>* snodes [[buffer(13)]], \
+              device reverse::StorageFrame<float>* sframes [[buffer(14)]], \
+              device reverse::StorageLinkNode<float>* slinks [[buffer(15)]], \
+              device const reverse::StorageObs<float>* sobs [[buffer(16)]], \
               uint i [[thread_position_in_grid]]) { \
-    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar,rating_samples,structs,section_tables,section_bins}; \
+    reverse::Grid<float> w{p,nodes,frames,ends,loads,ticks,obs,time_bar,rating_samples,structs,section_tables,section_bins,snodes,sframes,slinks,sobs}; \
     BODY \
 }
 
@@ -573,3 +732,6 @@ VA_KERNEL(faces, reverse::transpose_faces(w,i);)
 VA_KERNEL(recon, reverse::transpose_reconstruction(w,i);)
 VA_KERNEL(rtc, reverse::apply_rtc_sensors(w,i);)
 VA_KERNEL(time, threadgroup reverse::Peak<float> peaks[reverse::group]; reverse::transpose_time(w,i,peaks);)
+VA_KERNEL(storage_fwd, reverse::storage_forward(w,i);)
+VA_KERNEL(storage_obs, reverse::inject_storage(w,i);)
+VA_KERNEL(storage_bar, reverse::transpose_storage(w,i);)

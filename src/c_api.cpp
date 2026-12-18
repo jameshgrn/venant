@@ -53,6 +53,18 @@ static_assert(sizeof(VenantSectionBin) == 64 &&
 static_assert(sizeof(VenantSectionGrad) == 24 &&
               sizeof(VenantSectionGrad) == sizeof(venant::SectionGrad) &&
               alignof(VenantSectionGrad) == alignof(venant::SectionGrad));
+static_assert(sizeof(VenantStorageCell) == 24 &&
+              sizeof(VenantStorageCell) == sizeof(venant::StorageCell<double>) &&
+              alignof(VenantStorageCell) == alignof(venant::StorageCell<double>));
+static_assert(sizeof(VenantStorageLink) == 80 &&
+              sizeof(VenantStorageLink) == sizeof(venant::StorageLink<double>) &&
+              alignof(VenantStorageLink) == alignof(venant::StorageLink<double>));
+static_assert(sizeof(VenantStorageSample) == 16 &&
+              sizeof(VenantStorageSample) == sizeof(venant::StorageSample) &&
+              alignof(VenantStorageSample) == alignof(venant::StorageSample));
+static_assert(sizeof(VenantStorageLinkGrad) == 24 &&
+              sizeof(VenantStorageLinkGrad) == sizeof(venant::StorageLinkGrad) &&
+              alignof(VenantStorageLinkGrad) == alignof(venant::StorageLinkGrad));
 static_assert(sizeof(VenantSample) == 16 && sizeof(VenantSample) == sizeof(venant::Sample) &&
               alignof(VenantSample) == alignof(venant::Sample));
 
@@ -84,6 +96,14 @@ static_assert(std::is_trivially_copyable_v<VenantSectionBin> &&
               std::is_trivially_copyable_v<venant::SectionBin<double>>);
 static_assert(std::is_trivially_copyable_v<VenantSectionGrad> &&
               std::is_trivially_copyable_v<venant::SectionGrad>);
+static_assert(std::is_trivially_copyable_v<VenantStorageCell> &&
+              std::is_trivially_copyable_v<venant::StorageCell<double>>);
+static_assert(std::is_trivially_copyable_v<VenantStorageLink> &&
+              std::is_trivially_copyable_v<venant::StorageLink<double>>);
+static_assert(std::is_trivially_copyable_v<VenantStorageSample> &&
+              std::is_trivially_copyable_v<venant::StorageSample>);
+static_assert(std::is_trivially_copyable_v<VenantStorageLinkGrad> &&
+              std::is_trivially_copyable_v<venant::StorageLinkGrad>);
 static_assert(std::is_trivially_copyable_v<VenantSample> &&
               std::is_trivially_copyable_v<venant::Sample>);
 
@@ -199,10 +219,13 @@ int venant_solve(const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
+                double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap) {
     return venant_sweep_ensemble(1, case_view, options, out_samples, out_sample_capacity, out_final,
-                                 out_final_capacity, out_stats, err_buf, err_cap);
+                                 out_final_capacity, out_storage_samples, out_storage_sample_capacity,
+                                 out_storage_final, out_storage_final_capacity, out_stats, err_buf, err_cap);
 }
 
 int venant_cuda_device_count() {
@@ -260,6 +283,26 @@ int venant_partition_trace(void* trajectory, const uint32_t* ends, size_t count,
             if (s.sensor_cell != venant::invalid_section && cell_event[s.sensor_cell] != e0)
                 throw std::invalid_argument("event partition cuts across structure RTC sensor cell");
         }
+        if (!tape.input.storage_cells.empty()) {
+            std::vector<size_t> storage_event(tape.input.storage_cells.size(), std::numeric_limits<size_t>::max());
+            for (const auto& l : tape.input.storage_links) {
+                if (l.mode == venant::storage_link_river) {
+                    const auto ev = cell_event[l.source_idx];
+                    auto& se = storage_event[l.target_idx];
+                    if (se == std::numeric_limits<size_t>::max()) se = ev;
+                    else if (se != ev) throw std::invalid_argument("event partition cuts across levee link");
+                }
+            }
+            for (const auto& l : tape.input.storage_links) {
+                if (l.mode == venant::storage_link_basin) {
+                    const auto ea = storage_event[l.source_idx];
+                    const auto eb = storage_event[l.target_idx];
+                    if (ea != std::numeric_limits<size_t>::max() &&
+                        eb != std::numeric_limits<size_t>::max() && ea != eb)
+                        throw std::invalid_argument("event partition cuts across storage link");
+                }
+            }
+        }
         tape.event_ends.assign(ends, ends + count);
     });
 }
@@ -268,6 +311,8 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
+                double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap) {
     return guarded_call(err_buf, err_cap, [&]() {
@@ -314,6 +359,8 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         copy_array(input.cell_sections, case_view->cell_sections, case_view->cell_section_count, "cell_sections");
         copy_array(input.section_tables, case_view->section_tables, case_view->section_table_count, "section_tables");
         copy_array(input.section_bins, case_view->section_bins, case_view->section_bin_count, "section_bins");
+        copy_array(input.storage_cells, case_view->storage_cells, case_view->storage_cell_count, "storage_cells");
+        copy_array(input.storage_links, case_view->storage_links, case_view->storage_link_count, "storage_links");
 
         venant::Options opts;
         opts.duration = options->duration;
@@ -357,6 +404,23 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         if (!input.cells.empty() && out_final == nullptr) {
             throw std::invalid_argument("out_final must not be null when cell count > 0");
         }
+        if (!input.storage_cells.empty() &&
+            times.size() > std::numeric_limits<std::size_t>::max() / input.storage_cells.size()) {
+            throw std::invalid_argument("storage sample buffer size overflow");
+        }
+        const std::size_t expected_storage_samples = times.size() * input.storage_cells.size();
+        if (out_storage_sample_capacity != expected_storage_samples) {
+            throw std::invalid_argument("out_storage_sample_capacity does not match expected storage sample count");
+        }
+        if (expected_storage_samples > 0 && out_storage_samples == nullptr) {
+            throw std::invalid_argument("out_storage_samples must not be null when storage cell count > 0");
+        }
+        if (out_storage_final_capacity != input.storage_cells.size()) {
+            throw std::invalid_argument("out_storage_final_capacity does not match storage cell count");
+        }
+        if (!input.storage_cells.empty() && out_storage_final == nullptr) {
+            throw std::invalid_argument("out_storage_final must not be null when storage cell count > 0");
+        }
 
         const std::filesystem::path metallib =
             (options->metallib_path != nullptr && options->metallib_path[0] != '\0')
@@ -384,7 +448,9 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
             result = venant::solve_cpu_fp32(input, opts, scheme);
         }
 
-        if (result.samples.size() != expected_samples || result.final.size() != out_final_capacity) {
+        if (result.samples.size() != expected_samples || result.final.size() != out_final_capacity ||
+            result.storage_samples.size() != expected_storage_samples ||
+            result.storage_final.size() != out_storage_final_capacity) {
             throw std::runtime_error("solver returned unexpected output array sizes");
         }
         if (expected_samples > 0) {
@@ -392,6 +458,14 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         }
         if (!result.final.empty()) {
             std::memcpy(out_final, result.final.data(), result.final.size() * sizeof(VenantState));
+        }
+        if (expected_storage_samples > 0) {
+            std::memcpy(out_storage_samples, result.storage_samples.data(),
+                        expected_storage_samples * sizeof(VenantStorageSample));
+        }
+        if (!result.storage_final.empty()) {
+            std::memcpy(out_storage_final, result.storage_final.data(),
+                        result.storage_final.size() * sizeof(double));
         }
 
         out_stats->steps = result.steps;
@@ -450,16 +524,21 @@ int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
+                double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap) {
     return dispatch_solve(nullptr, members, case_view, options, out_samples, out_sample_capacity,
-                          out_final, out_final_capacity, out_stats, err_buf, err_cap);
+                          out_final, out_final_capacity, out_storage_samples, out_storage_sample_capacity,
+                          out_storage_final, out_storage_final_capacity, out_stats, err_buf, err_cap);
 }
 
 int venant_record(void** trajectory, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
+                double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap) {
     if (!trajectory) {
@@ -468,7 +547,8 @@ int venant_record(void** trajectory, const VenantCaseView* case_view,
     }
     *trajectory = nullptr;
     return dispatch_solve(trajectory, 1, case_view, options, out_samples, out_sample_capacity,
-                          out_final, out_final_capacity, out_stats, err_buf, err_cap);
+                          out_final, out_final_capacity, out_storage_samples, out_storage_sample_capacity,
+                          out_storage_final, out_storage_final_capacity, out_stats, err_buf, err_cap);
 }
 
 void venant_release_trajectory(void* trajectory) {
@@ -477,9 +557,12 @@ void venant_release_trajectory(void* trajectory) {
 
 int venant_pullback(const void* trajectory, const double* stage, const double* discharge,
                     const double* final_area, const double* final_discharge,
+                    const double* storage_stage, const double* storage_volume,
                     VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
                     double* source_bases, double* source_scales, VenantStructureGrad* structures,
                     VenantSectionGrad* cell_sections,
+                    double* storage_initial, double* storage_rainfall,
+                    VenantStorageLinkGrad* storage_links,
                     char* err_buf, size_t err_cap) {
     return guarded_call(err_buf, err_cap, [&] {
         if (!trajectory || !cells || !initial) throw std::invalid_argument("missing adjoint buffers");
@@ -487,9 +570,12 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
         if ((!tape.input.boundaries.empty() && !boundaries) || (!tape.input.boundary_samples.empty() && !samples)
             || (!tape.input.sources.empty() && (!source_bases || !source_scales))
             || (!tape.input.structures.empty() && !structures)
-            || (!tape.input.cell_sections.empty() && !cell_sections))
+            || (!tape.input.cell_sections.empty() && !cell_sections)
+            || (!tape.input.storage_cells.empty() && (!storage_initial || !storage_rainfall))
+            || (!tape.input.storage_links.empty() && !storage_links))
             throw std::invalid_argument("missing forcing gradient buffers");
-        const auto g = venant::pullback(tape, stage, discharge, final_area, final_discharge);
+        const auto g = venant::pullback(tape, stage, discharge, final_area, final_discharge,
+                                        storage_stage, storage_volume);
         if (!g.cells.empty()) std::memcpy(cells, g.cells.data(), g.cells.size() * sizeof(VenantCell));
         if (!g.initial.empty()) std::memcpy(initial, g.initial.data(), g.initial.size() * sizeof(VenantState));
         if (!g.boundaries.empty()) std::copy(g.boundaries.begin(), g.boundaries.end(), boundaries);
@@ -500,5 +586,11 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
             std::memcpy(structures, g.structures.data(), g.structures.size() * sizeof(VenantStructureGrad));
         if (!g.cell_sections.empty() && cell_sections != nullptr)
             std::memcpy(cell_sections, g.cell_sections.data(), g.cell_sections.size() * sizeof(VenantSectionGrad));
+        if (!g.storage_initial.empty() && storage_initial != nullptr)
+            std::copy(g.storage_initial.begin(), g.storage_initial.end(), storage_initial);
+        if (!g.storage_rainfall.empty() && storage_rainfall != nullptr)
+            std::copy(g.storage_rainfall.begin(), g.storage_rainfall.end(), storage_rainfall);
+        if (!g.storage_links.empty() && storage_links != nullptr)
+            std::memcpy(storage_links, g.storage_links.data(), g.storage_links.size() * sizeof(VenantStorageLinkGrad));
     });
 }

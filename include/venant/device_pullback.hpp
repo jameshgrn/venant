@@ -28,7 +28,8 @@ enum : Index {
 
 struct Launch {
     Index n, count, obs_count, step, slot, phase, second, compensated,
-          section_table_count, struct_count, rtc_count;
+          section_table_count, struct_count, rtc_count,
+          storage_count, storage_link_count;
 };
 
 struct End {
@@ -38,7 +39,7 @@ struct End {
 };
 
 template<class T> struct Load { T value, slope, bar; };
-template<class T> struct Tick { T dt; Index sample, adaptive; };
+template<class T> struct Tick { T time, dt; Index sample, adaptive; };
 template<class T> struct Change { T mass, momentum, lateral; };
 template<class T> struct Frame {
     State<T> u, mid;
@@ -55,11 +56,27 @@ template<class T> struct Node {
     T bar[8];
     T sec_bar[3];
     T mid[2], direct[2], flux[2], dt;
+    T storage_lat[2], lat_bar[2];
     T face[2][8];
 };
 template<class T> struct Event {
     Index begin, end, load_begin, load_end;
-    T cfl, time_bar;
+    T cfl, time_bar, storage_dt, storage_time;
+};
+template<class T> struct StorageNode {
+    Index first_sample, sample_count, event_id, pad;
+    T rainfall, bar, mid, q_bar, next_bar, rain_bar;
+};
+template<class T> struct StorageFrame {
+    T v, mid, q_net[2];
+};
+template<class T> struct StorageLinkNode {
+    Index mode, law, source_idx, target_idx, src_deg, tgt_deg, event_id, pad;
+    T crest, width, discharge_coeff, aux0, aux1, aux2, aux3;
+    T bar[3];
+};
+template<class T> struct StorageObs {
+    T stage_bar, vol_bar;
 };
 template<class T> struct StructNode {
     Index kind, flags, group_count, sensor_cell;
@@ -85,8 +102,14 @@ template<class T> struct Grid {
     VA_GLOBAL StructNode<T>* structs;
     VA_GLOBAL const SectionTableHeader<T>* section_tables;
     VA_GLOBAL const SectionBin<T>* section_bins;
+    VA_GLOBAL StorageNode<T>* snodes;
+    VA_GLOBAL StorageFrame<T>* sframes;
+    VA_GLOBAL StorageLinkNode<T>* slinks;
+    VA_GLOBAL const StorageObs<T>* sobs;
 
     VENANT_HD VA_GLOBAL Frame<T>& frame(Index i) const { return frames[p.slot*p.n+i]; }
+    VENANT_HD VA_GLOBAL StorageFrame<T>& sframe(Index s) const { return sframes[p.slot*p.storage_count+s]; }
+    VENANT_HD T storage_vol(Index s) const { return p.phase ? sframe(s).mid : sframe(s).v; }
     VENANT_HD VA_GLOBAL Load<T>& load(Index id, Index phase) const {
         return loads[(2*p.step+phase)*p.count+id];
     }
@@ -334,17 +357,74 @@ template<class T> VA_DEVICE inline void evolve(Grid<T> w, Index i) {
     const auto link = w.nodes[i].links;
     const auto l = value(w,i,0,link.left), r = value(w,i,1,link.right);
     const auto source = w.nodes[i].source;
-    const T q = source != none ? w.load(source,w.p.phase).value : T(0);
+    const T q_src = source != none ? w.load(source,w.p.phase).value : T(0);
+    const T q_st = w.p.storage_count ? w.nodes[i].storage_lat[w.p.phase] : T(0);
     VA_GLOBAL auto& f = w.frame(i);
-    f.change[w.p.phase] = Change<T>{l.mass-r.mass,l.momentum-r.momentum,q};
+    f.change[w.p.phase] = Change<T>{l.mass-r.mass,l.momentum-r.momentum,q_src + q_st};
     const bool predict = w.p.second && !w.p.phase;
     const auto out = local_update(w.nodes[i].cell,f.u,f.error,f.change[0],
                                   w.p.phase ? Change<T>(f.change[1]) : Change<T>{},w.ticks[w.p.step].dt,
-                                  w.p.second,predict,w.p.compensated,source != none,w.section(i));
+                                  w.p.second,predict,w.p.compensated,source != none || w.p.storage_count > 0,w.section(i));
     if (predict) f.mid = out.u;
     else {
         w.frame(i+w.p.n).u = out.u;
         w.frame(i+w.p.n).error = out.err;
+    }
+}
+
+template<class T> VA_DEVICE inline void storage_forward(Grid<T> w, Index gid) {
+    if (gid != 0 || !w.p.storage_count) return;
+    const Index S = w.p.storage_count;
+    const Index L = w.p.storage_link_count;
+    const Index ph = w.p.phase;
+    const T dt = w.ticks[w.p.step].dt;
+    const T t = w.ticks[w.p.step].time + T(ph) * dt;
+    for (Index s = 0; s < S; ++s) w.sframe(s).q_net[ph] = T(0);
+    for (Index l = 0; l < L; ++l) {
+        const auto sl = w.slinks[l];
+        if (sl.mode == storage_link_river) w.nodes[sl.source_idx].storage_lat[ph] = T(0);
+    }
+    for (Index l = 0; l < L; ++l) {
+        const auto sl = w.slinks[l];
+        T za, surf_a, avail_a;
+        if (sl.mode == storage_link_river) {
+            const auto c = w.nodes[sl.source_idx].cell;
+            const auto st = w.state(sl.source_idx);
+            const auto sec = w.section(sl.source_idx);
+            const T h = depth(c, st.area, sec);
+            za = c.bed + h;
+            surf_a = river_cell_surface_area(c, h, sec);
+            avail_a = st.area * c.dx;
+        } else {
+            const auto sn_a = w.snodes[sl.source_idx];
+            const T va = w.storage_vol(sl.source_idx);
+            const auto sha = storage_stage_and_area(sn_a.first_sample, sn_a.sample_count, va, w.rating_samples);
+            za = sha.stage;
+            surf_a = sha.area;
+            avail_a = va;
+        }
+        const auto sn_b = w.snodes[sl.target_idx];
+        const T vb = w.storage_vol(sl.target_idx);
+        const auto shb = storage_stage_and_area(sn_b.first_sample, sn_b.sample_count, vb, w.rating_samples);
+        const StorageLink<T> link_val{sl.mode, sl.law, sl.source_idx, sl.target_idx, sl.src_deg, sl.tgt_deg,
+                                      sl.crest, sl.width, sl.discharge_coeff, sl.aux0, sl.aux1, sl.aux2, sl.aux3};
+        const T q = storage_link_discharge(link_val, za, surf_a, avail_a, shb.stage, shb.area, vb, t, dt);
+        if (sl.mode == storage_link_river) w.nodes[sl.source_idx].storage_lat[ph] -= q;
+        else w.sframe(sl.source_idx).q_net[ph] -= q;
+        w.sframe(sl.target_idx).q_net[ph] += q;
+    }
+    for (Index s = 0; s < S; ++s) {
+        const T v0 = w.sframe(s).v;
+        const T q0 = w.sframe(s).q_net[0];
+        const T r = w.snodes[s].rainfall;
+        if (!w.p.second) {
+            w.sframe(s + S).v = detail::larger(T(0), v0 + dt * (q0 + r));
+        } else if (!ph) {
+            w.sframe(s).mid = detail::larger(T(0), v0 + dt * (q0 + r));
+        } else {
+            const T q1 = w.sframe(s).q_net[1];
+            w.sframe(s + S).v = detail::larger(T(0), v0 + T(0.5) * dt * (q0 + q1 + T(2) * r));
+        }
     }
 }
 
@@ -356,9 +436,9 @@ template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
     const Index k = gid/w.p.n + (w.p.phase ? 11 : 0), i = gid%w.p.n;
     const Index max_k = w.p.section_table_count ? 18 : 15;
     if (k >= max_k || k == 2 ||
-        (w.p.phase ? (k < 11 || k > 12) : (k == 11 || k == 12 || (k == 13 && !w.p.second)))) return;
+        (w.p.phase ? (k < 11 || k > 13) : (k == 11 || k == 12 || k == 13))) return;
     VA_GLOBAL auto& node = w.nodes[i];
-    if ((k == 10 || k == 13) && node.source == none) return;
+    if ((k == 10 || k == 13) && node.source == none && !w.p.storage_count) return;
     if (k >= 15 && node.section.table_id == invalid_section) return;
     VA_GLOBAL const auto& f = w.frame(i);
     const auto x = active_state(f.u,k);
@@ -370,11 +450,15 @@ template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
     const Change<Dual<T>> b{{e.mass,T(k==11)}, {e.momentum,T(k==12)}, {e.lateral,T(k==13)}};
     const Dual<T> dt{w.ticks[w.p.step].dt,T(k==14)};
     const Dual<T> err{f.error};
-    const bool has_source = node.source != none;
+    const bool has_source = node.source != none || w.p.storage_count > 0;
     const auto y = local_update(c,x,err,a,b,dt,w.p.second,false,w.p.compensated,has_source,sec).u;
     T bar = node.bar[0]*y.area.d + node.bar[1]*y.discharge.d;
     if (w.p.phase) {
-        node.flux[k-11] = bar;
+        if (k < 13) node.flux[k-11] = bar;
+        else {
+            if (node.source != none) w.load(node.source, 1).bar = bar;
+            if (w.p.storage_count) node.lat_bar[1] = bar;
+        }
         return;
     }
     if (w.p.second) {
@@ -386,7 +470,10 @@ template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
     else if (k < 10) node.flux[k-8] = bar;
     else if (k == 14) node.dt = bar;
     else if (k >= 15) node.sec_bar[k - 15] += bar;
-    else if ((k == 10 || k == 13) && node.source != none) w.load(node.source,k==13).bar = bar;
+    else if (k == 10) {
+        if (node.source != none) w.load(node.source, 0).bar = bar;
+        if (w.p.storage_count) node.lat_bar[0] = bar;
+    }
 }
 
 template<class T> VA_DEVICE inline T port_dot(Grid<T> w, Port p, PortFlux<Dual<T>> f) {
@@ -733,6 +820,167 @@ template<class T> VA_DEVICE inline void apply_rtc_sensors(Grid<T> w, Index gid) 
     }
 }
 
+template<class T> VA_DEVICE inline void inject_storage(Grid<T> w, Index gid) {
+    if (gid != 0 || !w.p.storage_count) return;
+    const Index S = w.p.storage_count;
+    const Index sample = w.ticks[w.p.step].sample;
+    for (Index s = 0; s < S; ++s) {
+        const auto ob = w.sobs[sample * S + s];
+        if (ob.stage_bar == T(0) && ob.vol_bar == T(0)) continue;
+        VA_GLOBAL auto& sn = w.snodes[s];
+        const T v_end = w.sframe(s + S).v;
+        const auto sh = storage_stage_and_area(sn.first_sample, sn.sample_count, v_end, w.rating_samples);
+        sn.bar += ob.vol_bar + (sh.area > T(0) ? ob.stage_bar / sh.area : T(0));
+    }
+}
+
+template<class T> VA_DEVICE inline void transpose_storage(Grid<T> w, Index gid) {
+    if (gid != 0 || !w.p.storage_count) return;
+    const Index S = w.p.storage_count;
+    const Index L = w.p.storage_link_count;
+    const Index ph = w.p.phase;
+    const T dt = w.ticks[w.p.step].dt;
+    const T t = w.ticks[w.p.step].time + T(ph) * dt;
+
+    for (Index s = 0; s < S; ++s) {
+        VA_GLOBAL auto& sn = w.snodes[s];
+        const T v0 = w.sframe(s).v;
+        const T q0 = w.sframe(s).q_net[0];
+        const T r = sn.rainfall;
+        if (ph == 1) {
+            const T q1 = w.sframe(s).q_net[1];
+            const T v1_raw = v0 + T(0.5) * dt * (q0 + q1 + T(2) * r);
+            const T on1 = v1_raw > T(0) ? T(1) : T(0);
+            sn.q_bar = on1 * T(0.5) * dt * sn.bar;
+            w.clock[sn.event_id].storage_dt += on1 * T(0.5) * (q0 + q1 + T(2) * r) * sn.bar;
+            sn.rain_bar += on1 * dt * sn.bar;
+            sn.mid = T(0);
+        } else if (!w.p.second) {
+            const T v1_raw = v0 + dt * (q0 + r);
+            const T on1 = v1_raw > T(0) ? T(1) : T(0);
+            sn.q_bar = on1 * dt * sn.bar;
+            w.clock[sn.event_id].storage_dt += on1 * (q0 + r) * sn.bar;
+            sn.rain_bar += on1 * dt * sn.bar;
+            sn.next_bar = on1 * sn.bar;
+        } else {
+            const T q1 = w.sframe(s).q_net[1];
+            const T vmid_raw = v0 + dt * (q0 + r);
+            const T v1_raw = v0 + T(0.5) * dt * (q0 + q1 + T(2) * r);
+            const T on_mid = vmid_raw > T(0) ? T(1) : T(0);
+            const T on1 = v1_raw > T(0) ? T(1) : T(0);
+            sn.q_bar = on_mid * dt * sn.mid + on1 * T(0.5) * dt * sn.bar;
+            w.clock[sn.event_id].storage_dt += on_mid * (q0 + r) * sn.mid;
+            sn.rain_bar += on_mid * dt * sn.mid;
+            sn.next_bar = on_mid * sn.mid + on1 * sn.bar;
+        }
+    }
+
+    for (Index l = 0; l < L; ++l) {
+        VA_GLOBAL auto& sl = w.slinks[l];
+        const T lam_q = w.snodes[sl.target_idx].q_bar -
+            (sl.mode == storage_link_river ? w.nodes[sl.source_idx].lat_bar[ph] : w.snodes[sl.source_idx].q_bar);
+        if (lam_q == T(0)) continue;
+
+        const auto sn_b = w.snodes[sl.target_idx];
+        const T vb = w.storage_vol(sl.target_idx);
+        const auto shb_p = storage_stage_and_area(sn_b.first_sample, sn_b.sample_count, vb, w.rating_samples);
+
+        T za_p, surfa_p, availa_p;
+        if (sl.mode == storage_link_river) {
+            const auto c = w.nodes[sl.source_idx].cell;
+            const auto st = w.state(sl.source_idx);
+            const auto sec = w.section(sl.source_idx);
+            const T h = depth(c, st.area, sec);
+            za_p = c.bed + h;
+            surfa_p = river_cell_surface_area(c, h, sec);
+            availa_p = st.area * c.dx;
+        } else {
+            const auto sn_a = w.snodes[sl.source_idx];
+            const T va = w.storage_vol(sl.source_idx);
+            const auto sha_p = storage_stage_and_area(sn_a.first_sample, sn_a.sample_count, va, w.rating_samples);
+            za_p = sha_p.stage;
+            surfa_p = sha_p.area;
+            availa_p = va;
+        }
+
+        const StorageLink<Dual<T>> lk_const{
+            sl.mode, sl.law, sl.source_idx, sl.target_idx, sl.src_deg, sl.tgt_deg,
+            Dual<T>(sl.crest), Dual<T>(sl.width), Dual<T>(sl.discharge_coeff),
+            Dual<T>(sl.aux0), Dual<T>(sl.aux1), Dual<T>(sl.aux2), Dual<T>(sl.aux3)};
+
+        // Parameter partials: crest (0), width (1), discharge_coeff (2), time (3), dt (4)
+        for (Index k = 0; k < 5; ++k) {
+            const StorageLink<Dual<T>> lk{
+                sl.mode, sl.law, sl.source_idx, sl.target_idx, sl.src_deg, sl.tgt_deg,
+                Dual<T>(sl.crest, T(k == 0)), Dual<T>(sl.width, T(k == 1)), Dual<T>(sl.discharge_coeff, T(k == 2)),
+                Dual<T>(sl.aux0), Dual<T>(sl.aux1), Dual<T>(sl.aux2), Dual<T>(sl.aux3)};
+            const Dual<T> dq = storage_link_discharge(
+                lk, Dual<T>(za_p), Dual<T>(surfa_p), Dual<T>(availa_p),
+                Dual<T>(shb_p.stage), Dual<T>(shb_p.area), Dual<T>(vb),
+                Dual<T>(t, T(k == 3)), Dual<T>(dt, T(k == 4)));
+            if (k < 3) sl.bar[k] += lam_q * dq.d;
+            else if (k == 3) {
+                w.clock[sl.event_id].storage_time += lam_q * dq.d;
+                if (ph == 1) w.clock[sl.event_id].storage_dt += lam_q * dq.d;
+            } else {
+                w.clock[sl.event_id].storage_dt += lam_q * dq.d;
+            }
+        }
+
+        // Target basin volume partial
+        {
+            const auto shb_d = storage_stage_and_area(
+                sn_b.first_sample, sn_b.sample_count, Dual<T>(vb, T(1)), w.rating_samples);
+            const Dual<T> dq = storage_link_discharge(
+                lk_const, Dual<T>(za_p), Dual<T>(surfa_p), Dual<T>(availa_p),
+                shb_d.stage, shb_d.area, Dual<T>(vb, T(1)), Dual<T>(t), Dual<T>(dt));
+            if (ph) w.snodes[sl.target_idx].mid += lam_q * dq.d;
+            else w.snodes[sl.target_idx].next_bar += lam_q * dq.d;
+        }
+
+        // Source partial (basin volume or 1D river cell area & geometry)
+        if (sl.mode == storage_link_basin) {
+            const auto sn_a = w.snodes[sl.source_idx];
+            const T va = w.storage_vol(sl.source_idx);
+            const auto sha_d = storage_stage_and_area(
+                sn_a.first_sample, sn_a.sample_count, Dual<T>(va, T(1)), w.rating_samples);
+            const Dual<T> dq = storage_link_discharge(
+                lk_const, sha_d.stage, sha_d.area, Dual<T>(va, T(1)),
+                Dual<T>(shb_p.stage), Dual<T>(shb_p.area), Dual<T>(vb), Dual<T>(t), Dual<T>(dt));
+            if (ph) w.snodes[sl.source_idx].mid += lam_q * dq.d;
+            else w.snodes[sl.source_idx].next_bar += lam_q * dq.d;
+        } else {
+            VA_GLOBAL auto& n = w.nodes[sl.source_idx];
+            const auto st_p = w.state(sl.source_idx);
+            const auto sec_d = active_section(w, sl.source_idx, none);
+            const Index ks[6] = {0, 2, 3, 4, 6, 7};
+            for (Index idx = 0; idx < 6; ++idx) {
+                const Index k = ks[idx];
+                const auto c_d = active_cell(n.cell, k);
+                const auto st_d = active_state(st_p, k);
+                const Dual<T> h_d = depth(c_d, st_d.area, sec_d);
+                const Dual<T> za_d = c_d.bed + h_d;
+                const Dual<T> surfa_d = river_cell_surface_area(c_d, h_d, sec_d);
+                const Dual<T> availa_d = st_d.area * c_d.dx;
+                const Dual<T> dq = storage_link_discharge(
+                    lk_const, za_d, surfa_d, availa_d,
+                    Dual<T>(shb_p.stage), Dual<T>(shb_p.area), Dual<T>(vb), Dual<T>(t), Dual<T>(dt));
+                const T g = lam_q * dq.d;
+                if (k == 0) {
+                    if (ph) n.mid[0] += g;
+                    else n.bar[0] += g;
+                } else {
+                    n.bar[k] += g;
+                }
+            }
+        }
+    }
+
+    if (ph == 0) {
+        for (Index s = 0; s < S; ++s) w.snodes[s].bar = w.snodes[s].next_bar;
+    }
+}
+
 template<class T> VA_DEVICE inline void inject(Grid<T> w, Index i) {
     if (i >= w.p.n) return;
     VA_GLOBAL auto& n = w.nodes[i];
@@ -764,6 +1012,12 @@ template<class T> VA_DEVICE inline void transpose_time(Grid<T> w, Index lane, VA
     VA_GLOBAL auto& event = w.clock[lane/group];
     lane %= group;
     Peak<T> a{T(0),T(0),T(0),event.begin};
+    if (lane == 0) {
+        a.dt += event.storage_dt;
+        a.time += event.storage_time;
+        event.storage_dt = T(0);
+        event.storage_time = T(0);
+    }
     const auto step = w.ticks[w.p.step];
     for (Index i=event.begin+lane; i<event.end; i+=group) {
         const auto rate = cfl_rate(w.nodes[i].cell,w.frame(i).u,w.section(i));

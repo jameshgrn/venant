@@ -35,6 +35,12 @@ enum : Index {
     bridge_structure = 4,
     pump_structure = 5,
     structure_flag_circular = 1u,
+    storage_link_river = 0,
+    storage_link_basin = 1,
+    storage_law_weir = 0,
+    storage_law_orifice = 1,
+    storage_law_breach = 2,
+    storage_law_culvert = 3,
     invalid_section = 0xffffffffu,
 };
 
@@ -135,6 +141,31 @@ struct SourceSpan {
     Index first;
     Index count;
     Index volume_slot;
+};
+
+template<class T>
+struct StorageCell {
+    Index first_sample;
+    Index sample_count;
+    T initial_volume;
+    T rainfall;
+};
+
+template<class T>
+struct StorageLink {
+    Index mode;
+    Index law;
+    Index source_idx;
+    Index target_idx;
+    Index src_deg;
+    Index tgt_deg;
+    T crest;
+    T width;
+    T discharge_coeff;
+    T aux0;
+    T aux1;
+    T aux2;
+    T aux3;
 };
 
 template<class T>

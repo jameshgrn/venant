@@ -9,7 +9,10 @@
 
 namespace venant::reverse {
 
-enum Pass { prepare_faces, advance, observation, update_bar, face_bar, recon_bar, rtc_bar, clock_bar };
+enum Pass {
+    prepare_faces, advance, observation, update_bar, face_bar, recon_bar, rtc_bar, clock_bar,
+    storage_fwd, storage_obs, storage_bar
+};
 
 // Evaluate a forcing and expose the same interpolation coefficients for
 // both its time derivative and its sparse parameter transpose.
@@ -57,12 +60,19 @@ template<class T> struct Record {
     std::vector<StructNode<T>> structs;
     std::vector<SectionTableHeader<T>> section_tables;
     std::vector<SectionBin<T>> section_bins;
+    std::vector<StorageNode<T>> storage_nodes;
+    std::vector<StorageLinkNode<T>> storage_links;
+    std::vector<StorageObs<T>> storage_obs;
+    std::vector<StorageFrame<T>> storage_initial;
 
-    Record(const Trajectory& tr, const Adjoint& gradient, const double* stage, const double* discharge)
+    Record(const Trajectory& tr, const Adjoint& gradient, const double* stage, const double* discharge,
+           const double* storage_stage = nullptr, const double* storage_volume = nullptr)
         : trace(tr), nodes(tr.input.cells.size()), ends(tr.input.ports.size()),
           ticks(tr.steps.size()), initial(tr.checkpoints.empty() ? 0 : nodes.size()),
           rating_samples(tr.input.boundary_samples.size()), structs(tr.input.structures.size()),
-          section_tables(tr.input.section_tables.size()), section_bins(tr.input.section_bins.size()) {
+          section_tables(tr.input.section_tables.size()), section_bins(tr.input.section_bins.size()),
+          storage_nodes(tr.input.storage_cells.size()), storage_links(tr.input.storage_links.size()),
+          storage_initial(tr.storage_checkpoints.empty() ? 0 : tr.input.storage_cells.size()) {
         const Case& c = tr.input;
         if (nodes.size() > none/(Trajectory::window+1) || ticks.size() >= none)
             throw std::invalid_argument("adjoint grid exceeds device index range");
@@ -72,6 +82,8 @@ template<class T> struct Record {
         p.section_table_count = c.cell_sections.empty() ? 0 : Index(c.section_tables.size());
         p.struct_count = Index(c.structures.size());
         p.rtc_count = 0;
+        p.storage_count = Index(c.storage_cells.size());
+        p.storage_link_count = Index(c.storage_links.size());
         for (std::size_t i = 0; i < c.section_tables.size(); ++i) {
             const auto& h = c.section_tables[i];
             section_tables[i] = {h.bin_offset, h.bin_count, T(h.dh), T(h.inv_dh)};
@@ -188,14 +200,47 @@ template<class T> struct Record {
                 if (nodes[i].source != none) nodes[i].source = p.count++;
             }
             const T threshold = tr.event_ends.empty() ? T(0) : cfl*(1-64*std::numeric_limits<T>::epsilon());
-            events.push_back({begin,end,first,p.count,threshold,T(0)});
+            events.push_back({begin,end,first,p.count,threshold,T(0),T(0),T(0)});
             begin = end;
         } while (begin < p.n);
+        if (p.storage_count) {
+            auto cell_event = [&](Index ci) -> Index {
+                for (Index ev = 0; ev < events.size(); ++ev) {
+                    if (ci >= events[ev].begin && ci < events[ev].end) return ev;
+                }
+                return 0;
+            };
+            std::vector<Index> s_ev(p.storage_count, 0);
+            for (const auto& sl : c.storage_links) {
+                if (sl.mode == storage_link_river) s_ev[sl.target_idx] = cell_event(sl.source_idx);
+            }
+            for (Index s = 0; s < p.storage_count; ++s) {
+                const auto& sc = c.storage_cells[s];
+                const T init_bar = s < gradient.storage_initial.size() ? T(gradient.storage_initial[s]) : T(0);
+                storage_nodes[s] = {sc.first_sample, sc.sample_count, s_ev[s], 0,
+                                    T(sc.rainfall), init_bar, T(0), T(0), T(0), T(0)};
+            }
+            for (Index l = 0; l < p.storage_link_count; ++l) {
+                const auto& sl = c.storage_links[l];
+                const Index ev = sl.mode == storage_link_river ? cell_event(sl.source_idx) : s_ev[sl.target_idx];
+                storage_links[l] = {sl.mode, sl.law, sl.source_idx, sl.target_idx, sl.src_deg, sl.tgt_deg, ev, 0,
+                                    T(sl.crest), T(sl.width), T(sl.discharge_coeff),
+                                    T(sl.aux0), T(sl.aux1), T(sl.aux2), T(sl.aux3), {T(0), T(0), T(0)}};
+            }
+            storage_obs.resize(frames * p.storage_count);
+            for (std::size_t t = 1; t < frames; ++t) {
+                for (Index s = 0; s < p.storage_count; ++s) {
+                    auto& ob = storage_obs[t * p.storage_count + s];
+                    if (storage_stage) ob.stage_bar += T(storage_stage[t * p.storage_count + s]);
+                    if (storage_volume) ob.vol_bar += T(storage_volume[t * p.storage_count + s]);
+                }
+            }
+        }
         if (p.count && ticks.size() > none/2/p.count) throw std::invalid_argument("too many adjoint loads");
         loads.resize(2*ticks.size()*p.count);
         for (std::size_t i=0; i<ticks.size(); ++i) {
             const auto& step = tr.steps[i];
-            ticks[i] = {T(step.dt),Index(step.sample),Index(!step.sample && T(step.dt)<T(tr.options.max_step))};
+            ticks[i] = {T(step.time),T(step.dt),Index(step.sample),Index(!step.sample && T(step.dt)<T(tr.options.max_step))};
             for (Index phase=0; phase<=p.second; ++phase) {
                 const T t = T(step.time)+phase*T(step.dt);
                 const auto base = (2*i+phase)*p.count;
@@ -233,7 +278,8 @@ template<class T> struct Record {
         const auto total_blocks = resident + trace.checkpoints.size();
         const auto expected_blocks = (ticks.size() + Trajectory::window - 1) / Trajectory::window;
         if (total_blocks != expected_blocks ||
-            (p.compensated && trace.errors.size() != trace.checkpoints.size())) {
+            (p.compensated && trace.errors.size() != trace.checkpoints.size()) ||
+            (p.storage_count && trace.storage_checkpoints.size() != total_blocks)) {
             throw std::logic_error("device checkpoint block count mismatch");
         }
         for (auto block=total_blocks; block-- > 0;) {
@@ -247,29 +293,37 @@ template<class T> struct Record {
                     initial[i].error = p.compensated ? T(trace.errors[page][i]) : T(0);
                 }
             }
+            if (p.storage_count) {
+                for (Index s=0; s<p.storage_count; ++s) {
+                    storage_initial[s] = {T(trace.storage_checkpoints[block][s]), T(0), {T(0), T(0)}};
+                }
+            }
             begin(block < resident ? &trace.snapshots[block] : nullptr);
             for (Index k=0; k<length; ++k) {
                 p.step=Index(first+k);
                 p.slot=k;
                 for (p.phase=0; p.phase<=p.second; ++p.phase) {
-                    run(prepare_faces,p.n);
-                    run(advance,p.n);
+                    run(Pass::prepare_faces,p.n);
+                    if (p.storage_count) run(Pass::storage_fwd,1);
+                    run(Pass::advance,p.n);
                 }
             }
             for (Index k=Index(length); k-- > 0;) {
                 p.step=Index(first+k);
                 p.slot=k;
-                if (ticks[p.step].sample && p.obs_count) run(observation,p.n);
+                if (ticks[p.step].sample && p.obs_count) run(Pass::observation,p.n);
+                if (ticks[p.step].sample && p.storage_count) run(Pass::storage_obs,1);
                 for (Index j=0; j<=p.second; ++j) {
                     p.phase = p.second-j;
-                    const Index upd_lanes = p.phase ? 2 : (p.section_table_count ? 18 : 15);
+                    const Index upd_lanes = p.phase ? 3 : (p.section_table_count ? 18 : 15);
                     const Index recon_lanes = p.section_table_count ? 11 : 8;
-                    run(update_bar, upd_lanes * p.n);
-                    run(face_bar, 16 * p.n);
-                    run(recon_bar, recon_lanes * p.n);
-                    if (p.rtc_count) run(rtc_bar, 1);
+                    run(Pass::update_bar, upd_lanes * p.n);
+                    run(Pass::face_bar, 16 * p.n);
+                    run(Pass::recon_bar, recon_lanes * p.n);
+                    if (p.rtc_count) run(Pass::rtc_bar, 1);
+                    if (p.storage_count) run(Pass::storage_bar, 1);
                 }
-                run(clock_bar,Index(events.size())*group);
+                run(Pass::clock_bar,Index(events.size())*group);
             }
             finish(block >= resident);
         }
@@ -287,6 +341,16 @@ template<class T> struct Record {
         }
         for (std::size_t j=0; j<c.structures.size(); ++j) {
             g.structures[j] = {structs[j].bar[0], structs[j].bar[1], structs[j].bar[2], structs[j].bar[3]};
+        }
+        g.storage_initial.resize(c.storage_cells.size());
+        g.storage_rainfall.resize(c.storage_cells.size());
+        for (std::size_t s = 0; s < c.storage_cells.size(); ++s) {
+            g.storage_initial[s] = storage_nodes[s].bar;
+            g.storage_rainfall[s] = storage_nodes[s].rain_bar;
+        }
+        g.storage_links.resize(c.storage_links.size());
+        for (std::size_t l = 0; l < c.storage_links.size(); ++l) {
+            g.storage_links[l] = {storage_links[l].bar[0], storage_links[l].bar[1], storage_links[l].bar[2]};
         }
         for (std::size_t i=0; i<ticks.size(); ++i) {
             for (Index phase=0; phase<=p.second; ++phase) {
