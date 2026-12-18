@@ -43,7 +43,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "object",
                     "description": (
                         "Inline Network.from_tables() dict (cells, plus optional reaches/links/junctions/"
-                        "boundaries/boundary_series/sources/source_series/gauges/epoch)."
+                        "boundaries/boundary_series/sources/source_series/structures/structure_series/"
+                        "sections/section_bins/storage_cells/storage_curves/storage_links/gauges/epoch)."
                     ),
                 },
                 "duration": {
@@ -92,7 +93,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "object",
                     "description": (
                         "Inline Network.from_tables() dict (cells, plus optional reaches/links/junctions/"
-                        "boundaries/boundary_series/sources/source_series/gauges/epoch)."
+                        "boundaries/boundary_series/sources/source_series/structures/structure_series/"
+                        "sections/section_bins/storage_cells/storage_curves/storage_links/gauges/epoch)."
                     ),
                 },
                 "duration": {
@@ -131,7 +133,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "sql": {
                     "type": "string",
-                    "description": "Optional DuckDB SQL query over table `res`.",
+                    "description": "Optional DuckDB SQL query over tables `res` and `storage`.",
                 },
             },
             "required": ["duration", "sample_interval"],
@@ -200,6 +202,13 @@ _ALLOWED_TABLE_KEYS = frozenset(
         "boundary_series",
         "sources",
         "source_series",
+        "structures",
+        "structure_series",
+        "sections",
+        "section_bins",
+        "storage_cells",
+        "storage_curves",
+        "storage_links",
         "gauges",
         "epoch",
     }
@@ -259,6 +268,13 @@ def _network_from_args(args: Mapping[str, Any]) -> Network:
         boundary_series=normalized.get("boundary_series"),
         sources=normalized.get("sources"),
         source_series=normalized.get("source_series"),
+        structures=normalized.get("structures"),
+        structure_series=normalized.get("structure_series"),
+        sections=normalized.get("sections"),
+        section_bins=normalized.get("section_bins"),
+        storage_cells=normalized.get("storage_cells"),
+        storage_curves=normalized.get("storage_curves"),
+        storage_links=normalized.get("storage_links"),
         gauges=normalized.get("gauges"),
         epoch=normalized.get("epoch"),
     )

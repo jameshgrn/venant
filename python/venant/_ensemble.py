@@ -238,6 +238,69 @@ class EnsembleResult:
             raise TypeError(f"expected Polars DataFrame from Arrow table, got {type(df).__name__}")
         return df
 
+    def storage_to_arrow(self) -> pa.Table:
+        """Return a typed PyArrow table concatenating all ensemble member storage-cell hydrographs."""
+        import pyarrow as pa
+
+        from ._tabular import result_storage_to_arrow
+
+        ep = self.epoch
+        fields = [pa.field("run_id", pa.string(), nullable=False)]
+        if ep is not None:
+            fields.append(pa.field("timestamp", pa.timestamp("ns", tz="UTC"), nullable=False))
+        fields.extend(
+            [
+                pa.field("time_s", pa.float64(), nullable=False),
+                pa.field("storage", pa.string(), nullable=False),
+                pa.field("stage_m", pa.float64(), nullable=False),
+                pa.field("volume_m3", pa.float64(), nullable=False),
+            ]
+        )
+        metadata = {
+            "device": self.device,
+            "steps": str(self.steps),
+            "gpu_seconds": repr(self.gpu_seconds),
+            "total_volume_residual": repr(self.total_volume_residual),
+        }
+        if ep is not None:
+            metadata["epoch"] = format_epoch_iso(ep)
+        schema = pa.schema(fields, metadata=metadata)
+        if not self.results:
+            return schema.empty_table()
+
+        tables: list[pa.Table] = []
+        for run_id, res in zip(self.run_ids, self.results):
+            tbl = result_storage_to_arrow(res)
+            run_col = pa.array([run_id] * tbl.num_rows, type=pa.string())
+            tables.append(pa.Table.from_arrays([run_col, *tbl.columns], schema=schema))
+        return pa.concat_tables(tables)
+
+    def storage_to_dataframe(self) -> pd.DataFrame:
+        """Return a tidy Pandas DataFrame concatenating all ensemble member storage-cell hydrographs."""
+        import pandas as pd
+
+        from ._tabular import result_storage_to_dict
+
+        if not self.results:
+            return pd.DataFrame(columns=pd.Index(["run_id", "time_s", "storage", "stage_m", "volume_m3"]))
+        frames: list[pd.DataFrame] = []
+        for run_id, res in zip(self.run_ids, self.results):
+            cols = result_storage_to_dict(res)
+            n_rows = len(cols["time_s"])
+            frame_cols: dict[str, Any] = {"run_id": np.full(n_rows, run_id, dtype=object)}
+            frame_cols.update(cols)
+            frames.append(pd.DataFrame(frame_cols))
+        return pd.concat(frames, ignore_index=True)
+
+    def storage_to_polars(self) -> pl.DataFrame:
+        """Return a tidy Polars DataFrame of ensemble storage-cell hydrographs via Arrow."""
+        import polars as pl
+
+        df = pl.from_arrow(self.storage_to_arrow())
+        if not isinstance(df, pl.DataFrame):
+            raise TypeError(f"expected Polars DataFrame from Arrow table, got {type(df).__name__}")
+        return df
+
     def to_xarray(self) -> xr.Dataset:
         """Return a 3D xarray Dataset indexed by `(run, time, gauge)`."""
         import xarray as xr
@@ -312,14 +375,34 @@ class EnsembleResult:
         }
         if self.epoch is not None:
             attrs["epoch"] = format_epoch_iso(self.epoch)
+        data_vars: dict[str, Any] = {
+            "stage": (("run", "time", "gauge"), stage, {"units": "m"}),
+            "depth": (("run", "time", "gauge"), self.depth, {"units": "m"}),
+            "discharge": (("run", "time", "gauge"), self.discharge, {"units": "m3 s-1"}),
+            "velocity": (("run", "time", "gauge"), self.velocity, {"units": "m s-1"}),
+            "froude": (("run", "time", "gauge"), self.froude, {"units": "1"}),
+        }
+        if any(res.storage_names for res in self.results):
+            ref_storage = ref.storage_names
+            for res in self.results[1:]:
+                if res.storage_names != ref_storage:
+                    raise ValueError(
+                        "to_xarray() requires uniform storage names across ensemble members; "
+                        "use storage_to_arrow() or storage_to_dataframe() for heterogeneous storage cells"
+                    )
+            coords["storage"] = ("storage", list(ref_storage))
+            data_vars["storage_stage"] = (
+                ("run", "time", "storage"),
+                np.stack([res.storage_stage for res in self.results], axis=0),
+                {"units": "m"},
+            )
+            data_vars["storage_volume"] = (
+                ("run", "time", "storage"),
+                np.stack([res.storage_volume for res in self.results], axis=0),
+                {"units": "m3"},
+            )
         return xr.Dataset(
-            data_vars={
-                "stage": (("run", "time", "gauge"), stage, {"units": "m"}),
-                "depth": (("run", "time", "gauge"), self.depth, {"units": "m"}),
-                "discharge": (("run", "time", "gauge"), self.discharge, {"units": "m3 s-1"}),
-                "velocity": (("run", "time", "gauge"), self.velocity, {"units": "m s-1"}),
-                "froude": (("run", "time", "gauge"), self.froude, {"units": "1"}),
-            },
+            data_vars=data_vars,
             coords=coords,
             attrs=attrs,
         )
