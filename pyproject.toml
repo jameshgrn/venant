@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "venant"
-version = "0.2.0"
+version = "0.3.0"
 description = "Apple-silicon Metal, NVIDIA CUDA, and multicore CPU 1D/quasi-2D Saint-Venant river network solver and discrete adjoint engine"
 readme = "README.md"
 license = { file = "LICENSE" }
