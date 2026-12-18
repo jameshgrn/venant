@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "venant: GPU-accelerated 1D/quasi-2D Saint-Venant river network solver and discrete adjoint engine"
+message: "If you use venant in academic or engineering work, please cite this repository and the accompanying technical overview."
+type: software
+version: "0.4.0b1"
+date-released: "2026-12-18"
+license: AGPL-3.0-or-later
+repository-code: "https://github.com/jameshgrn/venant"
+url: "https://github.com/jameshgrn/venant"
+authors:
+  - family-names: Gearon
+    given-names: James H.
+    email: james.gearon@unc.edu
+    affiliation: "Department of Earth, Marine and Environmental Sciences, University of North Carolina at Chapel Hill"
+keywords:
+  - Saint-Venant equations
+  - 1D open-channel hydraulics
+  - river networks
+  - GPU computing
+  - Apple Metal
+  - NVIDIA CUDA
+  - discrete adjoint
+  - flood modeling

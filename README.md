@@ -1,72 +1,109 @@
 # venant
 
-An Apple-silicon Metal, NVIDIA CUDA (single- and multi-GPU), and multicore CPU solver and checkpointed discrete adjoint engine for unsteady 1D and quasi-2D Saint-Venant open-channel flow on connected river–floodplain networks.
+**GPU-accelerated 1D and quasi-2D Saint-Venant river network solver and checkpointed discrete adjoint engine** for Apple Silicon (Metal), NVIDIA GPUs (single- and multi-GPU CUDA), and multicore CPUs.
 
-`venant` advances total wetted cross-sectional area $A(H)$ and signed discharge $Q$ using a single C++20 header physics core (`include/venant/physics.hpp`, `include/venant/muscl.hpp`) instantiated across CPU (`cpu` FP64, `cpu-fp32`), Apple Metal (`metal`, FP32 + Kahan compensation), and NVIDIA CUDA (`cuda` FP32 + Kahan, `cuda-fp64`). Reaches support both parametric trapezoidal sections (with optional quadratic off-channel dead storage) and pre-tabulated surveyed compound cross-sections (`CrossSection.from_transect`, 3-zone active overbank conveyance with Boussinesq $\beta(H)$), inline hydraulic structures (`weir`, `gate`, `tide_gate`, `culvert`, `bridge`, `pump`, parallel compound groups, and on-device sensor-driven RTC), quasi-2D hypsometric floodplain storage cells (`StorageCurve.from_dem`, lateral levee/breach/orifice links, and inter-basin links), normal-depth and rating-curve boundaries, and dry-bed/transcritical transitions without `NaN` failures while conserving mass.
+> **Status:** Public beta (`0.4.0b1`). Read the 9-page Earth-science technical overview: **[paper/overview/venant_overview.pdf](paper/overview/venant_overview.pdf)**.
 
-## Build and test
+![Discretization comparison and 64-member reversing Y-junction benchmark](paper/overview/fig_solver_landscape.png)
 
-Requirements: CMake 3.20+, a C++20 compiler, and Python 3.10+ (`uv` recommended). On macOS, Metal shaders require Xcode's Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`). On Linux with NVIDIA GPUs, CMake auto-detects CUDA when `nvcc` is available (`-DVENANT_ENABLE_CUDA=OFF` disables it).
+`venant` solves the full-momentum 1D Saint-Venant equations on branched and looped river networks using a single C++20 finite-volume physics core (`include/venant/physics.hpp`, `include/venant/muscl.hpp`) compiled across CPU (`cpu` FP64, `cpu-fp32`), Apple Metal (`metal`, FP32 + Kahan compensation), and NVIDIA CUDA (`cuda` FP32 + Kahan, `cuda-fp64`). Packing tens to hundreds of parameter realizations into one GPU dispatch amortizes launch latency down to milliseconds per run without giving up convective momentum, tidal reversals, or dry-bed stability.
+
+## Supported platforms
+
+| Platform | Backends | Requirements |
+|---|---|---|
+| **macOS (Apple Silicon)** | `metal`, `cpu`, `cpu-fp32` | CMake 3.20+, Xcode Command Line Tools (`xcodebuild -downloadComponent MetalToolchain` for Metal), Python 3.10+ |
+| **Linux (x86_64 / arm64)** | `cpu`, `cpu-fp32`, `cuda`, `cuda-fp64` | CMake 3.20+, C++20 compiler, Python 3.10+; CUDA Toolkit (`nvcc`) auto-detected when present |
+| **Windows** | Unsupported in beta | — |
+
+## Installation
+
+Install directly from GitHub (compiles `libvenant_c` and, on macOS, `venant.metallib` automatically via `scikit-build-core`):
+
+```sh
+pip install "git+https://github.com/jameshgrn/venant.git"
+# With DuckDB / Arrow / Polars / Pandas / xarray and GeoPandas extras:
+pip install "venant[tabular,geo] @ git+https://github.com/jameshgrn/venant.git"
+```
+
+Using `uv`:
+
+```sh
+uv pip install "git+https://github.com/jameshgrn/venant.git"
+```
+
+To disable CUDA or Metal detection during source builds, pass CMake arguments via `CMAKE_ARGS="-DVENANT_ENABLE_CUDA=OFF"` (or `-DVENANT_ENABLE_METAL=OFF`).
+
+## Quickstart
+
+```python
+import numpy as np
+import venant
+
+bed = np.linspace(5.0, 0.0, 100)  # 20 km reach (dx = 200 m)
+
+net = venant.Network()
+net.add_reach("main", dx=200.0, bed=bed, width=50.0, side_slope=2.0, manning=0.030, initial_stage=bed + 2.0)
+net.add_pulse_boundary("main", "left", "discharge", base=150.0, amplitude=500.0, start=1800.0, duration=14400.0)
+net.add_normal_boundary("main", "right", slope=2.5e-4)
+net.add_gauge("mid", "main", distance_m=10000.0)
+net.add_gauge("outlet", "main", distance_m=18000.0)
+
+net.warm_start()  # native C++ steady backwater initial condition
+diags = net.inspect(duration=21600.0)
+assert not [d for d in diags if d.severity == "error"], diags
+
+res = net.solve(duration=21600.0, sample_interval=600.0, backend="auto", scheme="second")
+print(res.device, f"outlet crest = {res.stage[:, 1].max():.2f} m", f"mass residual = {res.volume_residual:.2e} m^3")
+```
+
+See the runnable scripts in [examples/](examples/):
+- [examples/01_river_flood.py](examples/01_river_flood.py) — two-tributary confluence flood wave (`warm_start`, `inspect`, `solve`).
+- [examples/02_gpu_ensemble.py](examples/02_gpu_ensemble.py) — 64-member Manning/inflow ensemble in a single dispatch (`sweep_ensemble`).
+- [examples/03_adjoint_inversion.py](examples/03_adjoint_inversion.py) — recovering Manning's $n$ from stage observations via L-BFGS-B and discrete adjoints (`value_and_grad`).
+
+## Capabilities
+
+- **Network geometry & structures**: Parametric trapezoidal sections (with quadratic off-channel dead storage) and surveyed 3-zone compound cross-sections (`CrossSection.from_transect`, active overbank conveyance with Boussinesq $\beta(H)$); `Network.from_tables` and `Network.from_hydrography` (with sliver coalescing and gauge snapping); normal-depth and rating-curve boundaries; inline hydraulic structures (`weir`, `gate`, `tide_gate`, `culvert`, `bridge`, `pump`, parallel compound groups, and on-device sensor-driven RTC); quasi-2D hypsometric floodplain storage cells (`StorageCurve.from_dem`, levee/breach/orifice links, inter-basin links); native C++ steady backwater `warm_start()` and pre-flight `inspect()`; Parquet + JSON bundle I/O (`save` / `load`).
+- **Single-dispatch GPU ensembles**: `sweep_ensemble` and `solve_ensemble` pack tens to hundreds of realizations into one Metal or CUDA dispatch (automatically sharding `M >= 4` across dual CUDA GPUs), paired with ensemble Kalman and SWOT swath inversion helpers (`decompose_macro_edges`, `project_swath_observations`, `morozov_inflation`, `eki_update`).
+- **Checkpointed discrete adjoints & autodiff**: `net.vjp()`, `value_and_grad()`, and batched `ensemble_vjp()` differentiate through geometry, 3-zone roughness, initial state, boundaries, structures, RTC sensors, lateral sources, and quasi-2D storage cells on `cpu`, `metal`, `cuda`, and `cuda-fp64`, with lazy PyTorch (`torch_solve`) and JAX (`jax_solve`) bridges in `venant.autodiff`.
+- **Zero-copy tabular export, CLI, & MCP**: `Result` and `EnsembleResult` implement the Arrow PyCapsule stream protocol (`__arrow_c_stream__`) for direct DuckDB SQL queries and export to PyArrow, Polars, Pandas, and xarray. Includes a JSON CLI (`venant {schema,inspect,warm-start,solve}`) and stdio MCP server (`venant-mcp`).
+
+## Numerics and verification
+
+- **First-order path**: Conservative finite-volume update with hydrostatic bed-step reconstruction, Lipschitz-blended path-conservative Bernoulli (for subcritical non-prismatic transitions) and two-wave HLL (for prismatic faces, bores, and dry/sonic transitions), plus closed-form quadratic Manning drag.
+- **Second-order path**: Globally $C^1$-smooth Sweby-TVD MUSCL reconstruction paired with stiffness-blended two-stage IMEX-RK2 time integration ($O(\Delta x^2)$ spatial convergence).
+- **GPU precision & batching**: Metal and CUDA keep Kahan-compensated wetted-area state, adaptive CFL stepping, warp/SIMD-lane flux exchange, and hydrograph sampling on-device across batched command buffers / CUDA Graphs.
+
+## Building from source and running tests
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
-# Fast CTest verification and order-convergence checks:
+# CTest verification and spatial convergence checks:
 ctest --test-dir build -L cpu --output-on-failure
 ctest --test-dir build -L metal --output-on-failure   # macOS with Metal GPU
 ctest --test-dir build -L cuda --output-on-failure    # Linux with NVIDIA GPU
 
-# Python environment and tests:
+# Python development environment and tests:
 uv sync --extra tabular --extra geo --group dev       # add --extra benchmarks for benchmark scripts
 uv run --no-sync pytest -q -m "not metal and not cuda and not benchmark"
 ```
 
-### Native CLI binaries
+Native CLI benchmark binaries (`./build/venant run`, `./build/venant benchmark`, `./build/venant_observed`) are also built whenever `VENANT_BUILD_TOOLS=ON` (the default). See [AGENTS.md](AGENTS.md) for concise API invariants and developer conventions.
 
-```sh
-./build/venant run --cells 100000 --output hydrographs.csv
-./build/venant run --cells 100000 --split-rejoin --output split-rejoin.csv
-./build/venant run --scheme second --cells 100000 --output second-order.csv
-./build/venant benchmark --backend all --repeats 3 --output-dir bench-results/reproduction
-```
+## Papers and benchmarks
 
-`venant run` selects `cuda`, then `metal`, then `cpu` by default (`--backend metal|cuda|cuda-fp64|cpu|cpu-fp32`). `--scheme second` selects MUSCL + IMEX-RK2. `--seed`, `--cells`, `--hours`, and `--sample-seconds` configure synthetic cases. `venant_observed` loads tabulated reach geometry and boundary series and supports `--backend metal|cuda|cuda-fp64|cpu|cpu-fp32`.
+- **Human-facing Earth-science overview**: [paper/overview/venant_overview.pdf](paper/overview/venant_overview.pdf) ([TeX source](paper/overview/venant_overview.tex))
+- **Full technical manuscript & JOSS summary (Paper 1, pure 1D GPU solver)**: [paper/arxiv/venant_arxiv.tex](paper/arxiv/venant_arxiv.tex) and [paper/joss/paper.md](paper/joss/paper.md). The pre-v0.2 Paper-1 solver snapshot is preserved on branch `feat/venant-baseline` (commit `bb95cff`).
+- **Benchmark suites**:
+  - Multi-platform scaling, roofline, and competitor comparisons (`LISFLOOD-FP 8.3`, `SPRNT 1.3.7`): [benchmarks/scaling/README.md](benchmarks/scaling/README.md)
+  - Accuracy race & order convergence: [benchmarks/accuracy/README.md](benchmarks/accuracy/README.md)
+  - Observed and satellite river tests: [1985 Mississippi–Ohio](benchmarks/observed/README.md), [coastal backwater](benchmarks/backwater/README.md), [Lower Mississippi & SWOT](benchmarks/lower_mississippi/README.md), [2025 Willamette Basin](benchmarks/willamette/README.md), [2025 Sacramento–San Joaquin Delta](benchmarks/sacramento_delta/README.md)
 
-## Python API, ensembles, and discrete adjoints
+## Citation, contributing, and license
 
-The `python/venant` package binds `libvenant_c` in memory via `ctypes` and NumPy structured arrays:
-
-- **Network construction & I/O**: Build reach networks programmatically (`Network`), from tables (`Network.from_tables`), or from 1-row-per-reach vector hydrography (`Network.from_hydrography`, with serial sliver coalescing and centerline point snapping); ingest arbitrary surveyed transects (`CrossSection.from_transect`, 3-zone active overbank conveyance) or fit trapezoids (`fit_transect`); connect reaches via normal-depth/rating-curve boundaries and inline structures (`add_weir`, `add_gate`, `add_tide_gate`, `add_culvert`, `add_bridge`, `add_pump`, parallel compound structures, and sensor-driven RTC); couple 0D floodplain storage cells (`StorageCurve.from_dem`, `add_storage_cell`, `add_levee_link`, `add_storage_link`, time-evolving levee breaches); compute native C++ steady gradually varied backwater initial conditions (`net.warm_start()`); run pre-flight hydraulic checks (`net.inspect()`); and save/load Parquet + JSON bundles (`net.save()`, `Network.load()`).
-- **Zero-copy tabular export**: `Result` and `EnsembleResult` implement the Arrow PyCapsule stream protocol (`__arrow_c_stream__`) for direct DuckDB SQL queries and export to PyArrow, Polars, Pandas, and xarray.
-- **Single-dispatch GPU ensembles**: `sweep_ensemble` and `solve_ensemble` pack tens to hundreds of network realizations into a single Metal or CUDA dispatch (automatically sharding `M >= 4` across dual CUDA GPUs).
-- **Checkpointed discrete adjoints & autodiff bridges**: `net.vjp()`, `case_vjp()`, `value_and_grad()`, `case_value_and_grad()`, and batched `ensemble_vjp()` compute exact discrete vector-Jacobian products across geometry, 3-zone Manning roughness, initial state, boundaries, rating/pump/RTC curves, inline structures, remote RTC sensors, lateral sources, and quasi-2D storage cells/links on `cpu`, `metal`, `cuda`, and `cuda-fp64`, with device-resident GPU checkpoints (bounded to 512 MiB with host paging fallback) and implicit-function differentiation through `pool_junction`. Lazy PyTorch and JAX bridges live in `venant.autodiff` (`torch_solve`, `jax_solve`).
-- **Assimilation primitives**: `decompose_macro_edges`, `project_swath_observations`, `morozov_inflation`, and `eki_update` support ensemble Kalman and SWOT swath inversion workflows.
-- **JSON CLI & stdio MCP server**: `python -m venant {schema,inspect,warm-start,solve}` and `python -m venant.mcp`.
-
-See [AGENTS.md](AGENTS.md) for concise API usage examples and invariants.
-
-## Numerics and verification
-
-- **First-order path**: Conservative finite-volume update with hydrostatic bed-step reconstruction, Lipschitz-blended path-conservative Bernoulli (for subcritical non-prismatic transitions, including active compound dead storage via exact $c_{\mathrm{eff}}$) and conservative two-wave HLL (for flat prismatic faces, moving bores, and dry/sonic regimes), plus closed-form quadratic Manning drag. First order preserves subcritical moving Bernoulli equilibria on non-prismatic sections; second order converges at $O(\Delta x^2)$.
-- **Second-order path**: Globally $C^1$-smooth Sweby-TVD MUSCL reconstruction (`hydraulic_slope`) of stage and velocity paired with limited section geometry and stiffness-blended two-stage IMEX-RK2 time integration.
-- **GPU execution**: Metal and CUDA keep Kahan-compensated wetted-area state, adaptive CFL step selection, endpoint fluxes, water budgets, warp/SIMD-lane flux exchange, and hydrograph sampling on-device across batched command buffers / CUDA Graphs.
-- **Verification**: `venant verify` (first- and second-order) tests endpoint/CFL validation, discordant-bed junctions, steady Manning flow, compound storage, lateral inflows/diversions, still water over uneven geometry, Ritter dry-bed dam break, backwater reversal, spatial refinement, split/rejoin storage invariance, and CPU/GPU agreement. `venant_accuracy convergence` verifies smooth first- and second-order spatial convergence rates.
-
-## Benchmarks and papers
-
-- **Multi-platform scaling, roofline, and competitor suite**: [benchmarks/scaling/README.md](benchmarks/scaling/README.md) (Apple M3 Max Metal + NVIDIA L40S CUDA scaling to `8.39M` cells, STREAM Triad bandwidth, `256`-member ensemble amortization, `LISFLOOD-FP 8.3`, and `SPRNT 1.3.7` comparisons).
-- **Accuracy race & convergence**: [benchmarks/accuracy/README.md](benchmarks/accuracy/README.md).
-- **LISFLOOD-FP Ritter comparison**: [benchmarks/lisflood/README.md](benchmarks/lisflood/README.md).
-- **Dual-platform differentiability & all-regime hillclimb receipts**: [benchmarks/hillclimb/SUMMARY.md](benchmarks/hillclimb/SUMMARY.md).
-- **Observed and satellite river benchmarks**:
-  - **March 1985 Mississippi–Ohio flood**: [benchmarks/observed/README.md](benchmarks/observed/README.md)
-  - **Coastal backwater M1-to-M2 transition**: [benchmarks/backwater/README.md](benchmarks/backwater/README.md)
-  - **Lower Mississippi replay & blind real-SWOT ES-MDA inversion (`2024–2025`, `392 km`)**: [benchmarks/lower_mississippi/README.md](benchmarks/lower_mississippi/README.md)
-  - **December 2025 Willamette River Basin flood (`154` COMIDs, `283 km`)**: [benchmarks/willamette/README.md](benchmarks/willamette/README.md)
-  - **Jan–Feb 2025 Northern Sacramento–San Joaquin Delta (`64` COMIDs, `173 km`)**: [benchmarks/sacramento_delta/README.md](benchmarks/sacramento_delta/README.md)
-- **Solver papers (pure 1D Saint-Venant GPU solver, Paper 1)**: [paper/arxiv/venant_arxiv.tex](paper/arxiv/venant_arxiv.tex) and [paper/joss/paper.md](paper/joss/paper.md). Pre-v0.2 Paper-1 solver provenance is preserved on branch `feat/venant-baseline` (commit `bb95cff`), and all Paper-1 TeX/Bib/figure PDFs on this branch remain identical to that snapshot.
-
-## License
-
-`venant` is licensed under the GNU Affero General Public License v3.0 ([LICENSE](LICENSE)).
+- **Cite**: See [CITATION.cff](CITATION.cff) (or click GitHub's "Cite this repository" button).
+- **Contribute**: See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+- **License**: `venant` is licensed under the GNU Affero General Public License v3.0 ([LICENSE](LICENSE)).
