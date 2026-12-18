@@ -231,14 +231,22 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
         fluxes[junction.ports[1]] = flux.second;
         fluxes[junction.ports[2]] = flux.third;
     } else if (gid - options.boundaries - options.junctions < options.structures) {
-        const auto st = structures[gid - options.boundaries - options.junctions];
+        const uint sid = gid - options.boundaries - options.junctions;
+        const auto st = structures[sid];
+        if (st.group_count == 0) {
+            return;
+        }
         const auto first = ports[st.ports[0]];
         const auto second = ports[st.ports[1]];
         const auto s1 = cell_sec(first.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const auto s2 = cell_sec(second.cell, options.section_tables, cell_sections, section_tables, section_bins);
-        const auto flux = structure_flux(cells[first.cell], input[first.cell], first,
-                                         cells[second.cell], input[second.cell], second,
-                                         st, clock.forcing_time, samples, s1, s2);
+        const auto flux = structure_group_flux(cells[first.cell], input[first.cell], first,
+                                               cells[second.cell], input[second.cell], second,
+                                               structures, sid, clock.forcing_time,
+                                               cells, input, samples,
+                                               cell_sections, section_tables, section_bins,
+                                               has_tables ? options.section_tables : 0u,
+                                               s1, s2);
         if (!finite_flux(flux.first) || !finite_flux(flux.second)) {
             atomic_fetch_or_explicit(&errors, invalid_flux, memory_order_relaxed);
         }
@@ -563,4 +571,5 @@ VA_KERNEL(inject, reverse::inject(w,i);)
 VA_KERNEL(update, reverse::transpose_update(w,i);)
 VA_KERNEL(faces, reverse::transpose_faces(w,i);)
 VA_KERNEL(recon, reverse::transpose_reconstruction(w,i);)
+VA_KERNEL(rtc, reverse::apply_rtc_sensors(w,i);)
 VA_KERNEL(time, threadgroup reverse::Peak<float> peaks[reverse::group]; reverse::transpose_time(w,i,peaks);)

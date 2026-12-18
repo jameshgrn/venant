@@ -70,7 +70,11 @@ typedef struct VenantStructure {
     uint32_t kind;
     uint32_t first_sample;
     uint32_t sample_count;
-    uint32_t reserved;
+    uint32_t sensor_cell;
+    uint32_t rtc_first_sample;
+    uint32_t rtc_sample_count;
+    uint32_t flags;
+    uint32_t group_count;
     double crest;
     double width;
     double discharge_coeff;
@@ -78,6 +82,11 @@ typedef struct VenantStructure {
     double amplitude;
     double start;
     double duration;
+    double aux0;
+    double aux1;
+    double aux2;
+    double aux3;
+    double aux4;
 } VenantStructure;
 
 typedef struct VenantStructureGrad {

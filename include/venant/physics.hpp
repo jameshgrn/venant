@@ -900,46 +900,124 @@ VENANT_HD inline PortFlux<T> rating_boundary_flux(Cell<T> cell, State<T> state, 
     return discharge_port_flux(cell, state, w, sign, k, sign * eval.q_out, sec);
 }
 
-template<class T, class SecA = NoSection, class SecB = NoSection>
-VENANT_HD inline StructureFlux<T> structure_flux_with_opening(
-        Cell<T> a, State<T> a_state, Port a_port,
-        Cell<T> b, State<T> b_state, Port b_port,
-        Index kind, T crest, T width, T discharge_coeff, T opening,
-        SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
-    const auto wa = water(a, a_state, sec_a);
-    const auto wb = water(b, b_state, sec_b);
-    const T sa = outward_sign<T>(a_port);
-    const T sb = outward_sign<T>(b_port);
-    const T ka = impedance(a, a_state, wa, sa, sec_a);
-    const T kb = impedance(b, b_state, wb, sb, sec_b);
+template<class T>
+struct PiecewiseEval {
+    T value;
+    T slope;
+    T frac;
+    Index lo;
+    Index hi;
+};
 
-    const T za = a.bed + wa.h;
-    const T zb = b.bed + wb.h;
-    const T h1 = larger(T(0), za - crest);
-    const T h2 = larger(T(0), zb - crest);
+template<class T, class SamplePtr>
+VENANT_HD inline PiecewiseEval<T> eval_piecewise_clamped_info(
+        T x, Index first_sample, Index sample_count, SamplePtr samples) {
+    if (sample_count == 0) return {T(0), T(0), T(0), first_sample, first_sample};
+    Index lo = first_sample;
+    Index hi = lo + sample_count - 1;
+    if (x <= T(samples[lo].time)) return {T(samples[lo].value), T(0), T(0), lo, lo};
+    if (x >= T(samples[hi].time)) return {T(samples[hi].value), T(0), T(0), hi, hi};
+    while (hi - lo > 1) {
+        const Index mid = lo + (hi - lo) / 2;
+        if (x < T(samples[mid].time)) hi = mid;
+        else lo = mid;
+    }
+    const T xa = T(samples[lo].time);
+    const T ya = T(samples[lo].value);
+    const T xb = T(samples[hi].time);
+    const T yb = T(samples[hi].value);
+    const T dx = xb - xa;
+    const T f = (x - xa) / dx;
+    const T s = (yb - ya) / dx;
+    return {ya + f * (yb - ya), s, f, lo, hi};
+}
+
+template<class T, class SamplePtr>
+VENANT_HD inline T eval_piecewise_clamped(T x, Index first_sample, Index sample_count, SamplePtr samples) {
+    return eval_piecewise_clamped_info(x, first_sample, sample_count, samples).value;
+}
+
+template<class T>
+VENANT_HD inline T ssqrt_reg(T dx, T eps) {
+    return dx / sqrt(sqrt(dx * dx + eps * eps));
+}
+
+template<class T>
+VENANT_HD inline T soft_min_pos(T a, T b) {
+    const T eps = T(0.02) * larger(larger(a, b), T(1e-4));
+    const T d = a - b;
+    return larger(T(0), T(0.5) * (a + b - sqrt(d * d + eps * eps)));
+}
+
+template<class T>
+VENANT_HD inline T villemonte_weir(T h1, T h2, T width, T cd) {
     const T hu = larger(h1, h2);
+    if (!(hu > dry_depth<T>())) return T(0);
+    const T sqrt2g = sqrt(T(2) * gravity<T>());
+    // Regularized Villemonte-3/8 bidirectional weir: exact free overflow and
+    // smooth finite slope across lake-at-rest (h1 == h2) using only sqrt.
+    const T h1_32 = h1 * sqrt(h1);
+    const T h2_32 = h2 * sqrt(h2);
+    const T hu_32 = hu * sqrt(hu);
+    const T u_s = (h1_32 - h2_32) / hu_32;
+    const T eps = T(1e-2);
+    const T r4 = sqrt(u_s * u_s + eps * eps);
+    const T r8 = sqrt(r4);
+    const T r16 = sqrt(r8);
+    const T r32 = sqrt(r16);
+    const T sub_factor = T(1.00003125) * u_s / (r8 * r32);
+    return (T(2) / T(3)) * cd * sqrt2g * width * hu_32 * sub_factor;
+}
+
+template<class T>
+struct BarrelSection {
+    T area;
+    T perim;
+};
+
+template<class T>
+VENANT_HD inline BarrelSection<T> circular_barrel_section(T diam, T depth) {
+    const T pi = T(3.14159265358979323846);
+    const T u = smaller(T(1), larger(T(0), depth / diam));
+    const T x = T(2) * u - T(1);
+    const T ax = fabs(x);
+    const T one_m_ax = larger(T(1e-12), T(1) - ax);
+    const T s_quad = sqrt(larger(T(1e-12), T(1) - x * x));
+    // Sqrt-only Abramowitz-Stegun arcsin approximation (~2e-5 max error, exact at u=0.5).
+    const T as_approx = T(1.5707963267948966) -
+        sqrt(one_m_ax) * (T(1.5707963267948966) - T(0.2121144) * ax +
+                          T(0.0742610) * ax * ax - T(0.0187293) * ax * ax * ax);
+    const T sign_x = x >= T(0) ? T(1) : T(-1);
+    const T theta = smaller(T(2) * pi, larger(T(0), pi + T(2) * sign_x * as_approx));
+    const T a_frac = smaller(T(1), larger(T(0), (theta + T(2) * x * s_quad) / (T(2) * pi)));
+    const T p_frac = theta / (T(2) * pi);
+    const T a_full = T(0.25) * pi * diam * diam;
+    const T p_full = pi * diam;
+    return {a_full * a_frac, p_full * p_frac};
+}
+
+template<class T, class SamplePtr>
+VENANT_HD inline T structure_raw_discharge(
+        Index kind, Index flags,
+        T crest, T width, T discharge_coeff, T control_val,
+        T aux0, T aux1, T aux2, T aux3, T aux4,
+        T za, T zb,
+        Index first_sample, Index sample_count, SamplePtr samples) {
     const T h_dry = dry_depth<T>();
+    const T sqrt2g = sqrt(T(2) * gravity<T>());
 
-    T q_ab = T(0);
-    const bool gate_closed = (kind == gate_structure) && !(opening > h_dry);
-    const bool flap_closed = (kind == tide_gate_structure) && !(za > zb);
-    if (hu > h_dry && !gate_closed && !flap_closed) {
-        const T sqrt2g = sqrt(T(2) * gravity<T>());
-        // Regularized Villemonte-3/8 bidirectional weir: exact free overflow and
-        // smooth finite slope across lake-at-rest (h1 == h2) using only sqrt.
-        const T h1_32 = h1 * sqrt(h1);
-        const T h2_32 = h2 * sqrt(h2);
-        const T hu_32 = hu * sqrt(hu);
-        const T u_s = (h1_32 - h2_32) / hu_32;
-        const T eps = T(1e-2);
-        const T r4 = sqrt(u_s * u_s + eps * eps);
-        const T r8 = sqrt(r4);
-        const T r16 = sqrt(r8);
-        const T r32 = sqrt(r16);
-        const T sub_factor = T(1.00003125) * u_s / (r8 * r32);
-        const T q_weir = (T(2) / T(3)) * discharge_coeff * sqrt2g * width * hu_32 * sub_factor;
-        q_ab = q_weir;
-
+    if (kind == weir_structure || kind == gate_structure || kind == tide_gate_structure) {
+        const T opening = larger(T(0), control_val);
+        const T h1 = larger(T(0), za - crest);
+        const T h2 = larger(T(0), zb - crest);
+        const T hu = larger(h1, h2);
+        const bool gate_closed = (kind == gate_structure) && !(opening > h_dry);
+        const bool flap_closed = (kind == tide_gate_structure) && !(za > zb);
+        if (!(hu > h_dry) || gate_closed || flap_closed) {
+            return T(0);
+        }
+        const T q_weir = villemonte_weir(h1, h2, width, discharge_coeff);
+        T q_ab = q_weir;
         const bool use_orifice = (kind == gate_structure) ||
                                  (kind == tide_gate_structure && opening > h_dry);
         if (use_orifice && hu > opening) {
@@ -948,11 +1026,152 @@ VENANT_HD inline StructureFlux<T> structure_flux_with_opening(
                 ? (h1 - h2 * smoothstep01(h2 / opening))
                 : -(h2 - h1 * smoothstep01(h1 / opening));
             const T eps_h = T(0.01) * larger(hu, T(0.05));
-            const T dh_reg = dh_signed / sqrt(sqrt(dh_signed * dh_signed + eps_h * eps_h));
-            const T q_orif = discharge_coeff * width * opening * sqrt2g * dh_reg;
+            const T q_orif = discharge_coeff * width * opening * sqrt2g * ssqrt_reg(dh_signed, eps_h);
             q_ab = (T(1) - w_orif) * q_weir + w_orif * q_orif;
         }
+        return q_ab;
     }
+
+    if (kind == culvert_structure) {
+        const T inv_a = crest;
+        const T inv_b = aux4;
+        const T span = width;
+        const T height = larger(h_dry, control_val);
+        const T length = aux0;
+        const T manning = aux1;
+        const T barrels = aux2;
+        const T k_loss = aux3;
+        const bool circular = (flags & structure_flag_circular) != 0;
+        const T z_sill = larger(inv_a, inv_b);
+        const T h1 = larger(T(0), za - z_sill);
+        const T h2 = larger(T(0), zb - z_sill);
+        const T hu = larger(h1, h2);
+        if (!(hu > h_dry) || !(barrels > T(0)) || !(span > T(0))) {
+            return T(0);
+        }
+        const T pi = T(3.14159265358979323846);
+        const T a_full = circular ? T(0.25) * pi * span * span : span * height;
+        const T p_full = circular ? pi * span : T(2) * (span + height);
+        const T w_eff = a_full / height;
+        const T eps_h = T(0.01) * larger(hu, T(0.05));
+
+        // Inlet control: smooth weir-to-orifice transition over barrel opening.
+        const T q_weir = villemonte_weir(h1, h2, w_eff, discharge_coeff);
+        T q_in = q_weir;
+        if (hu > height) {
+            const T w_orif = smoothstep01((hu / height - T(1)) * T(4));
+            const T dh_in = (h1 >= h2)
+                ? (h1 - h2 * smoothstep01(h2 / height))
+                : -(h2 - h1 * smoothstep01(h1 / height));
+            const T q_orif = discharge_coeff * a_full * sqrt2g * ssqrt_reg(dh_in, eps_h);
+            q_in = (T(1) - w_orif) * q_weir + w_orif * q_orif;
+        }
+
+        // Outlet control: entrance/exit + Manning barrel friction loss.
+        const T hb1 = smaller(larger(T(0), za - inv_a), height);
+        const T hb2 = smaller(larger(T(0), zb - inv_b), height);
+        const T y_u = smaller(hu, height);
+        const T y_avg = larger(T(0.5) * y_u, T(0.5) * (hb1 + hb2));
+        const T y_b = smaller(height, larger(T(1e-3) * height, y_avg));
+        T a_b, p_b;
+        if (circular) {
+            const auto bs = circular_barrel_section(span, y_b);
+            a_b = larger(T(1e-6) * a_full, bs.area);
+            p_b = larger(T(1e-4) * p_full, bs.perim);
+        } else {
+            a_b = span * y_b;
+            const T w_full = smoothstep01((hu / height - T(0.85)) * T(6.6666667));
+            p_b = (span + T(2) * y_b) * (T(1) - w_full) + p_full * w_full;
+        }
+        const T rh = a_b / p_b;
+        const T r_loss = k_loss / (T(2) * gravity<T>() * a_b * a_b);
+        const T r_fric = (manning > T(0) && length > T(0))
+            ? (manning * manning * length) / (a_b * a_b * rh * positive_cbrt(rh))
+            : T(0);
+        const T r_tot = larger(T(1e-12), r_loss + r_fric);
+        const T dz = (za >= zb) ? (za - larger(zb, inv_b)) : -(zb - larger(za, inv_a));
+        const T q_out = ssqrt_reg(dz, eps_h) / sqrt(r_tot);
+
+        T q_one = q_out;
+        if (q_in * q_out > T(0)) {
+            const T sgn = q_out >= T(0) ? T(1) : T(-1);
+            q_one = sgn * soft_min_pos(fabs(q_in), fabs(q_out));
+        }
+        return barrels * q_one;
+    }
+
+    if (kind == bridge_structure) {
+        const T z_bed = crest;
+        const T b_open = width;
+        const T cd_open = discharge_coeff;
+        const T z_low = control_val;
+        const T z_deck = aux0;
+        const T b_deck = aux1;
+        const T cd_deck = aux2;
+        const T k_pier = aux3;
+        const T h_open = z_low - z_bed;
+        const T h1 = larger(T(0), za - z_bed);
+        const T h2 = larger(T(0), zb - z_bed);
+        const T hu = larger(h1, h2);
+        T q_under = T(0);
+        if (hu > h_dry && h_open > h_dry) {
+            const T eps_h = T(0.01) * larger(hu, T(0.05));
+            const T h_avg = smaller(T(0.5) * (h1 + h2), h_open);
+            const T dz = za - zb;
+            const T q_free = (cd_open / sqrt(T(1) + k_pier)) * b_open * h_avg * sqrt2g * ssqrt_reg(dz, eps_h);
+            q_under = q_free;
+            if (hu > h_open) {
+                const T w_p = smoothstep01((hu / h_open - T(1)) * T(4));
+                const T dh_p = (h1 >= h2)
+                    ? (h1 - h2 * smoothstep01(h2 / h_open))
+                    : -(h2 - h1 * smoothstep01(h1 / h_open));
+                const T q_press = cd_open * b_open * h_open * sqrt2g * ssqrt_reg(dh_p, eps_h);
+                q_under = (T(1) - w_p) * q_free + w_p * q_press;
+            }
+        }
+        T q_over = T(0);
+        if (b_deck > T(0)) {
+            q_over = villemonte_weir(larger(T(0), za - z_deck), larger(T(0), zb - z_deck), b_deck, cd_deck);
+        }
+        return q_under + q_over;
+    }
+
+    if (kind == pump_structure) {
+        const T z_intake = crest;
+        const T q_nom = width;
+        const T eff = discharge_coeff;
+        const T speed = larger(T(0), control_val);
+        const T shutoff_depth = larger(T(1e-3), aux0);
+        const T max_head = aux1;
+        const T h_sub = za - z_intake;
+        if (!(h_sub > h_dry) || !(speed > T(0))) {
+            return T(0);
+        }
+        const T intake_factor = smoothstep01(h_sub / shutoff_depth);
+        const T lift_head = zb - za;
+        T q_curve = q_nom;
+        if (sample_count >= 2) {
+            q_curve = larger(T(0), eval_piecewise_clamped(lift_head, first_sample, sample_count, samples));
+        } else if (max_head > T(0)) {
+            const T ramp = larger(T(0.05) * max_head, T(0.05));
+            q_curve = q_nom * smoothstep01((max_head - lift_head) / ramp);
+        }
+        return speed * eff * intake_factor * q_curve;
+    }
+
+    return T(0);
+}
+
+template<class T, class SecA = NoSection, class SecB = NoSection>
+VENANT_HD inline StructureFlux<T> structure_flux_from_q(
+        Cell<T> a, State<T> a_state, Port a_port, Water<T> wa,
+        Cell<T> b, State<T> b_state, Port b_port, Water<T> wb,
+        T q_ab, SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
+    const T sa = outward_sign<T>(a_port);
+    const T sb = outward_sign<T>(b_port);
+    const T ka = impedance(a, a_state, wa, sa, sec_a);
+    const T kb = impedance(b, b_state, wb, sb, sec_b);
+    const T h_dry = dry_depth<T>();
 
     // Cap structure discharge by donor critical capacity so mass conservation holds identically.
     if (q_ab > T(0)) {
@@ -974,6 +1193,54 @@ VENANT_HD inline StructureFlux<T> structure_flux_with_opening(
     const auto fa = discharge_port_flux(a, a_state, wa, sa, ka, sa * q_ab, sec_a);
     const auto fb = discharge_port_flux(b, b_state, wb, sb, kb, -sb * q_ab, sec_b);
     return {fa, fb};
+}
+
+template<class T, class SamplePtr>
+VENANT_HD inline T structure_control_value(Structure<T> s, T time, T sensor_stage, SamplePtr samples) {
+    if (s.kind == weir_structure) return T(0);
+    if (s.kind == culvert_structure || s.kind == bridge_structure) return s.base;
+    if (s.sensor_cell != invalid_section && s.rtc_sample_count >= 2) {
+        return eval_piecewise_clamped(sensor_stage, s.rtc_first_sample, s.rtc_sample_count, samples);
+    }
+    if (s.kind == pump_structure) {
+        // For pump_structure, first_sample/sample_count holds the Q(dH) head curve, not a time series.
+        return eval_hydrograph(s.base, s.amplitude, s.start, s.duration, 0, 0, time, samples);
+    }
+    return eval_hydrograph(s.base, s.amplitude, s.start, s.duration, s.first_sample, s.sample_count, time, samples);
+}
+
+template<class T, class SecA = NoSection, class SecB = NoSection>
+VENANT_HD inline StructureFlux<T> structure_flux_with_opening(
+        Cell<T> a, State<T> a_state, Port a_port,
+        Cell<T> b, State<T> b_state, Port b_port,
+        Index kind, T crest, T width, T discharge_coeff, T opening,
+        SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
+    const auto wa = water(a, a_state, sec_a);
+    const auto wb = water(b, b_state, sec_b);
+    const T za = a.bed + wa.h;
+    const T zb = b.bed + wb.h;
+#ifdef __METAL_VERSION__
+    device
+#endif
+    const BoundarySample<T>* no_samples = nullptr;
+    const T q_ab = structure_raw_discharge(
+        kind, 0, crest, width, discharge_coeff, opening,
+        T(0), T(0), T(0), T(0), T(0), za, zb, 0, 0, no_samples);
+    return structure_flux_from_q(a, a_state, a_port, wa, b, b_state, b_port, wb, q_ab, sec_a, sec_b);
+}
+
+template<class T, class CellPtr, class StatePtr, class CellSecPtr, class SecTablePtr, class SecBinPtr>
+VENANT_HD inline T resolve_sensor_stage(Index sc, CellPtr cells, StatePtr states,
+                                        CellSecPtr cell_sections, SecTablePtr section_tables,
+                                        SecBinPtr section_bins, Index section_table_count) {
+    if (sc == invalid_section) return T(0);
+    const auto c = cells[sc];
+    const auto st = states[sc];
+    if (section_table_count > 0) {
+        const auto sec = make_section<T>(section_tables, section_bins, section_table_count, cell_sections[sc]);
+        return c.bed + depth(c, st.area, sec);
+    }
+    return c.bed + depth(c, st.area);
 }
 
 } // namespace detail
@@ -1036,6 +1303,38 @@ VENANT_HD inline PortFlux<T> boundary_flux(Cell<T> cell, State<T> state, Port po
     return detail::discharge_port_flux(cell, state, w, sign, k, prescribed, sec);
 }
 
+template<class T, class StructPtr, class CellPtr, class StatePtr, class SamplePtr,
+         class CellSecPtr, class SecTablePtr, class SecBinPtr,
+         class SecA = NoSection, class SecB = NoSection>
+VENANT_HD inline StructureFlux<T> structure_group_flux(
+        Cell<T> a, State<T> a_state, Port a_port,
+        Cell<T> b, State<T> b_state, Port b_port,
+        StructPtr structures, Index leader_idx, T time,
+        CellPtr cells, StatePtr states, SamplePtr samples,
+        CellSecPtr cell_sections, SecTablePtr section_tables,
+        SecBinPtr section_bins, Index section_table_count,
+        SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
+    const auto wa = detail::water(a, a_state, sec_a);
+    const auto wb = detail::water(b, b_state, sec_b);
+    const T za = a.bed + wa.h;
+    const T zb = b.bed + wb.h;
+    const Index gcount = structures[leader_idx].group_count > 0 ? structures[leader_idx].group_count : 1;
+    T q_total = T(0);
+    for (Index g = 0; g < gcount; ++g) {
+        const auto s = structures[leader_idx + g];
+        const T z_sensor = s.sensor_cell != invalid_section
+            ? detail::resolve_sensor_stage<T>(s.sensor_cell, cells, states, cell_sections,
+                                              section_tables, section_bins, section_table_count)
+            : T(0);
+        const T ctrl = detail::structure_control_value(s, time, z_sensor, samples);
+        q_total += detail::structure_raw_discharge(
+            s.kind, s.flags, s.crest, s.width, s.discharge_coeff, ctrl,
+            s.aux0, s.aux1, s.aux2, s.aux3, s.aux4,
+            za, zb, s.first_sample, s.sample_count, samples);
+    }
+    return detail::structure_flux_from_q(a, a_state, a_port, wa, b, b_state, b_port, wb, q_total, sec_a, sec_b);
+}
+
 template<class T, class SecA = NoSection, class SecB = NoSection>
 VENANT_HD inline StructureFlux<T> structure_flux(
         Cell<T> a, State<T> a_state, Port a_port,
@@ -1045,14 +1344,16 @@ VENANT_HD inline StructureFlux<T> structure_flux(
         device
 #endif
         const BoundarySample<T>* samples,
-        SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
-    const T opening = s.kind == weir_structure
-        ? T(0)
-        : detail::eval_hydrograph(s.base, s.amplitude, s.start, s.duration,
-                                  s.first_sample, s.sample_count, time, samples);
-    return detail::structure_flux_with_opening(a, a_state, a_port, b, b_state, b_port,
-                                               s.kind, s.crest, s.width, s.discharge_coeff,
-                                               detail::larger(T(0), opening), sec_a, sec_b);
+        SecA sec_a = NoSection{}, SecB sec_b = NoSection{},
+        T sensor_stage = T(0)) {
+    const auto wa = detail::water(a, a_state, sec_a);
+    const auto wb = detail::water(b, b_state, sec_b);
+    const T ctrl = detail::structure_control_value(s, time, sensor_stage, samples);
+    const T q_ab = detail::structure_raw_discharge(
+        s.kind, s.flags, s.crest, s.width, s.discharge_coeff, ctrl,
+        s.aux0, s.aux1, s.aux2, s.aux3, s.aux4,
+        a.bed + wa.h, b.bed + wb.h, s.first_sample, s.sample_count, samples);
+    return detail::structure_flux_from_q(a, a_state, a_port, wa, b, b_state, b_port, wb, q_ab, sec_a, sec_b);
 }
 
 namespace detail {

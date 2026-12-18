@@ -27,7 +27,8 @@ enum : Index {
 };
 
 struct Launch {
-    Index n, count, obs_count, step, slot, phase, second, compensated, section_table_count;
+    Index n, count, obs_count, step, slot, phase, second, compensated,
+          section_table_count, struct_count, rtc_count;
 };
 
 struct End {
@@ -61,9 +62,13 @@ template<class T> struct Event {
     T cfl, time_bar;
 };
 template<class T> struct StructNode {
-    Index kind, pad;
-    T crest, width, discharge_coeff;
-    T bar[3];
+    Index kind, flags, group_count, sensor_cell;
+    Index first_sample, sample_count, rtc_first_sample, rtc_sample_count;
+    Index force_slot, rtc_slot, curve_slot, pad;
+    T crest, width, discharge_coeff, base;
+    T aux0, aux1, aux2, aux3, aux4;
+    T bar[4];
+    T sensor_bar;
 };
 template<class T> struct Peak { T rate, time, dt; Index id; };
 
@@ -173,14 +178,50 @@ template<class T, class SamplePtr, class Sec = NoSection> VA_DEVICE inline PortF
     return flux;
 }
 
-template<class T, class SecA = NoSection, class SecB = NoSection> VA_DEVICE inline StructureFlux<T> structure_eval(
-        ReconstructedFace<T> a, Port pa, ReconstructedFace<T> b, Port pb,
-        Index kind, T crest, T width, T discharge_coeff, T raw_open,
-        SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
-    auto flux = detail::structure_flux_with_opening(
-        face_geometry(a), face_state(a, sec_a), pa,
-        face_geometry(b), face_state(b, sec_b), pb,
-        kind, crest, width, discharge_coeff, detail::larger(T(0), raw_open), sec_a, sec_b);
+template<class T> VA_DEVICE inline T sensor_stage(Grid<T> w, Index sc) {
+    if (sc == invalid_section) return T(0);
+    const auto c = w.nodes[sc].cell;
+    const auto st = w.state(sc);
+    return c.bed + depth(c, st.area, w.section(sc));
+}
+
+template<class T> VA_DEVICE inline T struct_control_val(Grid<T> w, StructNode<T> st) {
+    if (st.kind == weir_structure) return T(0);
+    if (st.kind == culvert_structure || st.kind == bridge_structure) return st.base;
+    if (st.sensor_cell != invalid_section && st.rtc_sample_count >= 2) {
+        const T zs = sensor_stage(w, st.sensor_cell);
+        return detail::eval_piecewise_clamped(zs, st.rtc_first_sample, st.rtc_sample_count, w.rating_samples);
+    }
+    if (st.force_slot != none) {
+        return w.load(st.force_slot, w.p.phase).value;
+    }
+    return T(0);
+}
+
+template<class V, class T, class SecA = NoSection, class SecB = NoSection>
+VA_DEVICE inline StructureFlux<V> structure_group_eval(
+        Grid<T> w, ReconstructedFace<V> a, Port pa, ReconstructedFace<V> b, Port pb,
+        Index leader, SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
+    const auto ca = face_geometry(a);
+    const auto cb = face_geometry(b);
+    const auto sta = face_state(a, sec_a);
+    const auto stb = face_state(b, sec_b);
+    const auto wa = detail::water(ca, sta, sec_a);
+    const auto wb = detail::water(cb, stb, sec_b);
+    const V za = ca.bed + wa.h;
+    const V zb = cb.bed + wb.h;
+    const Index gcount = w.structs[leader].group_count > 0 ? w.structs[leader].group_count : 1;
+    V q_total = V(0);
+    for (Index g = 0; g < gcount; ++g) {
+        const auto st = w.structs[leader + g];
+        const V ctrl = V(struct_control_val(w, st));
+        q_total += detail::structure_raw_discharge(
+            st.kind, st.flags,
+            V(st.crest), V(st.width), V(st.discharge_coeff), ctrl,
+            V(st.aux0), V(st.aux1), V(st.aux2), V(st.aux3), V(st.aux4),
+            za, zb, st.first_sample, st.sample_count, w.rating_samples);
+    }
+    auto flux = detail::structure_flux_from_q(ca, sta, pa, wa, cb, stb, pb, wb, q_total, sec_a, sec_b);
     flux.first.momentum += a.pressure_correction;
     flux.second.momentum += b.pressure_correction;
     return flux;
@@ -223,11 +264,9 @@ template<class T> VA_DEVICE inline PortFlux<T> value(Grid<T> w, Index i, Index s
     }
     if (e.kind == end_structure) {
         const auto a = w.ends[e.ids[0]].port, b = w.ends[e.ids[1]].port;
-        const auto st = w.structs[e.ids[2]];
-        const T raw_open = e.force != none ? w.load(e.force, w.p.phase).value : T(0);
-        const auto sf = structure_eval(w.face(a.cell, a.end), a, w.face(b.cell, b.end), b,
-                                       st.kind, st.crest, st.width, st.discharge_coeff, raw_open,
-                                       w.section(a.cell), w.section(b.cell));
+        const auto sf = structure_group_eval<T>(
+            w, w.face(a.cell, a.end), a, w.face(b.cell, b.end), b,
+            e.ids[2], w.section(a.cell), w.section(b.cell));
         return e.ids[0] == id ? sf.first : sf.second;
     }
     const auto a = w.ends[e.ids[0]].port, b = w.ends[e.ids[1]].port, c = w.ends[e.ids[2]].port;
@@ -380,13 +419,10 @@ template<class T> VA_DEVICE inline T face_section_bar(Grid<T> w, Index i, Index 
     }
     if (e.kind == end_structure) {
         const auto pa = w.ends[e.ids[0]].port, pb = w.ends[e.ids[1]].port;
-        const auto st = w.structs[e.ids[2]];
-        const T raw_open = e.force != none ? w.load(e.force, w.p.phase).value : T(0);
-        const auto sf = structure_eval(
-            active_face(w.face(pa.cell, pa.end), none), pa,
+        const auto sf = structure_group_eval<Dual<T>>(
+            w, active_face(w.face(pa.cell, pa.end), none), pa,
             active_face(w.face(pb.cell, pb.end), none), pb,
-            st.kind, Dual<T>(st.crest), Dual<T>(st.width), Dual<T>(st.discharge_coeff),
-            Dual<T>(raw_open),
+            e.ids[2],
             active_section(w, pa.cell, e.ids[0] == id ? sec_k : none),
             active_section(w, pb.cell, e.ids[1] == id ? sec_k : none));
         return port_dot(w, pa, sf.first) + port_dot(w, pb, sf.second);
@@ -487,28 +523,106 @@ template<class T> VA_DEVICE inline void transpose_faces(Grid<T> w, Index gid) {
             }
         } else if (e.kind == end_structure) {
             const auto pa = w.ends[e.ids[0]].port, pb = w.ends[e.ids[1]].port;
-            VA_GLOBAL auto& st = w.structs[e.ids[2]];
-            const T raw_open = e.force != none ? w.load(e.force, w.p.phase).value : T(0);
+            const Index leader = e.ids[2];
             const auto sec_a = active_section(w, pa.cell, none);
             const auto sec_b = active_section(w, pb.cell, none);
-            const auto sf = structure_eval(
-                active_face(w.face(pa.cell, pa.end), e.ids[0] == id ? k : none), pa,
+            const auto sf = structure_group_eval<Dual<T>>(
+                w, active_face(w.face(pa.cell, pa.end), e.ids[0] == id ? k : none), pa,
                 active_face(w.face(pb.cell, pb.end), e.ids[1] == id ? k : none), pb,
-                st.kind, Dual<T>(st.crest), Dual<T>(st.width), Dual<T>(st.discharge_coeff),
-                Dual<T>(raw_open), sec_a, sec_b);
+                leader, sec_a, sec_b);
             bar = port_dot(w, pa, sf.first) + port_dot(w, pb, sf.second);
-            if (e.ids[0] == id && k < 4 && (k < 3 || e.force != none)) {
-                const auto sf_p = structure_eval(
-                    active_face(w.face(pa.cell, pa.end), none), pa,
-                    active_face(w.face(pb.cell, pb.end), none), pb,
-                    st.kind,
-                    Dual<T>(st.crest, T(k == 0)),
-                    Dual<T>(st.width, T(k == 1)),
-                    Dual<T>(st.discharge_coeff, T(k == 2)),
-                    Dual<T>(raw_open, T(k == 3)), sec_a, sec_b);
-                const T pbar = port_dot(w, pa, sf_p.first) + port_dot(w, pb, sf_p.second);
-                if (k < 3) st.bar[k] += pbar;
-                else w.load(e.force, w.p.phase).bar = pbar;
+            if (e.ids[0] == id && k < 5) {
+                const auto fa_p = w.face(pa.cell, pa.end);
+                const auto fb_p = w.face(pb.cell, pb.end);
+                const auto sa_p = w.section(pa.cell);
+                const auto sb_p = w.section(pb.cell);
+                const auto ca_p = face_geometry(fa_p);
+                const auto cb_p = face_geometry(fb_p);
+                const auto wa_p = detail::water(ca_p, face_state(fa_p, sa_p), sa_p);
+                const auto wb_p = detail::water(cb_p, face_state(fb_p, sb_p), sb_p);
+                const T za = ca_p.bed + wa_p.h;
+                const T zb = cb_p.bed + wb_p.h;
+                const Index gcount = w.structs[leader].group_count > 0 ? w.structs[leader].group_count : 1;
+                T q_total = T(0);
+                for (Index g = 0; g < gcount; ++g) {
+                    const auto st = w.structs[leader + g];
+                    const T ctrl = struct_control_val(w, st);
+                    q_total += detail::structure_raw_discharge(
+                        st.kind, st.flags, st.crest, st.width, st.discharge_coeff, ctrl,
+                        st.aux0, st.aux1, st.aux2, st.aux3, st.aux4,
+                        za, zb, st.first_sample, st.sample_count, w.rating_samples);
+                }
+                const auto fa_d = active_face(fa_p, none);
+                const auto fb_d = active_face(fb_p, none);
+                const auto ca_d = face_geometry(fa_d);
+                const auto cb_d = face_geometry(fb_d);
+                const auto sta_d = face_state(fa_d, sec_a);
+                const auto stb_d = face_state(fb_d, sec_b);
+                const auto wa_d = detail::water(ca_d, sta_d, sec_a);
+                const auto wb_d = detail::water(cb_d, stb_d, sec_b);
+                const auto sf_q = detail::structure_flux_from_q(
+                    ca_d, sta_d, pa, wa_d, cb_d, stb_d, pb, wb_d, Dual<T>(q_total, T(1)), sec_a, sec_b);
+                const T lam_q = port_dot(w, pa, sf_q.first) + port_dot(w, pb, sf_q.second);
+                for (Index g = 0; g < gcount; ++g) {
+                    VA_GLOBAL auto& st = w.structs[leader + g];
+                    const T ctrl = struct_control_val(w, st);
+                    if (k < 4) {
+                        const Dual<T> dq = detail::structure_raw_discharge(
+                            st.kind, st.flags,
+                            Dual<T>(st.crest, T(k == 0)),
+                            Dual<T>(st.width, T(k == 1)),
+                            Dual<T>(st.discharge_coeff, T(k == 2)),
+                            Dual<T>(ctrl, T(k == 3)),
+                            Dual<T>(st.aux0), Dual<T>(st.aux1), Dual<T>(st.aux2),
+                            Dual<T>(st.aux3), Dual<T>(st.aux4),
+                            Dual<T>(za), Dual<T>(zb), st.first_sample, st.sample_count, w.rating_samples);
+                        const T pbar = lam_q * dq.d;
+                        if (k < 3) {
+                            st.bar[k] += pbar;
+                        } else if (st.kind == culvert_structure || st.kind == bridge_structure) {
+                            st.bar[3] += pbar;
+                            st.sensor_bar = T(0);
+                        } else if (st.force_slot != none) {
+                            w.load(st.force_slot, w.p.phase).bar = pbar;
+                            st.sensor_bar = T(0);
+                        } else if (st.rtc_slot != none && st.sensor_cell != invalid_section && st.rtc_sample_count >= 2) {
+                            const T zs = sensor_stage(w, st.sensor_cell);
+                            const auto ev = detail::eval_piecewise_clamped_info(
+                                zs, st.rtc_first_sample, st.rtc_sample_count, w.rating_samples);
+                            st.sensor_bar = pbar * ev.slope;
+                            VA_GLOBAL auto& l0 = w.load(st.rtc_slot, w.p.phase);
+                            VA_GLOBAL auto& l1 = w.load(st.rtc_slot + 1, w.p.phase);
+                            l0.value = T(ev.lo - st.rtc_first_sample);
+                            l0.slope = T(0);
+                            l0.bar = (ev.lo == ev.hi) ? pbar : ((T(1) - ev.frac) * pbar);
+                            l1.value = T(ev.hi - st.rtc_first_sample);
+                            l1.slope = T(0);
+                            l1.bar = (ev.lo == ev.hi) ? T(0) : (ev.frac * pbar);
+                        } else {
+                            st.sensor_bar = T(0);
+                        }
+                    } else if (st.kind == pump_structure && st.curve_slot != none && st.sample_count >= 2) {
+                        const T h_sub = za - st.crest;
+                        const T speed = detail::larger(T(0), ctrl);
+                        const T lift_head = zb - za;
+                        const auto ev = detail::eval_piecewise_clamped_info(
+                            lift_head, st.first_sample, st.sample_count, w.rating_samples);
+                        T d_qcurve = T(0);
+                        if (h_sub > detail::dry_depth<T>() && speed > T(0) && ev.value > T(0)) {
+                            const T shutoff = detail::larger(T(1e-3), st.aux0);
+                            const T intake = detail::smoothstep01(h_sub / shutoff);
+                            d_qcurve = lam_q * speed * st.discharge_coeff * intake;
+                        }
+                        VA_GLOBAL auto& l0 = w.load(st.curve_slot, w.p.phase);
+                        VA_GLOBAL auto& l1 = w.load(st.curve_slot + 1, w.p.phase);
+                        l0.value = T(ev.lo - st.first_sample);
+                        l0.slope = T(0);
+                        l0.bar = (ev.lo == ev.hi) ? d_qcurve : ((T(1) - ev.frac) * d_qcurve);
+                        l1.value = T(ev.hi - st.first_sample);
+                        l1.slope = T(0);
+                        l1.bar = (ev.lo == ev.hi) ? T(0) : (ev.frac * d_qcurve);
+                    }
+                }
             }
         } else {
             const auto a = w.ends[e.ids[0]].port, b = w.ends[e.ids[1]].port, c = w.ends[e.ids[2]].port;
@@ -586,6 +700,37 @@ template<class T> VA_DEVICE inline void transpose_reconstruction(Grid<T> w, Inde
     if (k >= 2) n.bar[k] += bar;
     else if (w.p.phase) n.mid[k] = bar;
     else n.bar[k] = n.direct[k]+bar;
+}
+
+template<class T> VA_DEVICE inline void apply_rtc_sensors(Grid<T> w, Index gid) {
+    if (gid != 0) return;
+    for (Index sid = 0; sid < w.p.struct_count; ++sid) {
+        const auto st = w.structs[sid];
+        if (st.sensor_cell == invalid_section || st.sensor_bar == T(0)) continue;
+        const Index sc = st.sensor_cell;
+        const T sb = st.sensor_bar;
+        VA_GLOBAL auto& n = w.nodes[sc];
+        const auto c = n.cell;
+        const auto sec = w.section(sc);
+        const T h = depth(c, w.state(sc).area, sec);
+        if (sec.active()) {
+            const T b = detail::table_top_width(sec, h);
+            const T da = b > T(0) ? sb / b : T(0);
+            if (w.p.phase) n.mid[0] += da;
+            else n.bar[0] += da;
+            n.bar[2] += sb;
+        } else {
+            const T over = detail::larger(T(0), h - c.storage_depth);
+            const T da = sb / (c.width + T(2) * (c.side_slope * h + c.storage_slope * over));
+            if (w.p.phase) n.mid[0] += da;
+            else n.bar[0] += da;
+            n.bar[2] += sb;
+            n.bar[3] -= h * da;
+            n.bar[4] -= h * h * da;
+            n.bar[6] += T(2) * c.storage_slope * over * da;
+            n.bar[7] -= over * over * da;
+        }
+    }
 }
 
 template<class T> VA_DEVICE inline void inject(Grid<T> w, Index i) {

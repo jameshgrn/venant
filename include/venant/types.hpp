@@ -31,6 +31,10 @@ enum : Index {
     weir_structure = 0,
     gate_structure = 1,
     tide_gate_structure = 2,
+    culvert_structure = 3,
+    bridge_structure = 4,
+    pump_structure = 5,
+    structure_flag_circular = 1u,
     invalid_section = 0xffffffffu,
 };
 
@@ -75,16 +79,25 @@ template<class T>
 struct Structure {
     Index ports[2];
     Index kind;
-    Index first_sample = 0;
-    Index sample_count = 0;
-    Index reserved = 0;
-    T crest = T(0);
-    T width = T(0);
-    T discharge_coeff = T(0.6);
-    T base = T(0);
-    T amplitude = T(0);
-    T start = T(0);
-    T duration = T(0);
+    Index first_sample;
+    Index sample_count;
+    Index sensor_cell;
+    Index rtc_first_sample;
+    Index rtc_sample_count;
+    Index flags;
+    Index group_count;
+    T crest;
+    T width;
+    T discharge_coeff;
+    T base;
+    T amplitude;
+    T start;
+    T duration;
+    T aux0;
+    T aux1;
+    T aux2;
+    T aux3;
+    T aux4;
 };
 
 template<class T>

@@ -35,7 +35,7 @@ static_assert(sizeof(VenantBoundarySample) == 16 &&
 static_assert(sizeof(VenantLateralSource) == 56 &&
               sizeof(VenantLateralSource) == sizeof(venant::LateralSource<double>) &&
               alignof(VenantLateralSource) == alignof(venant::LateralSource<double>));
-static_assert(sizeof(VenantStructure) == 80 &&
+static_assert(sizeof(VenantStructure) == 136 &&
               sizeof(VenantStructure) == sizeof(venant::Structure<double>) &&
               alignof(VenantStructure) == alignof(venant::Structure<double>));
 static_assert(sizeof(VenantStructureGrad) == 32 &&
@@ -257,6 +257,8 @@ int venant_partition_trace(void* trajectory, const uint32_t* ends, size_t count,
             const auto e0 = cell_event[tape.input.ports[s.ports[0]].cell];
             if (cell_event[tape.input.ports[s.ports[1]].cell] != e0)
                 throw std::invalid_argument("event partition cuts across hydraulic structure");
+            if (s.sensor_cell != venant::invalid_section && cell_event[s.sensor_cell] != e0)
+                throw std::invalid_argument("event partition cuts across structure RTC sensor cell");
         }
         tape.event_ends.assign(ends, ends + count);
     });

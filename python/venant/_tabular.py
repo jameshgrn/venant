@@ -992,17 +992,27 @@ def _apply_sources(net: Network, sources: Any, source_series: Any) -> None:
 
 
 def _apply_structures(net: Network, structures: Any, structure_series: Any) -> None:
-    series_map: dict[str, tuple[list[float], list[float]]] = {}
+    from ._core import STRUCTURE_FLAG_CIRCULAR
+
+    series_map: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
     if structure_series is not None:
         s_cols = _extract_columns(structure_series, "structure_series")
         val_col = "opening" if "opening" in s_cols else "value"
         _require_columns(s_cols, ("name", val_col), "structure_series")
         n_s = _row_count(s_cols)
         s_names = _as_str_list(s_cols["name"], "name", "structure_series")
+        s_kinds = (
+            _as_str_list(s_cols["series_kind"], "series_kind", "structure_series")
+            if "series_kind" in s_cols
+            else ["opening"] * n_s
+        )
         s_times = _extract_series_time_seconds(s_cols, net.epoch, "structure_series")
         s_vals = _as_float64_array(s_cols[val_col], val_col, "structure_series")
         for i in range(n_s):
-            ts, vs = series_map.setdefault(s_names[i], ([], []))
+            sk = s_kinds[i]
+            if sk not in ("opening", "pump_curve", "rtc"):
+                raise ValueError(f"structure_series series_kind must be 'opening', 'pump_curve', or 'rtc', got {sk!r}")
+            ts, vs = series_map.setdefault((s_names[i], sk), ([], []))
             ts.append(float(s_times[i]))
             vs.append(float(s_vals[i]))
 
@@ -1044,14 +1054,45 @@ def _apply_structures(net: Network, structures: Any, structure_series: Any) -> N
     )
     starts = _as_optional_float_list(cols["start"], "start", "structures") if "start" in cols else [0.0] * n_rows
     durs = _as_optional_float_list(cols["duration"], "duration", "structures") if "duration" in cols else [0.0] * n_rows
+    flags_col = _as_optional_float_list(cols["flags"], "flags", "structures") if "flags" in cols else [0.0] * n_rows
+    aux0s = _as_optional_float_list(cols["aux0"], "aux0", "structures") if "aux0" in cols else [0.0] * n_rows
+    aux1s = _as_optional_float_list(cols["aux1"], "aux1", "structures") if "aux1" in cols else [0.0] * n_rows
+    aux2s = _as_optional_float_list(cols["aux2"], "aux2", "structures") if "aux2" in cols else [0.0] * n_rows
+    aux3s = _as_optional_float_list(cols["aux3"], "aux3", "structures") if "aux3" in cols else [0.0] * n_rows
+    aux4s = _as_optional_float_list(cols["aux4"], "aux4", "structures") if "aux4" in cols else [0.0] * n_rows
+    sensor_reaches = (
+        _as_optional_str_list(cols["sensor_reach"], "sensor_reach", "structures")
+        if "sensor_reach" in cols
+        else [None] * n_rows
+    )
+    sensor_dists = (
+        _as_optional_float_list(cols["sensor_distance_m"], "sensor_distance_m", "structures")
+        if "sensor_distance_m" in cols
+        else [None] * n_rows
+    )
 
-    used_series: set[str] = set()
+    used_series: set[tuple[str, str]] = set()
     for i in range(n_rows):
         kind = kinds[i]
         name = names[i]
         cd = cds[i]
+        s_reach = sensor_reaches[i]
+        s_dist = sensor_dists[i]
+        sensor = (s_reach, float(s_dist)) if (s_reach is not None and s_dist is not None) else None
+        rtc_key = (name, "rtc") if name is not None else None
+        rtc_stages: np.ndarray | None = None
+        rtc_vals: np.ndarray | None = None
+        if rtc_key is not None and rtc_key in series_map:
+            used_series.add(rtc_key)
+            rt, rv = series_map[rtc_key]
+            rt_arr = np.asarray(rt, dtype=np.float64)
+            rv_arr = np.asarray(rv, dtype=np.float64)
+            rord = np.argsort(rt_arr, kind="stable")
+            rtc_stages = rt_arr[rord]
+            rtc_vals = rv_arr[rord]
+
         if kind == "weir":
-            if name is not None and name in series_map:
+            if name is not None and (name, "opening") in series_map:
                 raise ValueError(f"weir structure {name!r} cannot have an opening series")
             net.add_weir(
                 up_reaches[i],
@@ -1064,9 +1105,23 @@ def _apply_structures(net: Network, structures: Any, structure_series: Any) -> N
                 name=name,
             )
         elif kind == "gate":
-            if name is not None and name in series_map:
-                used_series.add(name)
-                t_list, v_list = series_map[name]
+            if rtc_stages is not None:
+                net.add_gate(
+                    up_reaches[i],
+                    dn_reaches[i],
+                    crest=float(crests[i]),
+                    width=float(widths[i]),
+                    discharge_coeff=0.61 if cd is None else cd,
+                    sensor=sensor,
+                    control_stages=rtc_stages,
+                    control_values=rtc_vals,
+                    upstream_end=up_ends[i],
+                    downstream_end=dn_ends[i],
+                    name=name,
+                )
+            elif name is not None and (name, "opening") in series_map:
+                used_series.add((name, "opening"))
+                t_list, v_list = series_map[(name, "opening")]
                 t_arr = np.asarray(t_list, dtype=np.float64)
                 v_arr = np.asarray(v_list, dtype=np.float64)
                 order = np.argsort(t_arr, kind="stable")
@@ -1085,7 +1140,7 @@ def _apply_structures(net: Network, structures: Any, structure_series: Any) -> N
             else:
                 op = openings[i]
                 if op is None:
-                    raise ValueError(f"gate structure row {i} requires scalar opening/base or structure_series")
+                    raise ValueError(f"gate structure row {i} requires scalar opening/base, structure_series, or RTC")
                 amp = amps[i]
                 st = starts[i]
                 dur = durs[i]
@@ -1104,7 +1159,7 @@ def _apply_structures(net: Network, structures: Any, structure_series: Any) -> N
                     name=name,
                 )
         elif kind == "tide_gate":
-            if name is not None and name in series_map:
+            if name is not None and (name, "opening") in series_map:
                 raise ValueError(f"tide_gate structure {name!r} cannot have an opening series")
             op = openings[i]
             net.add_tide_gate(
@@ -1112,18 +1167,116 @@ def _apply_structures(net: Network, structures: Any, structure_series: Any) -> N
                 dn_reaches[i],
                 crest=float(crests[i]),
                 width=float(widths[i]),
-                opening=0.0 if op is None else op,
+                opening=0.0 if (op is None or rtc_stages is not None) else op,
+                discharge_coeff=0.60 if cd is None else cd,
+                sensor=sensor,
+                control_stages=rtc_stages,
+                control_values=rtc_vals,
+                upstream_end=up_ends[i],
+                downstream_end=dn_ends[i],
+                name=name,
+            )
+        elif kind == "culvert":
+            raw_fl = flags_col[i]
+            fl = 0 if raw_fl is None else int(round(raw_fl))
+            circular = (fl & STRUCTURE_FLAG_CIRCULAR) != 0
+            v0, v1, v2, v3, v4 = aux0s[i], aux1s[i], aux2s[i], aux3s[i], aux4s[i]
+            a0 = 20.0 if v0 is None else float(v0)
+            a1 = 0.013 if v1 is None else float(v1)
+            a2 = 1.0 if v2 is None else float(v2)
+            a3 = 1.5 if v3 is None else float(v3)
+            a4 = float(crests[i]) if v4 is None else float(v4)
+            op = openings[i]
+            net.add_culvert(
+                up_reaches[i],
+                dn_reaches[i],
+                invert_up=float(crests[i]),
+                invert_dn=a4,
+                diameter=float(widths[i]) if circular else None,
+                span=None if circular else float(widths[i]),
+                height=None if circular else (float(widths[i]) if op is None else float(op)),
+                length=a0,
+                manning=a1,
+                barrels=max(1, int(round(a2))),
+                entrance_loss=a3,
+                exit_loss=0.0,
                 discharge_coeff=0.60 if cd is None else cd,
                 upstream_end=up_ends[i],
                 downstream_end=dn_ends[i],
                 name=name,
             )
+        elif kind == "bridge":
+            op = openings[i]
+            if op is None:
+                raise ValueError(f"bridge structure row {i} requires low_chord in opening/base column")
+            v0, v1, v2, v3 = aux0s[i], aux1s[i], aux2s[i], aux3s[i]
+            a0 = op if v0 is None else float(v0)
+            a1 = 0.0 if v1 is None else float(v1)
+            a2 = 0.58 if v2 is None else float(v2)
+            a3 = 0.0 if v3 is None else float(v3)
+            net.add_bridge(
+                up_reaches[i],
+                dn_reaches[i],
+                bed_elevation=float(crests[i]),
+                width=float(widths[i]),
+                low_chord=float(op),
+                deck_crest=a0,
+                deck_width=a1,
+                discharge_coeff=0.80 if cd is None else cd,
+                deck_discharge_coeff=a2,
+                pier_loss=a3,
+                upstream_end=up_ends[i],
+                downstream_end=dn_ends[i],
+                name=name,
+            )
+        elif kind == "pump":
+            curve_key = (name, "pump_curve") if name is not None else None
+            p_heads: np.ndarray | None = None
+            p_qs: np.ndarray | None = None
+            if curve_key is not None and curve_key in series_map:
+                used_series.add(curve_key)
+                hx, qy = series_map[curve_key]
+                hx_arr = np.asarray(hx, dtype=np.float64)
+                qy_arr = np.asarray(qy, dtype=np.float64)
+                pord = np.argsort(hx_arr, kind="stable")
+                p_heads = hx_arr[pord]
+                p_qs = qy_arr[pord]
+            op = openings[i]
+            amp = amps[i]
+            st = starts[i]
+            dur = durs[i]
+            v0, v1 = aux0s[i], aux1s[i]
+            a0 = 0.2 if (v0 is None or v0 == 0.0) else float(v0)
+            a1 = 0.0 if v1 is None else float(v1)
+            net.add_pump(
+                up_reaches[i],
+                dn_reaches[i],
+                intake_elevation=float(crests[i]),
+                capacity=None if p_heads is not None else float(widths[i]),
+                heads=p_heads,
+                discharges=p_qs,
+                speed=1.0 if op is None else float(op),
+                amplitude=0.0 if amp is None else amp,
+                start=0.0 if st is None else st,
+                duration=0.0 if dur is None else dur,
+                sensor=sensor,
+                control_stages=rtc_stages,
+                control_values=rtc_vals,
+                efficiency=1.0 if cd is None else cd,
+                shutoff_depth=a0,
+                max_head=a1,
+                upstream_end=up_ends[i],
+                downstream_end=dn_ends[i],
+                name=name,
+            )
         else:
-            raise ValueError(f"structure row {i} kind must be 'weir', 'gate', or 'tide_gate', got {kind!r}")
+            raise ValueError(
+                f"structure row {i} kind must be 'weir', 'gate', 'tide_gate', 'culvert', 'bridge', or 'pump', got {kind!r}"
+            )
 
     unused = sorted(set(series_map) - used_series)
     if unused:
-        raise ValueError(f"structure_series references unknown structure names: {unused}")
+        raise ValueError(f"structure_series references unknown (name, series_kind) entries: {unused}")
 
 
 def _apply_gauges(net: Network, gauges: Any) -> None:
@@ -1362,9 +1515,12 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
     import pyarrow as pa
 
     from ._core import (
+        BRIDGE_STRUCTURE,
+        CULVERT_STRUCTURE,
         DISCHARGE_BOUNDARY,
         GATE_STRUCTURE,
         NORMAL_BOUNDARY,
+        PUMP_STRUCTURE,
         RATING_BOUNDARY,
         STAGE_BOUNDARY,
         TIDE_GATE_STRUCTURE,
@@ -1592,10 +1748,17 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
             WEIR_STRUCTURE: "weir",
             GATE_STRUCTURE: "gate",
             TIDE_GATE_STRUCTURE: "tide_gate",
+            CULVERT_STRUCTURE: "culvert",
+            BRIDGE_STRUCTURE: "bridge",
+            PUMP_STRUCTURE: "pump",
         }
         st_name, st_kind, st_up, st_up_end, st_dn, st_dn_end = [], [], [], [], [], []
         st_crest, st_width, st_cd, st_open, st_amp, st_start, st_dur = [], [], [], [], [], [], []
+        st_flags, st_a0, st_a1, st_a2, st_a3, st_a4 = [], [], [], [], [], []
+        st_sreach: list[str | None] = []
+        st_sdist: list[float | None] = []
         sts_name: list[str] = []
+        sts_kind: list[str] = []
         sts_time: list[np.ndarray] = []
         sts_val: list[np.ndarray] = []
         for s in network._structures:
@@ -1610,37 +1773,64 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
             st_crest.append(s.crest)
             st_width.append(s.width)
             st_cd.append(s.discharge_coeff)
-            st_open.append(None if s.sample_count > 0 else s.base)
+            st_open.append(
+                None if (s.kind != PUMP_STRUCTURE and s.sample_count > 0) or s.rtc_sample_count > 0 else s.base
+            )
             st_amp.append(s.amplitude)
             st_start.append(s.start)
             st_dur.append(s.duration)
+            st_flags.append(s.flags)
+            st_a0.append(s.aux0)
+            st_a1.append(s.aux1)
+            st_a2.append(s.aux2)
+            st_a3.append(s.aux3)
+            st_a4.append(s.aux4)
+            st_sreach.append(s.sensor_reach)
+            st_sdist.append(s.sensor_distance_m)
             if s.sample_count > 0:
                 assert all_samples is not None
                 chunk = all_samples[s.first_sample : s.first_sample + s.sample_count]
+                sk = "pump_curve" if s.kind == PUMP_STRUCTURE else "opening"
                 sts_name.extend([s.name] * s.sample_count)
+                sts_kind.extend([sk] * s.sample_count)
                 sts_time.append(chunk["time"])
                 sts_val.append(chunk["value"])
-        out["structures"] = pa.table(
-            {
-                "name": pa.array(st_name, type=pa.string()),
-                "kind": pa.array(st_kind, type=pa.string()),
-                "upstream_reach": pa.array(st_up, type=pa.string()),
-                "upstream_end": pa.array(st_up_end, type=pa.string()),
-                "downstream_reach": pa.array(st_dn, type=pa.string()),
-                "downstream_end": pa.array(st_dn_end, type=pa.string()),
-                "crest": pa.array(st_crest, type=pa.float64()),
-                "width": pa.array(st_width, type=pa.float64()),
-                "discharge_coeff": pa.array(st_cd, type=pa.float64()),
-                "opening": pa.array(st_open, type=pa.float64()),
-                "amplitude": pa.array(st_amp, type=pa.float64()),
-                "start": pa.array(st_start, type=pa.float64()),
-                "duration": pa.array(st_dur, type=pa.float64()),
-            }
-        )
+            if s.rtc_sample_count > 0:
+                assert all_samples is not None
+                rchunk = all_samples[s.rtc_first_sample : s.rtc_first_sample + s.rtc_sample_count]
+                sts_name.extend([s.name] * s.rtc_sample_count)
+                sts_kind.extend(["rtc"] * s.rtc_sample_count)
+                sts_time.append(rchunk["time"])
+                sts_val.append(rchunk["value"])
+        st_cols: dict[str, pa.Array] = {
+            "name": pa.array(st_name, type=pa.string()),
+            "kind": pa.array(st_kind, type=pa.string()),
+            "upstream_reach": pa.array(st_up, type=pa.string()),
+            "upstream_end": pa.array(st_up_end, type=pa.string()),
+            "downstream_reach": pa.array(st_dn, type=pa.string()),
+            "downstream_end": pa.array(st_dn_end, type=pa.string()),
+            "crest": pa.array(st_crest, type=pa.float64()),
+            "width": pa.array(st_width, type=pa.float64()),
+            "discharge_coeff": pa.array(st_cd, type=pa.float64()),
+            "opening": pa.array(st_open, type=pa.float64()),
+            "amplitude": pa.array(st_amp, type=pa.float64()),
+            "start": pa.array(st_start, type=pa.float64()),
+            "duration": pa.array(st_dur, type=pa.float64()),
+            "flags": pa.array(st_flags, type=pa.uint32()),
+            "aux0": pa.array(st_a0, type=pa.float64()),
+            "aux1": pa.array(st_a1, type=pa.float64()),
+            "aux2": pa.array(st_a2, type=pa.float64()),
+            "aux3": pa.array(st_a3, type=pa.float64()),
+            "aux4": pa.array(st_a4, type=pa.float64()),
+            "sensor_reach": pa.array(st_sreach, type=pa.string()),
+            "sensor_distance_m": pa.array(st_sdist, type=pa.float64()),
+        }
+        out["structures"] = pa.table(st_cols)
         if sts_name:
             out["structure_series"] = pa.table(
                 {
                     "name": pa.array(sts_name, type=pa.string()),
+                    "series_kind": pa.array(sts_kind, type=pa.string()),
                     "time_s": pa.array(np.concatenate(sts_time), type=pa.float64()),
                     "opening": pa.array(np.concatenate(sts_val), type=pa.float64()),
                 }

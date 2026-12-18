@@ -109,7 +109,11 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
         store_port_flux(junction.ports[1], flux.second, f2.pressure_correction, fluxes, errors);
         store_port_flux(junction.ports[2], flux.third, f3.pressure_correction, fluxes, errors);
     } else if (gid - options.boundaries - options.junctions < options.structures) {
-        const auto st = structures[gid - options.boundaries - options.junctions];
+        const uint sid = gid - options.boundaries - options.junctions;
+        const auto st = structures[sid];
+        if (st.group_count == 0) {
+            return;
+        }
         const auto first = ports[st.ports[0]];
         const auto second = ports[st.ports[1]];
         const auto f1 = endpoint(first, options.section_tables, cells, links, input,
@@ -119,9 +123,13 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
         const auto s1 = cell_sec(first.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const auto s2 = cell_sec(second.cell, options.section_tables, cell_sections, section_tables, section_bins);
         const float time = clock.forcing_time + (phase == 0 ? 0.0f : dt);
-        const auto flux = structure_flux(venant::face_geometry(f1), venant::face_state(f1, s1), first,
-                                         venant::face_geometry(f2), venant::face_state(f2, s2), second,
-                                         st, time, samples, s1, s2);
+        const auto flux = structure_group_flux(venant::face_geometry(f1), venant::face_state(f1, s1), first,
+                                               venant::face_geometry(f2), venant::face_state(f2, s2), second,
+                                               structures, sid, time,
+                                               cells, input, samples,
+                                               cell_sections, section_tables, section_bins,
+                                               has_tables ? options.section_tables : 0u,
+                                               s1, s2);
         store_port_flux(st.ports[0], flux.first, f1.pressure_correction, fluxes, errors);
         store_port_flux(st.ports[1], flux.second, f2.pressure_correction, fluxes, errors);
     }

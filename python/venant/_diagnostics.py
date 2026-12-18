@@ -14,6 +14,7 @@ from ._core import (
     GRAVITY,
     INVALID_SECTION,
     NORMAL_BOUNDARY,
+    PUMP_STRUCTURE,
     RATING_BOUNDARY,
     RIGHT_END,
     STAGE_BOUNDARY,
@@ -533,7 +534,7 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
             )
 
     for st in getattr(network, "_structures", ()):
-        if duration_f is not None and st.sample_count > 0:
+        if duration_f is not None and st.sample_count > 0 and st.kind != PUMP_STRUCTURE:
             span = all_samples[st.first_sample : st.first_sample + st.sample_count]
             t_start = float(span["time"][0])
             t_end = float(span["time"][-1])

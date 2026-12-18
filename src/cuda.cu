@@ -330,17 +330,25 @@ __global__ void endpoint_series_fluxes_kernel(const Cell<T>* __restrict__ cells,
         fluxes[junction.ports[1]] = flux.second;
         fluxes[junction.ports[2]] = flux.third;
     } else if (gid - options.boundaries - options.junctions < options.structures) {
-        const Structure<T> st = structures[gid - options.boundaries - options.junctions];
+        const Index sid = gid - options.boundaries - options.junctions;
+        const Structure<T> st = structures[sid];
+        if (st.group_count == 0u) {
+            return;
+        }
         const Port first = ports[st.ports[0]];
         const Port second = ports[st.ports[1]];
         const auto sec1 = cell_section_dev<T, HasTables>(
             first.cell, cell_sections, section_tables, section_bins, options.section_tables);
         const auto sec2 = cell_section_dev<T, HasTables>(
             second.cell, cell_sections, section_tables, section_bins, options.section_tables);
-        const StructureFlux<T> flux = structure_flux(
+        const StructureFlux<T> flux = structure_group_flux(
             cells[first.cell], input[first.cell], first,
             cells[second.cell], input[second.cell], second,
-            st, ctrl->forcing_time, samples, sec1, sec2);
+            structures, sid, ctrl->forcing_time,
+            cells, input, samples,
+            cell_sections, section_tables, section_bins,
+            HasTables ? options.section_tables : 0u,
+            sec1, sec2);
         if (!finite_flux(flux.first) || !finite_flux(flux.second)) {
             atomicOr(&ctrl->errors, err_invalid_flux);
         }
@@ -733,7 +741,11 @@ __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
         store_port_flux_dev(junction.ports[1], flux.second, f2.pressure_correction, fluxes, &ctrl->errors);
         store_port_flux_dev(junction.ports[2], flux.third, f3.pressure_correction, fluxes, &ctrl->errors);
     } else if (gid - options.boundaries - options.junctions < options.structures) {
-        const Structure<T> st = structures[gid - options.boundaries - options.junctions];
+        const Index sid = gid - options.boundaries - options.junctions;
+        const Structure<T> st = structures[sid];
+        if (st.group_count == 0u) {
+            return;
+        }
         const Port first = ports[st.ports[0]];
         const Port second = ports[st.ports[1]];
         const ReconstructedFace<T> f1 = endpoint_dev<T, HasTables>(
@@ -745,10 +757,14 @@ __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
         const auto sec2 = cell_section_dev<T, HasTables>(
             second.cell, cell_sections, section_tables, section_bins, options.section_tables);
         const T time = ctrl->forcing_time + (phase == 0u ? T(0) : dt);
-        const StructureFlux<T> flux = structure_flux(
+        const StructureFlux<T> flux = structure_group_flux(
             face_geometry(f1), face_state(f1, sec1), first,
             face_geometry(f2), face_state(f2, sec2), second,
-            st, time, samples, sec1, sec2);
+            structures, sid, time,
+            cells, input, samples,
+            cell_sections, section_tables, section_bins,
+            HasTables ? options.section_tables : 0u,
+            sec1, sec2);
         store_port_flux_dev(st.ports[0], flux.first, f1.pressure_correction, fluxes, &ctrl->errors);
         store_port_flux_dev(st.ports[1], flux.second, f2.pressure_correction, fluxes, &ctrl->errors);
     }
@@ -1476,14 +1492,22 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     for (std::size_t i = 0; i < input.structures.size(); ++i) {
         const auto& st = input.structures[i];
         h_structures[i] = {{st.ports[0], st.ports[1]}, st.kind, st.first_sample, st.sample_count,
-                           st.reserved, as_scalar<T>(st.crest), positive_scalar<T>(st.width),
+                           st.sensor_cell, st.rtc_first_sample, st.rtc_sample_count, st.flags,
+                           st.group_count, as_scalar<T>(st.crest), positive_scalar<T>(st.width),
                            positive_scalar<T>(st.discharge_coeff), as_scalar<T>(st.base),
                            as_scalar<T>(st.amplitude), as_scalar<T>(st.start),
-                           as_scalar<T>(st.duration)};
+                           as_scalar<T>(st.duration), as_scalar<T>(st.aux0), as_scalar<T>(st.aux1),
+                           as_scalar<T>(st.aux2), as_scalar<T>(st.aux3), as_scalar<T>(st.aux4)};
         for (Index j = 1; j < st.sample_count; ++j) {
             const Index idx = st.first_sample + j;
             if (!(h_bsamples[idx].time > h_bsamples[idx - 1].time)) {
                 throw std::invalid_argument("structure opening series times are indistinguishable in CUDA precision");
+            }
+        }
+        for (Index j = 1; j < st.rtc_sample_count; ++j) {
+            const Index idx = st.rtc_first_sample + j;
+            if (!(h_bsamples[idx].time > h_bsamples[idx - 1].time)) {
+                throw std::invalid_argument("structure RTC curve stages are indistinguishable in CUDA precision");
             }
         }
     }
@@ -1984,6 +2008,8 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
         st.ports[0] -= ports;
         st.ports[1] -= ports;
         if (st.sample_count) st.first_sample -= samples;
+        if (st.sensor_cell != invalid_section) st.sensor_cell -= cells;
+        if (st.rtc_sample_count) st.rtc_first_sample -= samples;
     }
     for (auto& b : second.boundaries) {
         b.port -= ports;
@@ -2043,6 +2069,12 @@ __global__ void restore_state(reverse::Frame<T>* frames, const State<T>* states,
         frames[i].u = states[i];
         frames[i].error = compensated ? reinterpret_cast<const T*>(states+n)[i] : T(0);
     }
+}
+
+template<class T>
+__global__ void va_rtc_kernel(reverse::Grid<T> w) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    reverse::apply_rtc_sensors(w, i);
 }
 
 template<class T, reverse::Pass pass>
@@ -2147,6 +2179,9 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
             VA_LAUNCH(update_bar);
             VA_LAUNCH(face_bar);
             VA_LAUNCH(recon_bar);
+            case reverse::rtc_bar:
+                va_rtc_kernel<T><<<1, 1, 0, stream>>>(w);
+                break;
             VA_LAUNCH(clock_bar);
         }
 #undef VA_LAUNCH

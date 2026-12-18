@@ -312,10 +312,18 @@ def schema_spec() -> dict[str, Any]:
                 },
             },
             "structures": {
-                "description": "Optional inline hydraulic structures connecting two reach endpoints.",
+                "description": (
+                    "Optional inline hydraulic structures connecting two reach endpoints. "
+                    "Multiple rows sharing the same (upstream_reach, upstream_end, downstream_reach, downstream_end) "
+                    "execute as a parallel compound structure."
+                ),
                 "columns": {
                     "name": {"type": "string", "required": False, "constraints": "unique when provided"},
-                    "kind": {"type": "string", "required": True, "enum": ["weir", "gate", "tide_gate"]},
+                    "kind": {
+                        "type": "string",
+                        "required": True,
+                        "enum": ["weir", "gate", "tide_gate", "culvert", "bridge", "pump"],
+                    },
                     "upstream_reach": {"type": "string", "required": True},
                     "upstream_end": {
                         "type": "string",
@@ -331,30 +339,47 @@ def schema_spec() -> dict[str, Any]:
                         "enum": ["left", "right"],
                     },
                     "crest": {"type": "float64", "required": True, "unit": "m"},
-                    "width": {"type": "float64", "required": True, "unit": "m", "constraints": "> 0"},
+                    "width": {"type": "float64", "required": True, "unit": "m or m3/s", "constraints": "> 0"},
                     "discharge_coeff": {"type": "float64", "required": False, "constraints": "> 0"},
-                    "opening": {"type": "float64", "required": False, "unit": "m", "constraints": ">= 0"},
-                    "amplitude": {"type": "float64", "required": False, "default": 0.0, "unit": "m"},
+                    "opening": {"type": "float64", "required": False, "unit": "m or dimensionless"},
+                    "amplitude": {"type": "float64", "required": False, "default": 0.0},
                     "start": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
                     "duration": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
+                    "flags": {"type": "uint32", "required": False, "default": 0},
+                    "aux0": {"type": "float64", "required": False, "default": 0.0},
+                    "aux1": {"type": "float64", "required": False, "default": 0.0},
+                    "aux2": {"type": "float64", "required": False, "default": 0.0},
+                    "aux3": {"type": "float64", "required": False, "default": 0.0},
+                    "aux4": {"type": "float64", "required": False, "default": 0.0},
+                    "sensor_reach": {"type": "string", "required": False},
+                    "sensor_distance_m": {"type": "float64", "required": False, "unit": "m"},
                 },
             },
             "structure_series": {
-                "description": "Optional piecewise-linear gate opening schedules indexed by structure name.",
+                "description": (
+                    "Optional piecewise-linear gate opening schedules, pump head-discharge curves, "
+                    "or sensor-RTC control curves indexed by structure name."
+                ),
                 "columns": {
                     "name": {"type": "string", "required": True},
+                    "series_kind": {
+                        "type": "string",
+                        "required": False,
+                        "default": "opening",
+                        "enum": ["opening", "pump_curve", "rtc"],
+                    },
                     "time_s": {
                         "type": "float64|timestamp",
                         "required": "exactly one of time_s or timestamp",
-                        "unit": "s",
-                        "constraints": "strictly increasing, >= 2 rows per structure",
+                        "unit": "s or m",
+                        "constraints": "strictly increasing, >= 2 rows per (name, series_kind)",
                     },
                     "timestamp": {
                         "type": "timestamp[ns, tz=UTC]|string",
                         "required": "exactly one of time_s or timestamp",
-                        "constraints": "strictly increasing UTC/ISO-8601 timestamps",
+                        "constraints": "strictly increasing UTC/ISO-8601 timestamps (opening series only)",
                     },
-                    "opening": {"type": "float64", "required": True, "unit": "m", "constraints": ">= 0"},
+                    "opening": {"type": "float64", "required": True, "unit": "m, m3/s, or dimensionless"},
                 },
             },
             "gauges": {

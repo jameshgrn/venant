@@ -210,43 +210,119 @@ void validate(const Case& input, const Options& options) {
             }
         }
     }
-    for (const auto& s : input.structures) {
-        const auto p0 = assign(s.ports[0]);
-        const auto p1 = assign(s.ports[1]);
-        if (s.kind > tide_gate_structure || !std::isfinite(s.crest) ||
-            !std::isfinite(s.width) || s.width <= 0 ||
-            !std::isfinite(s.discharge_coeff) || s.discharge_coeff <= 0 ||
-            !std::isfinite(s.base) || s.base < 0 ||
-            !std::isfinite(s.amplitude) || !std::isfinite(s.start) ||
-            !std::isfinite(s.duration) || s.duration < 0 ||
-            (s.amplitude != 0 && s.duration == 0) ||
-            (s.base + s.amplitude < 0)) {
-            throw std::invalid_argument("invalid inline hydraulic structure parameters");
+    for (std::size_t sid = 0; sid < input.structures.size(); ) {
+        const auto& leader = input.structures[sid];
+        if (leader.group_count == 0 || leader.group_count > input.structures.size() - sid) {
+            throw std::invalid_argument("invalid parallel structure group_count at structure " + std::to_string(sid));
         }
+        const auto p0 = assign(leader.ports[0]);
+        const auto p1 = assign(leader.ports[1]);
         if (input.cells[p0.cell].cfl_dx > input.cells[p1.cell].dx ||
             input.cells[p1.cell].cfl_dx > input.cells[p0.cell].dx) {
             throw std::invalid_argument("invalid structure CFL length");
         }
-        if (s.sample_count == 0) continue;
-        const std::size_t first = s.first_sample;
-        const std::size_t length = s.sample_count;
-        if (s.kind == weir_structure || s.amplitude != 0 || length < 2 ||
-            input.boundary_samples.size() >= port_bit || first >= input.boundary_samples.size() ||
-            length > input.boundary_samples.size() - first) {
-            throw std::invalid_argument("invalid structure opening series span");
-        }
-        const auto end = first + length;
-        for (auto i = first; i < end; ++i) {
-            const auto sample = input.boundary_samples[i];
-            if (!std::isfinite(sample.time) || !std::isfinite(sample.value) || sample.value < 0 ||
-                (i != first && !(sample.time > input.boundary_samples[i - 1].time))) {
-                throw std::invalid_argument(
-                    "structure opening series needs finite non-negative openings and increasing times");
+        for (Index g = 0; g < leader.group_count; ++g) {
+            const auto& s = input.structures[sid + g];
+            if (g > 0 && (s.group_count != 0 || s.ports[0] != leader.ports[0] || s.ports[1] != leader.ports[1])) {
+                throw std::invalid_argument("parallel structure follower must have group_count=0 and match leader ports");
+            }
+            if (s.kind > pump_structure || !std::isfinite(s.crest) ||
+                !std::isfinite(s.width) || s.width <= 0 ||
+                !std::isfinite(s.discharge_coeff) || s.discharge_coeff <= 0 ||
+                !std::isfinite(s.base) ||
+                !std::isfinite(s.amplitude) || !std::isfinite(s.start) ||
+                !std::isfinite(s.duration) || s.duration < 0 ||
+                !std::isfinite(s.aux0) || !std::isfinite(s.aux1) || !std::isfinite(s.aux2) ||
+                !std::isfinite(s.aux3) || !std::isfinite(s.aux4) ||
+                (s.amplitude != 0 && s.duration == 0)) {
+                throw std::invalid_argument("invalid inline hydraulic structure parameters");
+            }
+            if (s.kind == weir_structure || s.kind == gate_structure || s.kind == tide_gate_structure) {
+                if (s.base < 0 || (s.base + s.amplitude < 0) || s.flags != 0) {
+                    throw std::invalid_argument("invalid weir/gate structure parameters");
+                }
+            } else if (s.kind == culvert_structure) {
+                if (s.base <= 0 || s.amplitude != 0 || s.sample_count != 0 ||
+                    s.aux0 < 0 || s.aux1 < 0 || s.aux2 <= 0 || s.aux3 < 0 ||
+                    (s.flags & ~structure_flag_circular) != 0) {
+                    throw std::invalid_argument("invalid culvert structure parameters");
+                }
+                if ((s.flags & structure_flag_circular) && std::abs(s.width - s.base) > 1e-9 * std::max(1.0, s.width)) {
+                    throw std::invalid_argument("circular culvert requires width == height (diameter)");
+                }
+            } else if (s.kind == bridge_structure) {
+                if (!(s.base > s.crest) || s.amplitude != 0 || s.sample_count != 0 || s.flags != 0 ||
+                    s.aux1 < 0 || (s.aux1 > 0 && s.aux2 <= 0) || s.aux3 < 0) {
+                    throw std::invalid_argument("invalid bridge structure parameters");
+                }
+            } else if (s.kind == pump_structure) {
+                if (s.base < 0 || (s.base + s.amplitude < 0) || s.flags != 0 ||
+                    s.aux0 <= 0 || s.aux1 < 0) {
+                    throw std::invalid_argument("invalid pump structure parameters");
+                }
+            }
+
+            // Sensor-driven RTC validation (allowed on gate, tide_gate, pump).
+            if (s.sensor_cell != invalid_section || s.rtc_sample_count > 0) {
+                const bool rtc_allowed = (s.kind == gate_structure || s.kind == tide_gate_structure ||
+                                          s.kind == pump_structure);
+                const std::size_t rfirst = s.rtc_first_sample;
+                const std::size_t rlen = s.rtc_sample_count;
+                if (!rtc_allowed || s.sensor_cell >= count || rlen < 2 ||
+                    input.boundary_samples.size() >= port_bit || rfirst >= input.boundary_samples.size() ||
+                    rlen > input.boundary_samples.size() - rfirst) {
+                    throw std::invalid_argument("invalid structure RTC sensor or control curve span");
+                }
+                if (s.kind != pump_structure && s.sample_count > 0) {
+                    throw std::invalid_argument("gate/tide_gate cannot combine RTC sensor curve with time opening series");
+                }
+                for (std::size_t i = rfirst; i < rfirst + rlen; ++i) {
+                    const auto sample = input.boundary_samples[i];
+                    if (!std::isfinite(sample.time) || !std::isfinite(sample.value) || sample.value < 0 ||
+                        (i != rfirst && !(sample.time > input.boundary_samples[i - 1].time))) {
+                        throw std::invalid_argument(
+                            "structure RTC curve requires strictly increasing sensor stages and non-negative control values");
+                    }
+                }
+            }
+
+            if (s.sample_count == 0) continue;
+            const std::size_t first = s.first_sample;
+            const std::size_t length = s.sample_count;
+            if (s.kind == pump_structure) {
+                if (length < 2 || input.boundary_samples.size() >= port_bit ||
+                    first >= input.boundary_samples.size() || length > input.boundary_samples.size() - first) {
+                    throw std::invalid_argument("invalid pump head-discharge curve span");
+                }
+                for (std::size_t i = first; i < first + length; ++i) {
+                    const auto sample = input.boundary_samples[i];
+                    if (!std::isfinite(sample.time) || !std::isfinite(sample.value) || sample.value < 0 ||
+                        (i != first && !(sample.time > input.boundary_samples[i - 1].time))) {
+                        throw std::invalid_argument(
+                            "pump head-discharge curve requires strictly increasing heads and non-negative discharges");
+                    }
+                }
+                continue;
+            }
+            if (s.kind == weir_structure || s.amplitude != 0 || length < 2 ||
+                input.boundary_samples.size() >= port_bit || first >= input.boundary_samples.size() ||
+                length > input.boundary_samples.size() - first) {
+                throw std::invalid_argument("invalid structure opening series span");
+            }
+            const auto end = first + length;
+            for (auto i = first; i < end; ++i) {
+                const auto sample = input.boundary_samples[i];
+                if (!std::isfinite(sample.time) || !std::isfinite(sample.value) || sample.value < 0 ||
+                    (i != first && !(sample.time > input.boundary_samples[i - 1].time))) {
+                    throw std::invalid_argument(
+                        "structure opening series needs finite non-negative openings and increasing times");
+                }
+            }
+            if (input.boundary_samples[first].time > 0 || input.boundary_samples[end - 1].time < options.duration) {
+                throw std::invalid_argument("structure opening series must cover the simulation time");
             }
         }
-        if (input.boundary_samples[first].time > 0 || input.boundary_samples[end - 1].time < options.duration) {
-            throw std::invalid_argument("structure opening series must cover the simulation time");
-        }
+        sid += leader.group_count;
     }
     for (const auto& boundary : input.boundaries) {
         const auto bport = assign(boundary.port);
@@ -472,10 +548,13 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
     }
     for (const auto& s : input.structures) {
         structures.push_back({{s.ports[0], s.ports[1]}, s.kind, s.first_sample, s.sample_count,
-                              s.reserved, static_cast<T>(s.crest), static_cast<T>(s.width),
+                              s.sensor_cell, s.rtc_first_sample, s.rtc_sample_count, s.flags,
+                              s.group_count, static_cast<T>(s.crest), static_cast<T>(s.width),
                               static_cast<T>(s.discharge_coeff), static_cast<T>(s.base),
                               static_cast<T>(s.amplitude), static_cast<T>(s.start),
-                              static_cast<T>(s.duration)});
+                              static_cast<T>(s.duration), static_cast<T>(s.aux0),
+                              static_cast<T>(s.aux1), static_cast<T>(s.aux2),
+                              static_cast<T>(s.aux3), static_cast<T>(s.aux4)});
     }
     for (const auto& pt : input.boundary_samples) {
         samples.push_back({static_cast<T>(pt.time), static_cast<T>(pt.value)});
@@ -623,8 +702,14 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
                details + ")" + suffix;
     }
 
+    const CellSection<T>* no_cell_sections = nullptr;
+    const SectionTableHeader<T>* no_sec_tables = nullptr;
+    const SectionBin<T>* no_sec_bins = nullptr;
     for (std::size_t idx = 0; idx < structures.size(); ++idx) {
         const auto s = structures[idx];
+        if (s.group_count == 0) {
+            continue;
+        }
         if (s.ports[0] >= input.ports.size() || s.ports[1] >= input.ports.size()) {
             continue;
         }
@@ -635,7 +720,10 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
         }
         const auto [c1, s1] = port_face_state(cells, states, input.links, p1, muscl_endpoint);
         const auto [c2, s2] = port_face_state(cells, states, input.links, p2, muscl_endpoint);
-        const auto sflux = structure_flux(c1, s1, p1, c2, s2, p2, s, time_t, samples_ptr);
+        const auto sflux = structure_group_flux(
+            c1, s1, p1, c2, s2, p2, structures.data(), static_cast<Index>(idx), time_t,
+            cells.data(), states.data(), samples_ptr,
+            no_cell_sections, no_sec_tables, no_sec_bins, Index{0});
         if (is_finite_flux(sflux.first) && is_finite_flux(sflux.second)) {
             continue;
         }
