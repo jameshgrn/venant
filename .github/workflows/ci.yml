@@ -54,6 +54,13 @@ jobs:
       - name: Run Python test suite
         run: uv run --no-sync pytest -q -m "not metal and not cuda"
 
+      - name: Smoke-test standalone wheel build and out-of-tree import
+        run: |
+          uv build --out-dir dist-wheel
+          uv venv /tmp/venant-wheel-venv --python 3.12
+          uv pip install --python /tmp/venant-wheel-venv/bin/python dist-wheel/*.whl
+          (cd /tmp && /tmp/venant-wheel-venv/bin/python -c "import venant; n = venant.Network(); n.add_reach('r', cells=4, dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0); n.add_wall('r', 'left'); n.add_wall('r', 'right'); n.add_gauge('g', 'r', 50.0); r = n.solve(duration=30.0, sample_interval=15.0, backend='cpu'); assert r.stage.shape == (3, 1); print(venant.__version__, r.device)")
+
   build-and-test-linux:
     name: Build and Test (Linux x86_64 CPU)
     runs-on: ubuntu-latest
@@ -89,3 +96,10 @@ jobs:
 
       - name: Run core Python test suite (including Linux WorkerPool fork test)
         run: uv run --no-sync pytest -q -m "not metal and not cuda and not benchmark"
+
+      - name: Smoke-test standalone wheel build and out-of-tree import
+        run: |
+          uv build --out-dir dist-wheel
+          uv venv /tmp/venant-wheel-venv --python 3.12
+          uv pip install --python /tmp/venant-wheel-venv/bin/python dist-wheel/*.whl
+          (cd /tmp && /tmp/venant-wheel-venv/bin/python -c "import venant; n = venant.Network(); n.add_reach('r', cells=4, dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0); n.add_wall('r', 'left'); n.add_wall('r', 'right'); n.add_gauge('g', 'r', 50.0); r = n.solve(duration=30.0, sample_interval=15.0, backend='cpu'); assert r.stage.shape == (3, 1); print(venant.__version__, r.device)")

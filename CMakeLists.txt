@@ -8,6 +8,7 @@ endif()
 option(VENANT_ENABLE_METAL "Build Apple Metal GPU backend on macOS" ON)
 option(VENANT_ENABLE_CUDA "Build NVIDIA CUDA GPU backend when available" ON)
 option(VENANT_NATIVE_ARCH "Optimize CPU Release builds for the local host CPU ISA" ON)
+option(VENANT_BUILD_TOOLS "Build native CLI, verification, and benchmark executables" ON)
 
 set(VENANT_HAS_METAL 0)
 set(VENANT_HAS_CUDA 0)
@@ -118,6 +119,15 @@ if(VENANT_HAS_METAL)
     add_dependencies(venant_c venant_shaders)
 endif()
 
+install(TARGETS venant_c
+    LIBRARY DESTINATION venant
+    RUNTIME DESTINATION venant
+)
+if(VENANT_HAS_METAL)
+    install(FILES "${VENANT_METALLIB}" DESTINATION venant)
+endif()
+
+if(VENANT_BUILD_TOOLS)
 add_executable(venant src/main.cpp tests/verification.cpp)
 target_compile_options(venant PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(venant PRIVATE VENANT_METALLIB="${VENANT_METALLIB}")
@@ -204,4 +214,5 @@ if(VENANT_HAS_CUDA)
         venant_cuda_fp64_order_convergence
         PROPERTIES LABELS "cuda"
     )
+endif()
 endif()
