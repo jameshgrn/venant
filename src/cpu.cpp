@@ -244,9 +244,9 @@ void sample(const Case& input, const std::vector<Cell<T>>& cells,
 }
 
 template<class T, class Sec = NoSection>
-std::pair<State<T>, T> advance_inviscid_lateral(const Cell<T>& cell, State<T> state,
-                                                PortFlux<T> left, PortFlux<T> right,
-                                                T q_lat, T dt, Sec sec = NoSection{}) {
+std::pair<State<T>, detail::LateralIncrement<T>> advance_inviscid_lateral(
+        const Cell<T>& cell, State<T> state, PortFlux<T> left, PortFlux<T> right,
+        T q_lat, T dt, Sec sec = NoSection{}) {
     const T ratio = dt / cell.dx;
     const T delta_a_face = ratio * (left.mass - right.mass);
     const T delta_q_face = ratio * (left.momentum - right.momentum);
@@ -258,7 +258,7 @@ std::pair<State<T>, T> advance_inviscid_lateral(const Cell<T>& cell, State<T> st
     if (a >= T(0) && a <= area(cell, detail::dry_depth<T>(), sec)) {
         q = T(0);
     }
-    return {{a, q}, lat.volume};
+    return {{a, q}, lat};
 }
 
 template<class T, bool HasTables>
@@ -287,7 +287,9 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
              const std::vector<Structure<T>>& structures,
              const std::vector<CellSection<T>>& cell_sections,
              const std::vector<SectionTableHeader<T>>& section_tables,
-             const std::vector<SectionBin<T>>& section_bins) {
+             const std::vector<SectionBin<T>>& section_bins,
+             const std::vector<StorageCell<T>>& storage_cells,
+             const std::vector<StorageLink<T>>& storage_links) {
     SectionLookup<T, HasTables> sec;
     if constexpr (HasTables) {
         sec = {section_tables.empty() ? nullptr : section_tables.data(),
@@ -361,6 +363,18 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     std::vector<unsigned char> invalid_ports(tiles, 0);
     std::vector<unsigned char> invalid_rk_cells(second_order ? tiles : 0, 0);
 
+    const std::size_t storage_count = storage_cells.size();
+    const bool has_storage = storage_count > 0;
+    std::vector<T> s_vol(storage_count);
+    std::vector<T> s_mid(storage_count);
+    std::vector<T> s_next(storage_count);
+    std::vector<T> s_q0(storage_count);
+    std::vector<T> s_q1(storage_count);
+    std::vector<T> river_storage_lat(has_storage ? count : 0, T(0));
+    for (std::size_t s = 0; s < storage_count; ++s) {
+        s_vol[s] = storage_cells[s].initial_volume;
+    }
+
     Result output;
     output.device = (std::is_same_v<T, double> ? "CPU FP64 (" : "CPU FP32 (") +
                     std::to_string(tiles) + " tiles)";
@@ -368,7 +382,70 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         output.device += " (MUSCL SSPRK2)";
     }
     output.samples.reserve(times.size() * input.gauges.size());
+    output.storage_samples.reserve(times.size() * storage_count);
     sample(input, cells, current, output, sec);
+
+    const auto sample_storage = [&]() {
+        if (!has_storage) return;
+        for (std::size_t s = 0; s < storage_count; ++s) {
+            const auto& sc = storage_cells[s];
+            const auto sh = storage_stage_and_area(sc.first_sample, sc.sample_count,
+                                                   s_vol[s], samples_ptr);
+            output.storage_samples.push_back({static_cast<double>(sh.stage),
+                                              static_cast<double>(s_vol[s])});
+        }
+    };
+    sample_storage();
+
+    const auto eval_storage_links = [&](const std::vector<State<T>>& state_in,
+                                        const std::vector<T>& vol_in,
+                                        T stage_time, T state_dt,
+                                        std::vector<T>& q_out_storage) {
+        std::fill(q_out_storage.begin(), q_out_storage.end(), T(0));
+        for (const auto& sl : storage_links) {
+            if (sl.mode == storage_link_river) {
+                river_storage_lat[sl.source_idx] = T(0);
+            }
+        }
+        for (std::size_t li = 0; li < storage_links.size(); ++li) {
+            const auto& sl = storage_links[li];
+            T za, surf_a, avail_a;
+            if (sl.mode == storage_link_river) {
+                const auto& cell = cells[sl.source_idx];
+                const auto st = state_in[sl.source_idx];
+                const auto s = sec(sl.source_idx);
+                const T h = depth(cell, st.area, s);
+                za = cell.bed + h;
+                surf_a = river_cell_surface_area(cell, h, s);
+                avail_a = st.area * cell.dx;
+            } else {
+                const auto& sc_a = storage_cells[sl.source_idx];
+                const T va = vol_in[sl.source_idx];
+                const auto sha = storage_stage_and_area(sc_a.first_sample, sc_a.sample_count,
+                                                        va, samples_ptr);
+                za = sha.stage;
+                surf_a = sha.area;
+                avail_a = va;
+            }
+            const auto& sc_b = storage_cells[sl.target_idx];
+            const T vb = vol_in[sl.target_idx];
+            const auto shb = storage_stage_and_area(sc_b.first_sample, sc_b.sample_count,
+                                                    vb, samples_ptr);
+            const T q = storage_link_discharge(sl, za, surf_a, avail_a,
+                                               shb.stage, shb.area, vb,
+                                               stage_time, state_dt);
+            if (!std::isfinite(q)) {
+                throw std::runtime_error(
+                    "CPU storage link " + std::to_string(li) + " produced a nonfinite discharge");
+            }
+            if (sl.mode == storage_link_river) {
+                river_storage_lat[sl.source_idx] -= q;
+            } else {
+                q_out_storage[sl.source_idx] -= q;
+            }
+            q_out_storage[sl.target_idx] += q;
+        }
+    };
 
     const auto is_finite_flux = [](PortFlux<T> flux) {
         return std::isfinite(flux.mass) && std::isfinite(flux.momentum);
@@ -589,6 +666,9 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
 
                 compute_reconstructions(current);
                 compute_muscl_fluxes(current, static_cast<T>(time), time, state_dt);
+                if (has_storage) {
+                    eval_storage_links(current, s_vol, static_cast<T>(time), state_dt, s_q0);
+                }
 
                 std::fill(invalid_rk_cells.begin(), invalid_rk_cells.end(), 0);
                 run_tiles(tiles, [&](std::size_t tile) {
@@ -605,13 +685,20 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         const T delta_a_face = ratio * (left.mass - right.mass);
                         const T dq1_face = ratio * (left.momentum - right.momentum);
                         detail::LateralIncrement<T> lat1{};
-                        if (has_source(i)) {
-                            const T q_lat = cell_lateral_q(i, static_cast<T>(time));
+                        const bool src_i = has_source(i);
+                        const T q_st1 = has_storage ? river_storage_lat[i] : T(0);
+                        if (src_i || q_st1 != T(0)) {
+                            const T q_src1 = src_i ? cell_lateral_q(i, static_cast<T>(time)) : T(0);
+                            const T q_lat = q_src1 + q_st1;
                             const T a_avail = std::max(T(0), u0.area + delta_a_face);
                             const T u = detail::water(cell, u0, s).u;
                             lat1 = detail::resolve_lateral(cell, u, a_avail, q_lat, state_dt);
-                            lat_net += 0.5 * static_cast<double>(lat1.volume);
-                            lat_gross += 0.5 * std::abs(static_cast<double>(lat1.volume));
+                            const double ext_vol = lat1.clamped_to_dry
+                                ? (static_cast<double>(lat1.volume) -
+                                   static_cast<double>(state_dt) * static_cast<double>(q_st1))
+                                : (static_cast<double>(state_dt) * static_cast<double>(q_src1));
+                            lat_net += 0.5 * ext_vol;
+                            lat_gross += 0.5 * std::abs(ext_vol);
                         }
                         const T a1 = lat1.clamped_to_dry ? T(0) : (u0.area + delta_a_face + lat1.delta_area);
                         const T dq1 = dq1_face + lat1.delta_discharge;
@@ -631,9 +718,24 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                                 [](unsigned char v) { return v != 0; })) {
                     throw std::runtime_error("CPU SSPRK2 stage produced a nonfinite hydraulic state or negative area");
                 }
+                if (has_storage) {
+                    for (std::size_t s = 0; s < storage_count; ++s) {
+                        const T v_mid = detail::larger(
+                            T(0), s_vol[s] + state_dt * (s_q0[s] + storage_cells[s].rainfall));
+                        if (!std::isfinite(v_mid) || v_mid < T(0)) {
+                            throw std::runtime_error(
+                                "Invalid CPU storage volume at cell " + std::to_string(s) +
+                                ", t=" + std::to_string(time + dt));
+                        }
+                        s_mid[s] = v_mid;
+                    }
+                }
 
                 compute_reconstructions(stage);
                 compute_muscl_fluxes(stage, static_cast<T>(time + dt), time + dt, state_dt);
+                if (has_storage) {
+                    eval_storage_links(stage, s_mid, static_cast<T>(time + dt), state_dt, s_q1);
+                }
 
                 std::fill(invalid_rk_cells.begin(), invalid_rk_cells.end(), 0);
                 std::fill(invalid_cells.begin(), invalid_cells.end(), count);
@@ -653,13 +755,20 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         const T ratio = state_dt / cell.dx;
                         const T delta_a_face2 = ratio * (left.mass - right.mass);
                         detail::LateralIncrement<T> lat2{};
-                        if (has_source(i)) {
-                            const T q_lat2 = cell_lateral_q(i, static_cast<T>(time + dt));
+                        const bool src_i = has_source(i);
+                        const T q_st2 = has_storage ? river_storage_lat[i] : T(0);
+                        if (src_i || q_st2 != T(0)) {
+                            const T q_src2 = src_i ? cell_lateral_q(i, static_cast<T>(time + dt)) : T(0);
+                            const T q_lat2 = q_src2 + q_st2;
                             const T a_avail2 = std::max(T(0), u1.area + delta_a_face2);
                             const T u2 = detail::water(cell, u1, s).u;
                             lat2 = detail::resolve_lateral(cell, u2, a_avail2, q_lat2, state_dt);
-                            lat_net += 0.5 * static_cast<double>(lat2.volume);
-                            lat_gross += 0.5 * std::abs(static_cast<double>(lat2.volume));
+                            const double ext_vol = lat2.clamped_to_dry
+                                ? (static_cast<double>(lat2.volume) -
+                                   static_cast<double>(state_dt) * static_cast<double>(q_st2))
+                                : (static_cast<double>(state_dt) * static_cast<double>(q_src2));
+                            lat_net += 0.5 * ext_vol;
+                            lat_gross += 0.5 * std::abs(ext_vol);
                         }
                         const T euler_area = lat2.clamped_to_dry ? T(0) : (u1.area + delta_a_face2 + lat2.delta_area);
                         const T dq2 = ratio * (left.momentum - right.momentum) + lat2.delta_discharge;
@@ -691,6 +800,21 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 if (invalid != count) {
                     throw std::runtime_error("Invalid CPU state at cell " + std::to_string(invalid) +
                                              ", t=" + std::to_string(time + dt));
+                }
+                if (has_storage) {
+                    for (std::size_t s = 0; s < storage_count; ++s) {
+                        const T r = storage_cells[s].rainfall;
+                        const T v_new = detail::larger(
+                            T(0), s_vol[s] + T(0.5) * state_dt * (s_q0[s] + s_q1[s] + T(2) * r));
+                        if (!std::isfinite(v_new) || v_new < T(0)) {
+                            throw std::runtime_error(
+                                "Invalid CPU storage volume at cell " + std::to_string(s) +
+                                ", t=" + std::to_string(time + dt));
+                        }
+                        s_next[s] = v_new;
+                        output.boundary_volume += dt * static_cast<double>(r);
+                        output.gross_boundary_volume += dt * std::abs(static_cast<double>(r));
+                    }
                 }
             } else {
                 run_tiles(tiles, [&](std::size_t tile) {
@@ -777,6 +901,9 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
 
                 dt = choose_dt(time, target);
                 const T state_dt = static_cast<T>(dt);
+                if (has_storage) {
+                    eval_storage_links(current, s_vol, static_cast<T>(time), state_dt, s_q0);
+                }
 
                 run_tiles(tiles, [&](std::size_t tile) {
                     const auto begin = tile * count / tiles;
@@ -787,18 +914,25 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         const auto [left, right] = cell_fluxes(i);
                         const auto s = sec(i);
                         State<T> updated;
-                        if (has_source(i)) {
+                        const bool src_i = has_source(i);
+                        const T q_st = has_storage ? river_storage_lat[i] : T(0);
+                        if (src_i || q_st != T(0)) {
                             const auto& cell = cells[i];
-                            const T q_lat = cell_lateral_q(i, static_cast<T>(time));
-                            auto [st, vol] = advance_inviscid_lateral(
+                            const T q_src = src_i ? cell_lateral_q(i, static_cast<T>(time)) : T(0);
+                            const T q_lat = q_src + q_st;
+                            auto [st, lat] = advance_inviscid_lateral(
                                 cell, current[i], left, right, q_lat, state_dt, s);
                             if (detail::has_friction(cell, s) && st.discharge != T(0) && st.area > T(0)) {
                                 st.discharge = detail::manning_discharge(
                                     cell, st.discharge, depth(cell, st.area, s), state_dt, s);
                             }
                             updated = st;
-                            lat_net += static_cast<double>(vol);
-                            lat_gross += std::abs(static_cast<double>(vol));
+                            const double ext_vol = lat.clamped_to_dry
+                                ? (static_cast<double>(lat.volume) -
+                                   static_cast<double>(state_dt) * static_cast<double>(q_st))
+                                : (static_cast<double>(state_dt) * static_cast<double>(q_src));
+                            lat_net += ext_vol;
+                            lat_gross += std::abs(ext_vol);
                         } else {
                             updated = advance(cells[i], current[i], left, right, state_dt, s);
                         }
@@ -816,6 +950,20 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     throw std::runtime_error("Invalid CPU state at cell " + std::to_string(invalid) +
                                              ", t=" + std::to_string(time + dt));
                 }
+                if (has_storage) {
+                    for (std::size_t s = 0; s < storage_count; ++s) {
+                        const T r = storage_cells[s].rainfall;
+                        const T v_new = detail::larger(T(0), s_vol[s] + state_dt * (s_q0[s] + r));
+                        if (!std::isfinite(v_new) || v_new < T(0)) {
+                            throw std::runtime_error(
+                                "Invalid CPU storage volume at cell " + std::to_string(s) +
+                                ", t=" + std::to_string(time + dt));
+                        }
+                        s_next[s] = v_new;
+                        output.boundary_volume += dt * static_cast<double>(r);
+                        output.gross_boundary_volume += dt * std::abs(static_cast<double>(r));
+                    }
+                }
 
                 accumulate_volumes(state_dt);
             }
@@ -825,14 +973,21 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     auto& checkpoint = trace->checkpoints.emplace_back();
                     checkpoint.reserve(count);
                     for (auto u : current) checkpoint.push_back({u.area, u.discharge});
+                    if (has_storage) {
+                        trace->storage_checkpoints.emplace_back(s_vol.begin(), s_vol.end());
+                    }
                 }
                 trace->steps.push_back({time, dt, dt == remaining ? frame : 0});
             }
             time = dt == remaining ? target : time + dt;
             ++output.steps;
             current.swap(next);
+            if (has_storage) {
+                s_vol.swap(s_next);
+            }
         }
         sample(input, cells, current, output, sec);
+        sample_storage();
     }
 
     for (std::size_t tile = 0; tile < tiles; ++tile) {
@@ -846,6 +1001,9 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         output.final.reserve(count);
         for (const auto state : current) output.final.push_back({state.area, state.discharge});
     }
+    if (has_storage) {
+        output.storage_final.assign(s_vol.begin(), s_vol.end());
+    }
     return output;
 }
 
@@ -858,15 +1016,17 @@ Result solve_dispatch(const Case& input, const Options& options, Scheme scheme,
                       const std::vector<Structure<T>>& structures,
                       const std::vector<CellSection<T>>& cell_sections,
                       const std::vector<SectionTableHeader<T>>& section_tables,
-                      const std::vector<SectionBin<T>>& section_bins) {
+                      const std::vector<SectionBin<T>>& section_bins,
+                      const std::vector<StorageCell<T>>& storage_cells,
+                      const std::vector<StorageLink<T>>& storage_links) {
     if (cell_sections.empty()) {
         return solve<T, false>(input, options, scheme, cells, std::move(current), boundaries,
                                boundary_samples, sources, structures, cell_sections,
-                               section_tables, section_bins);
+                               section_tables, section_bins, storage_cells, storage_links);
     }
     return solve<T, true>(input, options, scheme, cells, std::move(current), boundaries,
                           boundary_samples, sources, structures, cell_sections,
-                          section_tables, section_bins);
+                          section_tables, section_bins, storage_cells, storage_links);
 }
 
 } // namespace
@@ -875,7 +1035,7 @@ Result solve_cpu(const Case& input, const Options& options, Scheme scheme) {
     return solve_dispatch<double>(input, options, scheme, input.cells, input.initial,
                                   input.boundaries, input.boundary_samples, input.sources,
                                   input.structures, input.cell_sections, input.section_tables,
-                                  input.section_bins);
+                                  input.section_bins, input.storage_cells, input.storage_links);
 }
 
 Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) {
@@ -1024,9 +1184,46 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
                                 as_float(bin.k0_main, "section bin k0_main"),
                                 as_float(bin.k0_right, "section bin k0_right")});
     }
+    std::vector<StorageCell<float>> storage_cells;
+    std::vector<StorageLink<float>> storage_links;
+    storage_cells.reserve(input.storage_cells.size());
+    storage_links.reserve(input.storage_links.size());
+    for (const auto& sc : input.storage_cells) {
+        storage_cells.push_back({sc.first_sample, sc.sample_count,
+                                 as_float(sc.initial_volume, "storage cell initial_volume"),
+                                 as_float(sc.rainfall, "storage cell rainfall")});
+        for (Index j = 1; j < sc.sample_count; ++j) {
+            const Index i = sc.first_sample + j;
+            if (!(samples[i].time > samples[i - 1].time) ||
+                !(samples[i].value > samples[i - 1].value)) {
+                throw std::invalid_argument(
+                    "storage cell curve elevations or volumes are indistinguishable in FP32");
+            }
+        }
+    }
+    for (const auto& sl : input.storage_links) {
+        const float width = sl.law == storage_law_breach
+            ? as_float(sl.width, "storage link width")
+            : positive_float(sl.width, "storage link width");
+        const float aux0 = (sl.law == storage_law_orifice || sl.law == storage_law_culvert)
+            ? positive_float(sl.aux0, "storage link aux0")
+            : as_float(sl.aux0, "storage link aux0");
+        const float aux1 = as_float(sl.aux1, "storage link aux1");
+        if (sl.law == storage_law_breach && !(width + aux1 > 0.0f)) {
+            throw std::invalid_argument("breach storage link width is too small for FP32");
+        }
+        storage_links.push_back({sl.mode, sl.law, sl.source_idx, sl.target_idx,
+                                 sl.src_deg, sl.tgt_deg,
+                                 as_float(sl.crest, "storage link crest"),
+                                 width,
+                                 positive_float(sl.discharge_coeff, "storage link discharge_coeff"),
+                                 aux0, aux1,
+                                 as_float(sl.aux2, "storage link aux2"),
+                                 as_float(sl.aux3, "storage link aux3")});
+    }
     return solve_dispatch<float>(input, options, scheme, cells, std::move(initial), boundaries,
                                  samples, sources, structures, cell_sections, section_tables,
-                                 section_bins);
+                                 section_bins, storage_cells, storage_links);
 }
 
 } // namespace venant

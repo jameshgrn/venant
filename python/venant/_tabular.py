@@ -1295,6 +1295,152 @@ def _apply_gauges(net: Network, gauges: Any) -> None:
         net.add_gauge(names[i], reaches[i], float(distances[i]))
 
 
+def _apply_storage(net: Network, storage_cells: Any, storage_curves: Any, storage_links: Any) -> None:
+    if storage_cells is None and storage_curves is None and storage_links is None:
+        return
+    if storage_cells is None or storage_curves is None:
+        raise ValueError("provide both storage_cells and storage_curves tables together")
+
+    curve_map: dict[str, tuple[list[float], list[float]]] = {}
+    c_cols = _extract_columns(storage_curves, "storage_curves")
+    _require_columns(c_cols, ("name", "elevation_m", "volume_m3"), "storage_curves")
+    n_c = _row_count(c_cols)
+    c_names = _as_str_list(c_cols["name"], "name", "storage_curves")
+    c_elevs = _as_float64_array(c_cols["elevation_m"], "elevation_m", "storage_curves")
+    c_vols = _as_float64_array(c_cols["volume_m3"], "volume_m3", "storage_curves")
+    for i in range(n_c):
+        zs, vs = curve_map.setdefault(c_names[i], ([], []))
+        zs.append(float(c_elevs[i]))
+        vs.append(float(c_vols[i]))
+
+    sc_cols = _extract_columns(storage_cells, "storage_cells")
+    _require_columns(sc_cols, ("name",), "storage_cells")
+    n_sc = _row_count(sc_cols)
+    sc_names = _as_str_list(sc_cols["name"], "name", "storage_cells")
+    has_vol = "initial_volume_m3" in sc_cols
+    has_stg = "initial_stage_m" in sc_cols
+    init_vols = (
+        _as_optional_float_list(sc_cols["initial_volume_m3"], "initial_volume_m3", "storage_cells")
+        if has_vol
+        else [None] * n_sc
+    )
+    init_stgs = (
+        _as_optional_float_list(sc_cols["initial_stage_m"], "initial_stage_m", "storage_cells")
+        if has_stg
+        else [None] * n_sc
+    )
+    rains = (
+        _as_optional_float_list(sc_cols["rainfall_m3_s"], "rainfall_m3_s", "storage_cells")
+        if "rainfall_m3_s" in sc_cols
+        else [0.0] * n_sc
+    )
+    for i in range(n_sc):
+        nm = sc_names[i]
+        if nm not in curve_map:
+            raise ValueError(f"storage_cells entry {nm!r} has no matching rows in storage_curves")
+        zs, vs = curve_map[nm]
+        z_arr = np.asarray(zs, dtype=np.float64)
+        v_arr = np.asarray(vs, dtype=np.float64)
+        order = np.argsort(z_arr, kind="stable")
+        iv = init_vols[i]
+        ist = init_stgs[i]
+        rn = rains[i]
+        net.add_storage_cell(
+            nm,
+            elevations=z_arr[order],
+            volumes=v_arr[order],
+            initial_volume=float(iv) if iv is not None else None,
+            initial_stage=float(ist) if (iv is None and ist is not None) else None,
+            rainfall=0.0 if rn is None else float(rn),
+        )
+
+    if storage_links is None:
+        return
+    sl_cols = _extract_columns(storage_links, "storage_links")
+    _require_columns(sl_cols, ("mode", "kind", "target_storage", "crest", "width"), "storage_links")
+    n_sl = _row_count(sl_cols)
+    sl_modes = _as_str_list(sl_cols["mode"], "mode", "storage_links")
+    sl_kinds = _as_str_list(sl_cols["kind"], "kind", "storage_links")
+    sl_names = _as_optional_str_list(sl_cols["name"], "name", "storage_links") if "name" in sl_cols else [None] * n_sl
+    sl_reaches = (
+        _as_optional_str_list(sl_cols["reach"], "reach", "storage_links") if "reach" in sl_cols else [None] * n_sl
+    )
+    sl_dists = (
+        _as_optional_float_list(sl_cols["distance_m"], "distance_m", "storage_links")
+        if "distance_m" in sl_cols
+        else [None] * n_sl
+    )
+    sl_starts = (
+        _as_optional_float_list(sl_cols["start_m"], "start_m", "storage_links")
+        if "start_m" in sl_cols
+        else [None] * n_sl
+    )
+    sl_ends = (
+        _as_optional_float_list(sl_cols["end_m"], "end_m", "storage_links") if "end_m" in sl_cols else [None] * n_sl
+    )
+    sl_srcs = (
+        _as_optional_str_list(sl_cols["source_storage"], "source_storage", "storage_links")
+        if "source_storage" in sl_cols
+        else [None] * n_sl
+    )
+    sl_tgts = _as_str_list(sl_cols["target_storage"], "target_storage", "storage_links")
+    sl_crests = _as_float64_array(sl_cols["crest"], "crest", "storage_links")
+    sl_widths = _as_float64_array(sl_cols["width"], "width", "storage_links")
+    sl_cds = (
+        _as_optional_float_list(sl_cols["discharge_coeff"], "discharge_coeff", "storage_links")
+        if "discharge_coeff" in sl_cols
+        else [0.58] * n_sl
+    )
+    sl_a0 = _as_optional_float_list(sl_cols["aux0"], "aux0", "storage_links") if "aux0" in sl_cols else [0.0] * n_sl
+    sl_a1 = _as_optional_float_list(sl_cols["aux1"], "aux1", "storage_links") if "aux1" in sl_cols else [0.0] * n_sl
+    sl_a2 = _as_optional_float_list(sl_cols["aux2"], "aux2", "storage_links") if "aux2" in sl_cols else [0.0] * n_sl
+    sl_a3 = _as_optional_float_list(sl_cols["aux3"], "aux3", "storage_links") if "aux3" in sl_cols else [0.0] * n_sl
+
+    for i in range(n_sl):
+        mode = sl_modes[i]
+        kind = sl_kinds[i]
+        cd_v = sl_cds[i]
+        v0, v1, v2, v3 = sl_a0[i], sl_a1[i], sl_a2[i], sl_a3[i]
+        a0 = 0.0 if v0 is None else float(v0)
+        a1 = 0.0 if v1 is None else float(v1)
+        a2 = 0.0 if v2 is None else float(v2)
+        a3 = 0.0 if v3 is None else float(v3)
+        common_kwargs: dict[str, Any] = {
+            "crest": float(sl_crests[i]),
+            "discharge_coeff": 0.58 if cd_v is None else float(cd_v),
+            "kind": kind,
+            "opening": a0 if kind in ("orifice", "culvert") else None,
+            "final_crest": a0 if kind == "breach" else None,
+            "final_width": a1 if kind == "breach" else None,
+            "breach_start": a2 if kind == "breach" else 0.0,
+            "breach_duration": a3 if kind == "breach" else 0.0,
+            "culvert_length": a1 if kind == "culvert" else 20.0,
+            "manning": a2 if kind == "culvert" else 0.013,
+            "loss_coeff": a3 if kind == "culvert" else 1.5,
+            "name": sl_names[i],
+        }
+        if mode == "river":
+            r_name = sl_reaches[i]
+            if r_name is None:
+                raise ValueError(f"river storage link row {i} requires 'reach'")
+            net.add_levee_link(
+                r_name,
+                sl_tgts[i],
+                width=float(sl_widths[i]),
+                distance_m=sl_dists[i],
+                start_m=sl_starts[i],
+                end_m=sl_ends[i],
+                **common_kwargs,
+            )
+        elif mode == "basin":
+            src_s = sl_srcs[i]
+            if src_s is None:
+                raise ValueError(f"basin storage link row {i} requires 'source_storage'")
+            net.add_storage_link(src_s, sl_tgts[i], width=float(sl_widths[i]), **common_kwargs)
+        else:
+            raise ValueError(f"storage link mode must be 'river' or 'basin', got {mode!r}")
+
+
 def network_from_tables(
     cls: type[Network],
     cells: Any,
@@ -1311,6 +1457,9 @@ def network_from_tables(
     structure_series: Any = None,
     sections: Any = None,
     section_bins: Any = None,
+    storage_cells: Any = None,
+    storage_curves: Any = None,
+    storage_links: Any = None,
     epoch: Any = None,
 ) -> Network:
     """Build a validated `Network` from tabular inputs (dicts, DataFrames, Arrow, DuckDB)."""
@@ -1505,6 +1654,7 @@ def network_from_tables(
     _apply_sources(net, sources, source_series)
     if gauges is not None:
         _apply_gauges(net, gauges)
+    _apply_storage(net, storage_cells, storage_curves, storage_links)
 
     net._validate_ports_assigned()
     return net
@@ -1523,6 +1673,11 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
         PUMP_STRUCTURE,
         RATING_BOUNDARY,
         STAGE_BOUNDARY,
+        STORAGE_LAW_BREACH,
+        STORAGE_LAW_CULVERT,
+        STORAGE_LAW_ORIFICE,
+        STORAGE_LAW_WEIR,
+        STORAGE_LINK_RIVER,
         TIDE_GATE_STRUCTURE,
         WALL_BOUNDARY,
         WEIR_STRUCTURE,
@@ -1833,6 +1988,69 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
                     "series_kind": pa.array(sts_kind, type=pa.string()),
                     "time_s": pa.array(np.concatenate(sts_time), type=pa.float64()),
                     "opening": pa.array(np.concatenate(sts_val), type=pa.float64()),
+                }
+            )
+    if network._storage_cells:
+        assert all_samples is not None
+        sc_names_o = [sc.name for sc in network._storage_cells]
+        sc_iv = [sc.initial_volume for sc in network._storage_cells]
+        sc_rn = [sc.rainfall for sc in network._storage_cells]
+        out["storage_cells"] = pa.table(
+            {
+                "name": pa.array(sc_names_o, type=pa.string()),
+                "initial_volume_m3": pa.array(sc_iv, type=pa.float64()),
+                "rainfall_m3_s": pa.array(sc_rn, type=pa.float64()),
+            }
+        )
+        cur_names: list[str] = []
+        cur_z: list[np.ndarray] = []
+        cur_v: list[np.ndarray] = []
+        for sc in network._storage_cells:
+            chunk = all_samples[sc.first_sample : sc.first_sample + sc.sample_count]
+            cur_names.extend([sc.name] * sc.sample_count)
+            cur_z.append(chunk["time"])
+            cur_v.append(chunk["value"])
+        out["storage_curves"] = pa.table(
+            {
+                "name": pa.array(cur_names, type=pa.string()),
+                "elevation_m": pa.array(np.concatenate(cur_z), type=pa.float64()),
+                "volume_m3": pa.array(np.concatenate(cur_v), type=pa.float64()),
+            }
+        )
+        if network._storage_links:
+            law_names = {
+                STORAGE_LAW_WEIR: "weir",
+                STORAGE_LAW_ORIFICE: "orifice",
+                STORAGE_LAW_BREACH: "breach",
+                STORAGE_LAW_CULVERT: "culvert",
+            }
+            out["storage_links"] = pa.table(
+                {
+                    "name": pa.array([sl.name for sl in network._storage_links], type=pa.string()),
+                    "mode": pa.array(
+                        ["river" if sl.mode == STORAGE_LINK_RIVER else "basin" for sl in network._storage_links],
+                        type=pa.string(),
+                    ),
+                    "kind": pa.array([law_names[sl.law] for sl in network._storage_links], type=pa.string()),
+                    "reach": pa.array([sl.reach_name for sl in network._storage_links], type=pa.string()),
+                    "distance_m": pa.array([sl.distance_m for sl in network._storage_links], type=pa.float64()),
+                    "start_m": pa.array([sl.start_m for sl in network._storage_links], type=pa.float64()),
+                    "end_m": pa.array([sl.end_m for sl in network._storage_links], type=pa.float64()),
+                    "source_storage": pa.array(
+                        [sl.source_storage_name for sl in network._storage_links], type=pa.string()
+                    ),
+                    "target_storage": pa.array(
+                        [sl.target_storage_name for sl in network._storage_links], type=pa.string()
+                    ),
+                    "crest": pa.array([sl.crest for sl in network._storage_links], type=pa.float64()),
+                    "width": pa.array([sl.width for sl in network._storage_links], type=pa.float64()),
+                    "discharge_coeff": pa.array(
+                        [sl.discharge_coeff for sl in network._storage_links], type=pa.float64()
+                    ),
+                    "aux0": pa.array([sl.aux0 for sl in network._storage_links], type=pa.float64()),
+                    "aux1": pa.array([sl.aux1 for sl in network._storage_links], type=pa.float64()),
+                    "aux2": pa.array([sl.aux2 for sl in network._storage_links], type=pa.float64()),
+                    "aux3": pa.array([sl.aux3 for sl in network._storage_links], type=pa.float64()),
                 }
             )
     if not network._lateral_sources:

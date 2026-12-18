@@ -1611,4 +1611,138 @@ VENANT_HD inline State<T> advance(Cell<T> cell, State<T> state, PortFlux<T> left
     return detail::advance_cell<false>(cell, state, left, right, dt, sec).state;
 }
 
+template<class T>
+struct StorageHydro {
+    T stage;
+    T area; // Surface area dV/dz > 0 (m^2).
+};
+
+template<class T, class SamplePtr>
+VENANT_HD inline StorageHydro<T> storage_stage_and_area(
+        Index first_sample, Index sample_count, T volume, SamplePtr samples) {
+    const Index lo0 = first_sample;
+    const Index hi0 = lo0 + sample_count - 1;
+    const T v = detail::larger(T(0), volume);
+    if (v <= T(0)) {
+        const T dz = T(samples[lo0 + 1].time) - T(samples[lo0].time);
+        const T dv = T(samples[lo0 + 1].value) - T(samples[lo0].value);
+        return {T(samples[lo0].time), dv / dz};
+    }
+    if (v >= T(samples[hi0].value)) {
+        const T dz = T(samples[hi0].time) - T(samples[hi0 - 1].time);
+        const T dv = T(samples[hi0].value) - T(samples[hi0 - 1].value);
+        const T surf = dv / dz;
+        return {T(samples[hi0].time) + (v - T(samples[hi0].value)) / surf, surf};
+    }
+    Index lo = lo0;
+    Index hi = hi0;
+    while (hi - lo > 1) {
+        const Index mid = lo + (hi - lo) / 2;
+        if (v < T(samples[mid].value)) hi = mid;
+        else lo = mid;
+    }
+    const T za = T(samples[lo].time);
+    const T va = T(samples[lo].value);
+    const T zb = T(samples[hi].time);
+    const T vb = T(samples[hi].value);
+    const T surf = (vb - va) / (zb - za);
+    return {za + (v - va) / surf, surf};
+}
+
+template<class T, class Sec = NoSection>
+VENANT_HD inline T river_cell_surface_area(Cell<T> cell, T h, Sec sec = NoSection{}) {
+    T top_w;
+    if (Sec::can_be_tabulated && sec.active()) {
+        top_w = detail::table_top_width(sec, h);
+    } else {
+        const T over = detail::larger(T(0), h - cell.storage_depth);
+        top_w = cell.width + T(2) * (cell.side_slope * h + cell.storage_slope * over);
+    }
+    return detail::larger(T(1e-6), top_w * cell.dx);
+}
+
+namespace detail {
+
+template<class T>
+VENANT_HD inline T storage_link_raw_discharge(
+        Index law, T crest, T width, T discharge_coeff,
+        T aux0, T aux1, T aux2, T aux3,
+        T za, T zb, T time) {
+    const T h_dry = dry_depth<T>();
+    const T sqrt2g = sqrt(T(2) * gravity<T>());
+
+    if (law == storage_law_weir) {
+        return villemonte_weir(larger(T(0), za - crest), larger(T(0), zb - crest), width, discharge_coeff);
+    }
+    if (law == storage_law_breach) {
+        const T z_final = aux0;
+        const T w_final = aux1;
+        const T t_start = aux2;
+        const T t_dur = aux3;
+        T frac = T(0);
+        if (t_dur > T(0)) {
+            frac = smoothstep01((time - t_start) / t_dur);
+        } else if (time >= t_start) {
+            frac = T(1);
+        }
+        const T z_eff = crest + frac * (z_final - crest);
+        const T w_eff = larger(T(0), width + frac * (w_final - width));
+        if (!(w_eff > T(0))) return T(0);
+        return villemonte_weir(larger(T(0), za - z_eff), larger(T(0), zb - z_eff), w_eff, discharge_coeff);
+    }
+    if (law == storage_law_orifice) {
+        const T opening = larger(T(0), aux0);
+        const T h1 = larger(T(0), za - crest);
+        const T h2 = larger(T(0), zb - crest);
+        const T hu = larger(h1, h2);
+        if (!(hu > h_dry) || !(opening > h_dry)) return T(0);
+        const T q_weir = villemonte_weir(h1, h2, width, discharge_coeff);
+        if (!(hu > opening)) return q_weir;
+        const T w_orif = smoothstep01((hu / opening - T(1)) * T(4));
+        const T dh_signed = (h1 >= h2)
+            ? (h1 - h2 * smoothstep01(h2 / opening))
+            : -(h2 - h1 * smoothstep01(h1 / opening));
+        const T eps_h = T(0.01) * larger(hu, T(0.05));
+        const T q_orif = discharge_coeff * width * opening * sqrt2g * ssqrt_reg(dh_signed, eps_h);
+        return (T(1) - w_orif) * q_weir + w_orif * q_orif;
+    }
+    if (law == storage_law_culvert) {
+#ifdef __METAL_VERSION__
+        device
+#endif
+        const BoundarySample<T>* no_samples = nullptr;
+        return structure_raw_discharge(
+            culvert_structure, 0, crest, width, discharge_coeff, aux0,
+            aux1, aux2, T(1), aux3, crest, za, zb, 0, 0, no_samples);
+    }
+    return T(0);
+}
+
+} // namespace detail
+
+template<class T>
+VENANT_HD inline T storage_link_discharge(
+        StorageLink<T> link,
+        T za, T surf_a, T avail_a,
+        T zb, T surf_b, T avail_b,
+        T time, T dt) {
+    const T q_raw = detail::storage_link_raw_discharge(
+        link.law, link.crest, link.width, link.discharge_coeff,
+        link.aux0, link.aux1, link.aux2, link.aux3, za, zb, time);
+    if (q_raw == T(0) || !(dt > T(0))) return T(0);
+    const T inv_dt = T(1) / dt;
+    const T denom_surf = surf_a + surf_b;
+    const T q_eq = denom_surf > T(0)
+        ? T(0.5) * inv_dt * (surf_a * surf_b / denom_surf) * detail::fabs(za - zb)
+        : detail::fabs(q_raw);
+    if (q_raw > T(0)) {
+        const T deg_a = T(link.src_deg > 0 ? link.src_deg : 1);
+        const T q_don = T(0.45) * detail::larger(T(0), avail_a) * inv_dt / deg_a;
+        return detail::smaller(q_raw, detail::smaller(q_eq, q_don));
+    }
+    const T deg_b = T(link.tgt_deg > 0 ? link.tgt_deg : 1);
+    const T q_don = T(0.45) * detail::larger(T(0), avail_b) * inv_dt / deg_b;
+    return -detail::smaller(-q_raw, detail::smaller(q_eq, q_don));
+}
+
 } // namespace venant

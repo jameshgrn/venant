@@ -40,6 +40,16 @@ from ._core import (
     SECTION_TABLE_DTYPE,
     STAGE_BOUNDARY,
     STATE_DTYPE,
+    STORAGE_CELL_DTYPE,
+    STORAGE_LAW_BREACH,
+    STORAGE_LAW_CULVERT,
+    STORAGE_LAW_ORIFICE,
+    STORAGE_LAW_WEIR,
+    STORAGE_LINK_BASIN,
+    STORAGE_LINK_DTYPE,
+    STORAGE_LINK_GRAD_DTYPE,
+    STORAGE_LINK_RIVER,
+    STORAGE_SAMPLE_DTYPE,
     STRUCTURE_DTYPE,
     STRUCTURE_FLAG_CIRCULAR,
     STRUCTURE_GRAD_DTYPE,
@@ -59,7 +69,14 @@ from ._core import (
 )
 from ._diagnostics import Diagnostic, inspect_network
 from ._ensemble import EnsembleResult, solve_ensemble, sweep_ensemble
-from ._hydraulics import CrossSection, FittedSection, fit_transect, transect_properties, warm_start_network
+from ._hydraulics import (
+    CrossSection,
+    FittedSection,
+    StorageCurve,
+    fit_transect,
+    transect_properties,
+    warm_start_network,
+)
 from ._inversion import decompose_macro_edges, eki_update, morozov_inflation, project_swath_observations
 from ._time import coerce_duration_seconds, coerce_series_times, parse_epoch
 
@@ -106,8 +123,13 @@ __all__ = [
     "SECTION_TABLE_DTYPE",
     "STAGE_BOUNDARY",
     "STATE_DTYPE",
+    "STORAGE_CELL_DTYPE",
+    "STORAGE_LINK_DTYPE",
+    "STORAGE_LINK_GRAD_DTYPE",
+    "STORAGE_SAMPLE_DTYPE",
     "STRUCTURE_DTYPE",
     "STRUCTURE_GRAD_DTYPE",
+    "StorageCurve",
     "TIDE_GATE_STRUCTURE",
     "WALL_BOUNDARY",
     "WEIR_STRUCTURE",
@@ -205,6 +227,39 @@ class _StructureSpec:
     aux2: float = 0.0
     aux3: float = 0.0
     aux4: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _StorageCellSpec:
+    name: str
+    first_sample: int
+    sample_count: int
+    initial_volume: float
+    rainfall: float
+
+
+@dataclass(frozen=True, slots=True)
+class _StorageLinkSpec:
+    name: str
+    mode: int
+    law: int
+    source_idx: int
+    target_idx: int
+    reach_name: str | None
+    distance_m: float | None
+    start_m: float | None
+    end_m: float | None
+    source_storage_name: str | None
+    target_storage_name: str
+    crest: float
+    width: float
+    discharge_coeff: float
+    aux0: float
+    aux1: float
+    aux2: float
+    aux3: float
+    cells: tuple[int, ...] = ()
+    widths: tuple[float, ...] = ()
 
 
 def _lerp_scalar(left_val: float, right_val: float, weight: float) -> float:
@@ -371,6 +426,10 @@ class Network:
         self._section_tables: list[CrossSection] = []
         self._section_id_map: dict[int, int] = {}
         self._cell_sections: list[np.ndarray | None] = []
+        self._storage_cells: list[_StorageCellSpec] = []
+        self._storage_cell_map: dict[str, int] = {}
+        self._storage_links: list[_StorageLinkSpec] = []
+        self._storage_link_names: set[str] = set()
         self._cell_count = 0
 
     def _register_section(self, sec: CrossSection) -> int:
@@ -1319,6 +1378,306 @@ class Network:
             name=name,
         )
 
+    def add_storage_cell(
+        self,
+        name: str,
+        *,
+        elevations: Any = None,
+        volumes: Any = None,
+        curve: StorageCurve | None = None,
+        initial_stage: float | None = None,
+        initial_volume: float | None = None,
+        rainfall: float = 0.0,
+    ) -> str:
+        """Add a 0D hypsometric floodplain storage cell (CASIER basin)."""
+        if not isinstance(name, str) or not name or name in self._storage_cell_map:
+            raise ValueError(f"invalid or duplicate storage cell name {name!r}")
+        if curve is not None:
+            if elevations is not None or volumes is not None:
+                raise ValueError("add_storage_cell accepts either curve or (elevations, volumes), not both")
+            sc = curve
+        else:
+            if elevations is None or volumes is None:
+                raise ValueError("add_storage_cell requires curve or both elevations and volumes")
+            sc = StorageCurve(elevations=elevations, volumes=volumes)
+        if initial_stage is not None and initial_volume is not None:
+            raise ValueError("specify at most one of initial_stage or initial_volume")
+        if initial_stage is not None:
+            init_vol = sc.volume(float(initial_stage))
+        elif initial_volume is not None:
+            init_vol = float(initial_volume)
+            if not (np.isfinite(init_vol) and init_vol >= 0.0):
+                raise ValueError(f"initial_volume must be finite and >= 0, got {init_vol}")
+        else:
+            init_vol = 0.0
+        rain_f = float(rainfall)
+        if not np.isfinite(rain_f):
+            raise ValueError(f"rainfall must be finite, got {rain_f}")
+        first_sample = self._boundary_sample_count
+        sample_count = len(sc.elevations)
+        samples = np.empty(sample_count, dtype=BOUNDARY_SAMPLE_DTYPE)
+        samples["time"] = sc.elevations
+        samples["value"] = sc.volumes
+        self._boundary_samples.append(samples)
+        self._boundary_sample_count += sample_count
+        self._storage_cell_map[name] = len(self._storage_cells)
+        self._storage_cells.append(
+            _StorageCellSpec(
+                name=name,
+                first_sample=first_sample,
+                sample_count=sample_count,
+                initial_volume=init_vol,
+                rainfall=rain_f,
+            )
+        )
+        return name
+
+    def _resolve_storage_link_name(self, name: str | None, prefix: str) -> str:
+        if name is None:
+            k = len(self._storage_links)
+            resolved = f"{prefix}_{k}"
+            while resolved in self._storage_link_names:
+                k += 1
+                resolved = f"{prefix}_{k}"
+            return resolved
+        if not isinstance(name, str) or not name or name in self._storage_link_names:
+            raise ValueError(f"invalid or duplicate storage link name {name!r}")
+        return name
+
+    @staticmethod
+    def _parse_storage_law(
+        kind: str,
+        *,
+        crest: float,
+        width: float,
+        discharge_coeff: float,
+        opening: float | None,
+        final_crest: float | None,
+        final_width: float | None,
+        breach_start: float,
+        breach_duration: float,
+        culvert_length: float,
+        manning: float,
+        loss_coeff: float,
+    ) -> tuple[int, float, float, float, float, float, float, float]:
+        crest_f = float(crest)
+        width_f = float(width)
+        cd_f = float(discharge_coeff)
+        if not (np.isfinite(crest_f) and np.isfinite(width_f) and np.isfinite(cd_f) and cd_f > 0.0):
+            raise ValueError("storage link crest, width, and discharge_coeff (> 0) must be finite")
+        if kind == "weir":
+            if width_f <= 0.0:
+                raise ValueError(f"weir storage link width/length must be positive, got {width_f}")
+            return STORAGE_LAW_WEIR, crest_f, width_f, cd_f, 0.0, 0.0, 0.0, 0.0
+        if kind == "orifice":
+            if width_f <= 0.0 or opening is None or not (np.isfinite(float(opening)) and float(opening) > 0.0):
+                raise ValueError("orifice storage link requires positive width and positive opening height")
+            return STORAGE_LAW_ORIFICE, crest_f, width_f, cd_f, float(opening), 0.0, 0.0, 0.0
+        if kind == "breach":
+            fc = crest_f if final_crest is None else float(final_crest)
+            fw = width_f if final_width is None else float(final_width)
+            bs = float(breach_start)
+            bd = float(breach_duration)
+            if not all(np.isfinite((fc, fw, bs, bd))) or width_f < 0.0 or fw < 0.0 or (width_f + fw) <= 0.0 or bd < 0.0:
+                raise ValueError(
+                    "breach storage link requires finite final_crest/final_width, non-negative widths with sum > 0, and breach_duration >= 0"
+                )
+            return STORAGE_LAW_BREACH, crest_f, width_f, cd_f, fc, fw, bs, bd
+        if kind == "culvert":
+            if width_f <= 0.0 or opening is None or not (np.isfinite(float(opening)) and float(opening) > 0.0):
+                raise ValueError("culvert storage link requires positive width (span) and positive opening (height)")
+            cl = float(culvert_length)
+            mn = float(manning)
+            kl = float(loss_coeff)
+            if not all(np.isfinite((cl, mn, kl))) or cl < 0.0 or mn < 0.0 or kl < 0.0:
+                raise ValueError("culvert storage link requires non-negative culvert_length, manning, and loss_coeff")
+            return STORAGE_LAW_CULVERT, crest_f, width_f, cd_f, float(opening), cl, mn, kl
+        raise ValueError(f"storage link kind must be 'weir', 'orifice', 'breach', or 'culvert', got {kind!r}")
+
+    def add_levee_link(
+        self,
+        reach: str,
+        storage_cell: str,
+        *,
+        crest: float,
+        length: float | None = None,
+        width: float | None = None,
+        distance_m: float | None = None,
+        start_m: float | None = None,
+        end_m: float | None = None,
+        discharge_coeff: float = 0.58,
+        kind: str = "weir",
+        opening: float | None = None,
+        final_crest: float | None = None,
+        final_width: float | None = None,
+        breach_start: float = 0.0,
+        breach_duration: float = 0.0,
+        culvert_length: float = 20.0,
+        manning: float = 0.013,
+        loss_coeff: float = 1.5,
+        name: str | None = None,
+    ) -> str:
+        """Connect 1D reach cell(s) laterally to a 0D floodplain storage cell across a levee, breach, or orifice."""
+        if reach not in self._reaches:
+            raise ValueError(f"unknown reach {reach!r}")
+        if storage_cell not in self._storage_cell_map:
+            raise ValueError(f"unknown storage cell {storage_cell!r}")
+        if length is not None and width is not None:
+            raise ValueError("specify length or width for add_levee_link, not both")
+        if length is None and width is None:
+            if kind == "breach":
+                total_w = 0.0
+            else:
+                raise ValueError("add_levee_link requires length (or width)")
+        else:
+            raw_w = length if length is not None else width
+            assert raw_w is not None
+            total_w = float(raw_w)
+
+        law, crest_f, width_f, cd_f, a0, a1, a2, a3 = self._parse_storage_law(
+            kind,
+            crest=crest,
+            width=total_w,
+            discharge_coeff=discharge_coeff,
+            opening=opening,
+            final_crest=final_crest,
+            final_width=final_width,
+            breach_start=breach_start,
+            breach_duration=breach_duration,
+            culvert_length=culvert_length,
+            manning=manning,
+            loss_coeff=loss_coeff,
+        )
+        info = self._reaches[reach]
+        reach_dx = self._cells[self._reach_indices[reach]]["dx"]
+        edges = np.concatenate(([0.0], np.cumsum(reach_dx)))
+        if distance_m is not None:
+            if start_m is not None or end_m is not None:
+                raise ValueError("specify either distance_m or (start_m, end_m), not both")
+            dist = float(distance_m)
+            if not np.isfinite(dist) or dist < 0.0 or dist > info.length + 1e-9:
+                raise ValueError(f"levee distance_m={dist} out of reach {reach!r} range [0, {info.length}]")
+            local_idx = min(
+                max(int(np.searchsorted(edges, min(dist, info.length), side="right") - 1), 0), info.count - 1
+            )
+            cell_ids = (info.first + local_idx,)
+            cell_widths = (width_f,)
+            rec_dist: float | None = dist
+            rec_start: float | None = None
+            rec_end: float | None = None
+        else:
+            s_m = 0.0 if start_m is None else float(start_m)
+            e_m = info.length if end_m is None else float(end_m)
+            if not (np.isfinite(s_m) and np.isfinite(e_m) and 0.0 <= s_m < e_m <= info.length + 1e-9):
+                raise ValueError(f"levee interval [{s_m}, {e_m}] out of reach {reach!r} range [0, {info.length}]")
+            overlaps = np.maximum(0.0, np.minimum(edges[1:], e_m) - np.maximum(edges[:-1], s_m))
+            total_ov = float(np.sum(overlaps))
+            idx_hits = np.nonzero(overlaps > 0.0)[0]
+            if len(idx_hits) == 0 or total_ov <= 0.0:
+                raise ValueError(f"levee interval [{s_m}, {e_m}] does not overlap any cell in reach {reach!r}")
+            cell_ids = tuple(int(info.first + k) for k in idx_hits)
+            fracs = overlaps[idx_hits] / total_ov
+            cell_widths = tuple(float(width_f * fr) for fr in fracs)
+            if kind == "breach" and len(cell_ids) > 1:
+                raise ValueError("breach levee link must target a single cell (pass distance_m)")
+            rec_dist = None
+            rec_start = s_m
+            rec_end = e_m
+
+        resolved = self._resolve_storage_link_name(name, "levee")
+        self._storage_link_names.add(resolved)
+        self._storage_links.append(
+            _StorageLinkSpec(
+                name=resolved,
+                mode=STORAGE_LINK_RIVER,
+                law=law,
+                source_idx=cell_ids[0],
+                target_idx=self._storage_cell_map[storage_cell],
+                reach_name=reach,
+                distance_m=rec_dist,
+                start_m=rec_start,
+                end_m=rec_end,
+                source_storage_name=None,
+                target_storage_name=storage_cell,
+                crest=crest_f,
+                width=width_f,
+                discharge_coeff=cd_f,
+                aux0=a0,
+                aux1=a1,
+                aux2=a2,
+                aux3=a3,
+                cells=cell_ids,
+                widths=cell_widths,
+            )
+        )
+        return resolved
+
+    def add_storage_link(
+        self,
+        cell_a: str,
+        cell_b: str,
+        *,
+        crest: float,
+        width: float,
+        discharge_coeff: float = 0.58,
+        kind: str = "weir",
+        opening: float | None = None,
+        final_crest: float | None = None,
+        final_width: float | None = None,
+        breach_start: float = 0.0,
+        breach_duration: float = 0.0,
+        culvert_length: float = 20.0,
+        manning: float = 0.013,
+        loss_coeff: float = 1.5,
+        name: str | None = None,
+    ) -> str:
+        """Connect two 0D floodplain storage cells across a weir, orifice, breach, or culvert."""
+        if cell_a not in self._storage_cell_map:
+            raise ValueError(f"unknown storage cell {cell_a!r}")
+        if cell_b not in self._storage_cell_map:
+            raise ValueError(f"unknown storage cell {cell_b!r}")
+        if cell_a == cell_b:
+            raise ValueError("storage link endpoints must be distinct storage cells")
+        law, crest_f, width_f, cd_f, a0, a1, a2, a3 = self._parse_storage_law(
+            kind,
+            crest=crest,
+            width=width,
+            discharge_coeff=discharge_coeff,
+            opening=opening,
+            final_crest=final_crest,
+            final_width=final_width,
+            breach_start=breach_start,
+            breach_duration=breach_duration,
+            culvert_length=culvert_length,
+            manning=manning,
+            loss_coeff=loss_coeff,
+        )
+        resolved = self._resolve_storage_link_name(name, "storage_link")
+        self._storage_link_names.add(resolved)
+        self._storage_links.append(
+            _StorageLinkSpec(
+                name=resolved,
+                mode=STORAGE_LINK_BASIN,
+                law=law,
+                source_idx=self._storage_cell_map[cell_a],
+                target_idx=self._storage_cell_map[cell_b],
+                reach_name=None,
+                distance_m=None,
+                start_m=None,
+                end_m=None,
+                source_storage_name=cell_a,
+                target_storage_name=cell_b,
+                crest=crest_f,
+                width=width_f,
+                discharge_coeff=cd_f,
+                aux0=a0,
+                aux1=a1,
+                aux2=a2,
+                aux3=a3,
+            )
+        )
+        return resolved
+
     def _resolve_lateral_target(
         self,
         reach: str,
@@ -1600,6 +1959,9 @@ class Network:
         structure_series: Any = None,
         sections: Any = None,
         section_bins: Any = None,
+        storage_cells: Any = None,
+        storage_curves: Any = None,
+        storage_links: Any = None,
         epoch: Any = None,
     ) -> Network:
         """Build a `Network` from dicts, DataFrames, GeoDataFrames, Arrow tables, or DuckDB relations."""
@@ -1620,6 +1982,9 @@ class Network:
             structure_series=structure_series,
             sections=sections,
             section_bins=section_bins,
+            storage_cells=storage_cells,
+            storage_curves=storage_curves,
+            storage_links=storage_links,
             epoch=epoch,
         )
 
@@ -1816,6 +2181,82 @@ class Network:
             section_tables = np.empty(0, dtype=SECTION_TABLE_DTYPE)
             section_bins = np.empty(0, dtype=SECTION_BIN_DTYPE)
 
+        if self._storage_cells:
+            storage_cells = np.array(
+                [(sc.first_sample, sc.sample_count, sc.initial_volume, sc.rainfall) for sc in self._storage_cells],
+                dtype=STORAGE_CELL_DTYPE,
+            )
+        else:
+            storage_cells = np.empty(0, dtype=STORAGE_CELL_DTYPE)
+
+        raw_slinks: list[tuple[int, int, int, int, float, float, float, float, float, float, float]] = []
+        for sl in self._storage_links:
+            if sl.mode == STORAGE_LINK_RIVER:
+                for cid, cw in zip(sl.cells, sl.widths):
+                    raw_slinks.append(
+                        (
+                            STORAGE_LINK_RIVER,
+                            sl.law,
+                            cid,
+                            sl.target_idx,
+                            sl.crest,
+                            cw,
+                            sl.discharge_coeff,
+                            sl.aux0,
+                            sl.aux1,
+                            sl.aux2,
+                            sl.aux3,
+                        )
+                    )
+            else:
+                raw_slinks.append(
+                    (
+                        STORAGE_LINK_BASIN,
+                        sl.law,
+                        sl.source_idx,
+                        sl.target_idx,
+                        sl.crest,
+                        sl.width,
+                        sl.discharge_coeff,
+                        sl.aux0,
+                        sl.aux1,
+                        sl.aux2,
+                        sl.aux3,
+                    )
+                )
+        if raw_slinks:
+            river_deg: dict[int, int] = {}
+            basin_deg: dict[int, int] = {}
+            for mode, _, src, tgt, *_ in raw_slinks:
+                if mode == STORAGE_LINK_RIVER:
+                    river_deg[src] = river_deg.get(src, 0) + 1
+                else:
+                    basin_deg[src] = basin_deg.get(src, 0) + 1
+                basin_deg[tgt] = basin_deg.get(tgt, 0) + 1
+            storage_links = np.array(
+                [
+                    (
+                        mode,
+                        law,
+                        src,
+                        tgt,
+                        river_deg[src] if mode == STORAGE_LINK_RIVER else basin_deg[src],
+                        basin_deg[tgt],
+                        crest,
+                        w,
+                        cd,
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                    )
+                    for mode, law, src, tgt, crest, w, cd, a0, a1, a2, a3 in raw_slinks
+                ],
+                dtype=STORAGE_LINK_DTYPE,
+            )
+        else:
+            storage_links = np.empty(0, dtype=STORAGE_LINK_DTYPE)
+
         case = Case(
             cells=cells,
             initial=initial,
@@ -1830,6 +2271,8 @@ class Network:
             cell_sections=cell_sections,
             section_tables=section_tables,
             section_bins=section_bins,
+            storage_cells=storage_cells,
+            storage_links=storage_links,
         )
         case.compute_cfl_lengths()
         return case
@@ -1878,4 +2321,11 @@ class Network:
             case.section_bins,
         )
         stage, discharge = _interpolate_gauge_outputs(self._gauges, raw.stage, raw.discharge)
-        return replace(raw, stage=stage, discharge=discharge, stations=stations, epoch=self.epoch)
+        return replace(
+            raw,
+            stage=stage,
+            discharge=discharge,
+            stations=stations,
+            epoch=self.epoch,
+            storage_names=tuple(sc.name for sc in self._storage_cells),
+        )

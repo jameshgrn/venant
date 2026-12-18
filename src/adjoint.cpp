@@ -149,6 +149,9 @@ struct StepWork {
     std::vector<LateralSource<T>> sources;
     std::vector<CellSection<T>> cell_sections;
     std::vector<T> lateral;
+    std::vector<StorageCell<T>> scells;
+    std::vector<StorageLink<T>> slinks;
+    std::vector<T> s_start, s_mid, s_finish, s_q0, s_q1, river_storage_lat;
 
     explicit StepWork(const Trajectory& trace)
         : c(trace.input), second(trace.scheme == Scheme::second_order), cells(c.cells.size()),
@@ -156,7 +159,11 @@ struct StepWork {
           recon(cells.size()), primitives(second ? cells.size() : 0), faces(cells.size()),
           ports(c.ports.size()), bounds(c.boundaries.size()), structs(c.structures.size()),
           samples(c.boundary_samples.size()), sources(c.sources.size()),
-          cell_sections(c.cell_sections.size()), lateral(cells.size()) {}
+          cell_sections(c.cell_sections.size()), lateral(cells.size()),
+          scells(c.storage_cells.size()), slinks(c.storage_links.size()),
+          s_start(scells.size()), s_mid(second ? scells.size() : 0), s_finish(scells.size()),
+          s_q0(scells.size()), s_q1(second ? scells.size() : 0),
+          river_storage_lat(scells.empty() ? 0 : cells.size()) {}
 
     Section<T> sec(std::size_t i) const {
         if (cell_sections.empty()) {
@@ -208,6 +215,17 @@ struct StepWork {
                 cell_sections[i] = {s.table_id, s.reserved, T(s.n_left),
                                     T(s.n_main), T(s.n_right)};
             }
+        }
+        for (std::size_t i = 0; i < scells.size(); ++i) {
+            const auto& sc = c.storage_cells[i];
+            scells[i] = {sc.first_sample, sc.sample_count, T(sc.initial_volume),
+                         input<T>(sc.rainfall)};
+        }
+        for (std::size_t i = 0; i < slinks.size(); ++i) {
+            const auto& sl = c.storage_links[i];
+            slinks[i] = {sl.mode, sl.law, sl.source_idx, sl.target_idx, sl.src_deg, sl.tgt_deg,
+                         input<T>(sl.crest), input<T>(sl.width), input<T>(sl.discharge_coeff),
+                         T(sl.aux0), T(sl.aux1), T(sl.aux2), T(sl.aux3)};
         }
     }
 
@@ -282,6 +300,51 @@ struct StepWork {
             for (auto source : sources)
                 lateral[source.cell] += detail::lateral_discharge(source, time, samples.data());
         }
+        const bool has_storage = !scells.empty();
+        if (has_storage) {
+            const auto& s_in = correct ? s_mid : s_start;
+            auto& s_q = correct ? s_q1 : s_q0;
+            std::fill(s_q.begin(), s_q.end(), T(0));
+            for (const auto& sl : slinks) {
+                if (sl.mode == storage_link_river) {
+                    river_storage_lat[sl.source_idx] = T(0);
+                }
+            }
+            const BoundarySample<double>* storage_samples_ptr =
+                c.boundary_samples.empty() ? nullptr : c.boundary_samples.data();
+            for (const auto& sl : slinks) {
+                T za, surf_a, avail_a;
+                if (sl.mode == storage_link_river) {
+                    const auto& cell = cells[sl.source_idx];
+                    const auto& st = u[sl.source_idx];
+                    const auto s = sec(sl.source_idx);
+                    const T h = depth(cell, st.area, s);
+                    za = cell.bed + h;
+                    surf_a = river_cell_surface_area(cell, h, s);
+                    avail_a = st.area * cell.dx;
+                } else {
+                    const auto& sc_a = scells[sl.source_idx];
+                    const T va = s_in[sl.source_idx];
+                    const auto sha = storage_stage_and_area(
+                        sc_a.first_sample, sc_a.sample_count, va, storage_samples_ptr);
+                    za = sha.stage;
+                    surf_a = sha.area;
+                    avail_a = va;
+                }
+                const auto& sc_b = scells[sl.target_idx];
+                const T vb = s_in[sl.target_idx];
+                const auto shb = storage_stage_and_area(
+                    sc_b.first_sample, sc_b.sample_count, vb, storage_samples_ptr);
+                const T q = storage_link_discharge(
+                    sl, za, surf_a, avail_a, shb.stage, shb.area, vb, time, dt);
+                if (sl.mode == storage_link_river) {
+                    river_storage_lat[sl.source_idx] -= q;
+                } else {
+                    s_q[sl.source_idx] -= q;
+                }
+                s_q[sl.target_idx] += q;
+            }
+        }
         for (std::size_t i = 0; i < u.size(); ++i) {
             const auto [l,r] = c.links[i];
             const auto left = l & port_bit ? ports[l & ~port_bit] : PortFlux<T>{faces[l].mass,faces[l].right_momentum};
@@ -291,11 +354,16 @@ struct StepWork {
             const T ratio = dt / cell.dx;
             T a = u[i].area + ratio * (left.mass - right.mass);
             T dq = ratio * (left.momentum - right.momentum);
-            if (!sources.empty() && lateral[i] != T(0)) {
-                const auto lat = detail::resolve_lateral(cell, detail::water(cell, u[i], s).u,
-                                                        detail::larger(T(0), a), lateral[i], dt);
-                a = lat.clamped_to_dry ? T(0) : a + lat.delta_area;
-                dq += lat.delta_discharge;
+            if (!sources.empty() || has_storage) {
+                const T q_lat = (!sources.empty() && has_storage)
+                    ? (lateral[i] + river_storage_lat[i])
+                    : (!sources.empty() ? lateral[i] : river_storage_lat[i]);
+                if (q_lat != T(0)) {
+                    const auto lat = detail::resolve_lateral(cell, detail::water(cell, u[i], s).u,
+                                                            detail::larger(T(0), a), q_lat, dt);
+                    a = lat.clamped_to_dry ? T(0) : a + lat.delta_area;
+                    dq += lat.delta_discharge;
+                }
             }
             if (!second) {
                 T q = u[i].discharge + dq;
@@ -309,6 +377,19 @@ struct StepWork {
             } else {
                 const auto a2 = T(0.5) * (start[i].area + a);
                 finish[i] = imex_stage2<false>(cell, start[i], carry[i].q_part, carry[i].theta, a2, a, dq, dt, s).state;
+            }
+        }
+        if (has_storage) {
+            for (std::size_t s = 0; s < scells.size(); ++s) {
+                const T r = scells[s].rainfall;
+                if (!second) {
+                    s_finish[s] = detail::larger(T(0), s_start[s] + dt * (s_q0[s] + r));
+                } else if (!correct) {
+                    s_mid[s] = detail::larger(T(0), s_start[s] + dt * (s_q0[s] + r));
+                } else {
+                    s_finish[s] = detail::larger(
+                        T(0), s_start[s] + T(0.5) * dt * (s_q0[s] + s_q1[s] + T(2) * r));
+                }
             }
         }
     }
@@ -359,6 +440,31 @@ void inject(const Case& c, const std::vector<State<double>>& u, Adjoint& g, std:
     }
 }
 
+void inject_storage(const Case& c, const std::vector<double>& s_vol, Adjoint& g,
+                    std::size_t sample, const double* storage_stage,
+                    const double* storage_volume) {
+    const std::size_t s_count = c.storage_cells.size();
+    if (s_count == 0 || (!storage_stage && !storage_volume)) return;
+    const BoundarySample<double>* samples_ptr =
+        c.boundary_samples.empty() ? nullptr : c.boundary_samples.data();
+    for (std::size_t s = 0; s < s_count; ++s) {
+        const std::size_t idx = sample * s_count + s;
+        const double vs = storage_volume ? storage_volume[idx] : 0.0;
+        const double zs = storage_stage ? storage_stage[idx] : 0.0;
+        if (vs == 0.0 && zs == 0.0) continue;
+        double dv = vs;
+        if (zs != 0.0) {
+            const auto& sc = c.storage_cells[s];
+            const auto sh = storage_stage_and_area(
+                sc.first_sample, sc.sample_count, s_vol[s], samples_ptr);
+            if (sh.area > 0.0) {
+                dv += zs / sh.area;
+            }
+        }
+        g.storage_initial[s] += dv;
+    }
+}
+
 void accumulate(const StepWork<Var>& work, Adjoint& g) {
     for (std::size_t i = 0; i < work.cells.size(); ++i) {
         const auto& c = work.cells[i];
@@ -388,13 +494,24 @@ void accumulate(const StepWork<Var>& work, Adjoint& g) {
         g.cell_sections[i].n_main += work.cell_sections[i].n_main.grad();
         g.cell_sections[i].n_right += work.cell_sections[i].n_right.grad();
     }
+    for (std::size_t s = 0; s < work.scells.size(); ++s) {
+        g.storage_initial[s] = work.s_start[s].grad();
+        g.storage_rainfall[s] += work.scells[s].rainfall.grad();
+    }
+    for (std::size_t l = 0; l < work.slinks.size(); ++l) {
+        g.storage_links[l].crest += work.slinks[l].crest.grad();
+        g.storage_links[l].width += work.slinks[l].width.grad();
+        g.storage_links[l].discharge_coeff += work.slinks[l].discharge_coeff.grad();
+    }
 }
 } // namespace
 
 Adjoint pullback(const Trajectory& trace, const double* stage, const double* discharge,
-                 const double* area_end, const double* discharge_end) {
+                 const double* area_end, const double* discharge_end,
+                 const double* storage_stage, const double* storage_volume) {
     const auto& c = trace.input;
     const auto n = c.cells.size();
+    const auto s_count = c.storage_cells.size();
     Adjoint g;
     g.cells.resize(n);
     g.initial.resize(n);
@@ -404,25 +521,37 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
     g.scales.resize(c.sources.size());
     g.structures.resize(c.structures.size());
     g.cell_sections.assign(c.cell_sections.size(), {});
+    g.storage_initial.assign(s_count, 0.0);
+    g.storage_rainfall.assign(s_count, 0.0);
+    g.storage_links.assign(c.storage_links.size(), {});
     for (std::size_t i = 0; i < n; ++i)
         g.initial[i] = {area_end ? area_end[i] : 0., discharge_end ? discharge_end[i] : 0.};
+
+    std::vector<double> init_s_vol(s_count);
+    for (std::size_t s = 0; s < s_count; ++s) {
+        init_s_vol[s] = c.storage_cells[s].initial_volume;
+    }
 
     if (trace.backend != Trajectory::Backend::cpu) {
         if (trace.backend == Trajectory::Backend::metal) {
 #if VENANT_HAS_METAL
-            reverse_metal(trace, g, stage, discharge);
+            reverse_metal(trace, g, stage, discharge, storage_stage, storage_volume);
 #else
             throw std::runtime_error("Metal adjoint backend is unavailable in this build");
 #endif
         } else {
 #if VENANT_HAS_CUDA
-            reverse_cuda(trace, g, stage, discharge);
+            reverse_cuda(trace, g, stage, discharge, storage_stage, storage_volume);
 #else
             throw std::runtime_error("CUDA adjoint backend is unavailable in this build");
 #endif
         }
         inject(c, c.initial, g, 0, stage, discharge);
+        inject_storage(c, init_s_vol, g, 0, storage_stage, storage_volume);
         return g;
+    }
+    if (s_count > 0 && trace.storage_checkpoints.size() != trace.checkpoints.size()) {
+        throw std::runtime_error("trajectory is missing storage cell checkpoints");
     }
     ad::Tape tape;
     struct Reset { ~Reset() { ad::active = nullptr; } } reset;
@@ -433,20 +562,29 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
     const auto& opts = trace.options;
     const double cfl = work.second ? std::min(opts.cfl,second_order_cfl(c)) : opts.cfl;
     std::vector<std::vector<State<double>>> window(Trajectory::window + 1);
+    std::vector<std::vector<double>> storage_window(s_count ? Trajectory::window + 1 : 0);
     double time_bar = 0.;
     for (auto block = trace.checkpoints.size(); block-- > 0;) {
         const auto start = block * Trajectory::window;
         const auto length = std::min<std::size_t>(Trajectory::window, trace.steps.size() - start);
         window[0] = trace.checkpoints[block];
+        if (s_count > 0) storage_window[0] = trace.storage_checkpoints[block];
         for (std::size_t k = 0; k < length; ++k) {
             const auto& step = trace.steps[start+k];
             replay.start = window[k];
+            if (s_count > 0) replay.s_start = storage_window[k];
             replay.step(step.time,step.dt);
             window[k+1] = replay.finish;
+            if (s_count > 0) storage_window[k+1] = replay.s_finish;
         }
         for (auto k = length; k-- > 0;) {
             const auto& step = trace.steps[start+k];
-            if (step.sample) inject(c,window[k+1],g,step.sample,stage,discharge);
+            if (step.sample) {
+                inject(c,window[k+1],g,step.sample,stage,discharge);
+                if (s_count > 0) {
+                    inject_storage(c,storage_window[k+1],g,step.sample,storage_stage,storage_volume);
+                }
+            }
             tape.nodes.clear();
             tape.push({});
             work.parameters();
@@ -458,6 +596,9 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
                 const auto rate = cfl_rate(c.cells[i], u[i], replay.sec(i));
                 if (rate > fastest) { fastest = rate; index = i; }
             }
+            for (std::size_t s = 0; s < s_count; ++s) {
+                work.s_start[s] = Var::input(storage_window[k][s]);
+            }
             const Var t = Var::input(step.time);
             Var dt(step.dt);
             if (step.sample) dt = ad::op(step.dt,t,-1);
@@ -468,6 +609,9 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
                 work.finish[i].area.seed(g.initial[i].area);
                 work.finish[i].discharge.seed(g.initial[i].discharge);
             }
+            for (std::size_t s = 0; s < s_count; ++s) {
+                work.s_finish[s].seed(g.storage_initial[s]);
+            }
             if (!step.sample) (t + dt).seed(time_bar);
             tape.reverse();
             time_bar = t.grad();
@@ -475,6 +619,7 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
         }
     }
     inject(c,c.initial,g,0,stage,discharge);
+    inject_storage(c,init_s_vol,g,0,storage_stage,storage_volume);
     return g;
 }
 } // namespace venant

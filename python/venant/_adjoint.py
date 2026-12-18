@@ -19,6 +19,7 @@ from ._core import (
     INVALID_SECTION,
     SECTION_GRAD_DTYPE,
     STATE_DTYPE,
+    STORAGE_LINK_GRAD_DTYPE,
     STRUCTURE_GRAD_DTYPE,
     Backend,
     Case,
@@ -39,7 +40,7 @@ from ._time import coerce_duration_seconds
 if TYPE_CHECKING:
     from . import Network, _GaugeSpec
 
-Loss = Callable[[Result], tuple[float, Any, Any, Any, Any]]
+Loss = Callable[[Result], tuple[float, Any, Any, Any, Any] | tuple[float, Any, Any, Any, Any, Any, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,11 @@ class VJPResult:
     d_n_left: np.ndarray
     d_n_main: np.ndarray
     d_n_right: np.ndarray
+    d_storage_initial: np.ndarray
+    d_storage_rainfall: np.ndarray
+    d_storage_link_crest: np.ndarray
+    d_storage_link_width: np.ndarray
+    d_storage_link_coeff: np.ndarray
 
 
 def _cotangent(x: Any, shape: tuple[int, ...], label: str) -> np.ndarray | None:
@@ -108,6 +114,8 @@ class _Recording:
             len(case.sources),
             len(case.structures),
             len(case.cell_sections),
+            len(case.storage_cells),
+            len(case.storage_links),
         )
         options.setdefault("scheme", "second")
         for key in ("duration", "sample_interval"):
@@ -117,6 +125,7 @@ class _Recording:
         try:
             self.forward = network._interpolate_result(case, raw) if network is not None else raw
             self.gauge_shape = self.forward.stage.shape
+            self.storage_shape = self.forward.storage_stage.shape
         except BaseException:
             self.close()
             raise
@@ -129,7 +138,15 @@ class _Recording:
     def __del__(self) -> None:
         self.close()
 
-    def backward(self, cs: Any, cq: Any, ca: Any, cf: Any) -> VJPResult:
+    def backward(
+        self,
+        cs: Any,
+        cq: Any,
+        ca: Any,
+        cf: Any,
+        css: Any = None,
+        csv: Any = None,
+    ) -> VJPResult:
         if not self.handle.value:
             raise RuntimeError("trajectory has been released")
         f = self.forward
@@ -140,14 +157,37 @@ class _Recording:
             q = _transpose(self.gauges, q, self.raw_count)
         a = _cotangent(ca, self.initial_area.shape, "cotangent_final_area")
         z = _cotangent(cf, self.initial_area.shape, "cotangent_final_discharge")
+        st_s = _cotangent(css, self.storage_shape, "cotangent_storage_stage")
+        st_v = _cotangent(csv, self.storage_shape, "cotangent_storage_volume")
         cells = np.empty(len(self.initial_area), dtype=CELL_DTYPE)
         initial = np.empty(len(self.initial_area), dtype=STATE_DTYPE)
         b, values, bases = (np.empty(n) for n in self.sizes[:3])
         scales = np.empty_like(bases)
         structs = np.empty(self.sizes[3], dtype=STRUCTURE_GRAD_DTYPE)
         sec_grads = np.empty(self.sizes[4], dtype=SECTION_GRAD_DTYPE)
+        s_init = np.empty(self.sizes[5], dtype=np.float64)
+        s_rain = np.empty(self.sizes[5], dtype=np.float64)
+        s_links = np.empty(self.sizes[6], dtype=STORAGE_LINK_GRAD_DTYPE)
         err = ctypes.create_string_buffer(_ERR_BUF_CAP)
-        arrays = (s, q, a, z, cells, initial, b, values, bases, scales, structs, sec_grads)
+        arrays = (
+            s,
+            q,
+            a,
+            z,
+            st_s,
+            st_v,
+            cells,
+            initial,
+            b,
+            values,
+            bases,
+            scales,
+            structs,
+            sec_grads,
+            s_init,
+            s_rain,
+            s_links,
+        )
         status = _get_library().venant_pullback(
             self.handle, *(None if x is None else _data_ptr(x) for x in arrays), err, len(err)
         )
@@ -176,14 +216,26 @@ class _Recording:
             sec_grads["n_left"].copy(),
             sec_grads["n_main"].copy(),
             sec_grads["n_right"].copy(),
+            s_init,
+            s_rain,
+            s_links["crest"].copy(),
+            s_links["width"].copy(),
+            s_links["discharge_coeff"].copy(),
         )
 
 
 def _value_and_grad(case: Case, network: Network | None, loss_fn: Loss, **options: Any) -> tuple[float, VJPResult]:
     recording = _Recording(case, network, **options)
     try:
-        value, cs, cq, ca, cf = loss_fn(recording.forward)
-        return float(value), recording.backward(cs, cq, ca, cf)
+        res_tuple = loss_fn(recording.forward)
+        if len(res_tuple) == 5:
+            value, cs, cq, ca, cf = res_tuple
+            css = csv = None
+        elif len(res_tuple) == 7:
+            value, cs, cq, ca, cf, css, csv = res_tuple
+        else:
+            raise ValueError("loss_fn must return a 5-tuple or 7-tuple (value, cs, cq, ca, cf[, css, csv])")
+        return float(value), recording.backward(cs, cq, ca, cf, css, csv)
     finally:
         recording.close()
 
@@ -204,6 +256,8 @@ def case_vjp(
     cotangent_discharge: Any = None,
     cotangent_final_area: Any = None,
     cotangent_final_discharge: Any = None,
+    cotangent_storage_stage: Any = None,
+    cotangent_storage_volume: Any = None,
     max_step: float = 180.0,
     cfl: float = 0.45,
     backend: Backend = "auto",
@@ -215,7 +269,15 @@ def case_vjp(
     """Apply the transpose of the discrete solve Jacobian. Omitted cotangents are zero."""
     return case_value_and_grad(
         case,
-        lambda _: (0.0, cotangent_stage, cotangent_discharge, cotangent_final_area, cotangent_final_discharge),
+        lambda _: (
+            0.0,
+            cotangent_stage,
+            cotangent_discharge,
+            cotangent_final_area,
+            cotangent_final_discharge,
+            cotangent_storage_stage,
+            cotangent_storage_volume,
+        ),
         duration=duration,
         sample_interval=sample_interval,
         max_step=max_step,
@@ -242,11 +304,21 @@ def network_vjp(
     cotangent_discharge: Any = None,
     cotangent_final_area: Any = None,
     cotangent_final_discharge: Any = None,
+    cotangent_storage_stage: Any = None,
+    cotangent_storage_volume: Any = None,
     **options: Any,
 ) -> VJPResult:
     return value_and_grad(
         net,
-        lambda _: (0.0, cotangent_stage, cotangent_discharge, cotangent_final_area, cotangent_final_discharge),
+        lambda _: (
+            0.0,
+            cotangent_stage,
+            cotangent_discharge,
+            cotangent_final_area,
+            cotangent_final_discharge,
+            cotangent_storage_stage,
+            cotangent_storage_volume,
+        ),
         **options,
     )[1]
 
@@ -444,7 +516,7 @@ def ensemble_vjp(
         finally:
             recording.close()
         out = []
-        b = t = s = u = 0
+        b = t = s = u = sc_i = sl_i = 0
         raw = v.forward
         for j, c in enumerate(s_cases):
             cc, gg = slice(cells[j], cells[j + 1]), slice(gauges[j], gauges[j + 1])
@@ -452,6 +524,8 @@ def ensemble_vjp(
             tt = slice(t, t + len(c.boundary_samples))
             ss = slice(s, s + len(c.sources))
             uu = slice(u, u + len(c.structures))
+            scs = slice(sc_i, sc_i + len(c.storage_cells))
+            sls = slice(sl_i, sl_i + len(c.storage_links))
             forward = _unpack_member_result(
                 s_nets[j],
                 c.cells,
@@ -460,6 +534,9 @@ def ensemble_vjp(
                 raw.discharge[:, gg],
                 raw.final_area[cc],
                 raw.final_discharge[cc],
+                raw.storage_stage[:, scs] if len(c.storage_cells) else None,
+                raw.storage_volume[:, scs] if len(c.storage_cells) else None,
+                raw.storage_final_volume[scs] if len(c.storage_cells) else None,
             )
             has_sec = len(c.cell_sections) == len(c.cells) and len(v.d_n_main) > 0
             empty_sec = np.empty(0, dtype=np.float64)
@@ -485,9 +562,14 @@ def ensemble_vjp(
                     v.d_n_left[cc] if has_sec else empty_sec,
                     v.d_n_main[cc] if has_sec else empty_sec,
                     v.d_n_right[cc] if has_sec else empty_sec,
+                    v.d_storage_initial[scs],
+                    v.d_storage_rainfall[scs],
+                    v.d_storage_link_crest[sls],
+                    v.d_storage_link_width[sls],
+                    v.d_storage_link_coeff[sls],
                 )
             )
-            b, t, s, u = bb.stop, tt.stop, ss.stop, uu.stop
+            b, t, s, u, sc_i, sl_i = bb.stop, tt.stop, ss.stop, uu.stop, scs.stop, sls.stop
         return tuple(out)
 
     if resolved in ("cuda", "cuda-fp64") and count >= 4 and _get_library().venant_cuda_device_count() >= 2:

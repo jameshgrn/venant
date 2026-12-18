@@ -38,6 +38,12 @@ CULVERT_STRUCTURE = 3
 BRIDGE_STRUCTURE = 4
 PUMP_STRUCTURE = 5
 STRUCTURE_FLAG_CIRCULAR = 1
+STORAGE_LINK_RIVER = 0
+STORAGE_LINK_BASIN = 1
+STORAGE_LAW_WEIR = 0
+STORAGE_LAW_ORIFICE = 1
+STORAGE_LAW_BREACH = 2
+STORAGE_LAW_CULVERT = 3
 INVALID_SECTION = 0xFFFFFFFF
 
 BACKENDS: dict[str, int] = {
@@ -220,8 +226,50 @@ SECTION_GRAD_DTYPE = np.dtype(
     ],
     align=True,
 )
+STORAGE_CELL_DTYPE = np.dtype(
+    [
+        ("first_sample", np.uint32),
+        ("sample_count", np.uint32),
+        ("initial_volume", np.float64),
+        ("rainfall", np.float64),
+    ],
+    align=True,
+)
+STORAGE_LINK_DTYPE = np.dtype(
+    [
+        ("mode", np.uint32),
+        ("law", np.uint32),
+        ("source_idx", np.uint32),
+        ("target_idx", np.uint32),
+        ("src_deg", np.uint32),
+        ("tgt_deg", np.uint32),
+        ("crest", np.float64),
+        ("width", np.float64),
+        ("discharge_coeff", np.float64),
+        ("aux0", np.float64),
+        ("aux1", np.float64),
+        ("aux2", np.float64),
+        ("aux3", np.float64),
+    ],
+    align=True,
+)
+STORAGE_SAMPLE_DTYPE = np.dtype(
+    [
+        ("stage", np.float64),
+        ("volume", np.float64),
+    ],
+    align=True,
+)
+STORAGE_LINK_GRAD_DTYPE = np.dtype(
+    [
+        ("crest", np.float64),
+        ("width", np.float64),
+        ("discharge_coeff", np.float64),
+    ],
+    align=True,
+)
 
-_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56, 136, 32, 32, 24, 64, 24)
+_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56, 136, 32, 32, 24, 64, 24, 24, 80, 16, 24)
 _ACTUAL_ITEMSIZES = tuple(
     dt.itemsize
     for dt in (
@@ -240,6 +288,10 @@ _ACTUAL_ITEMSIZES = tuple(
         SECTION_TABLE_DTYPE,
         SECTION_BIN_DTYPE,
         SECTION_GRAD_DTYPE,
+        STORAGE_CELL_DTYPE,
+        STORAGE_LINK_DTYPE,
+        STORAGE_SAMPLE_DTYPE,
+        STORAGE_LINK_GRAD_DTYPE,
     )
 )
 assert _ACTUAL_ITEMSIZES == _EXPECTED_ITEMSIZES, (
@@ -278,6 +330,10 @@ class _VenantCaseView(ctypes.Structure):
         ("section_table_count", ctypes.c_size_t),
         ("section_bins", ctypes.c_void_p),
         ("section_bin_count", ctypes.c_size_t),
+        ("storage_cells", ctypes.c_void_p),
+        ("storage_cell_count", ctypes.c_size_t),
+        ("storage_links", ctypes.c_void_p),
+        ("storage_link_count", ctypes.c_size_t),
     ]
 
 
@@ -418,6 +474,10 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
         ctypes.c_size_t,
         ctypes.c_void_p,
         ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
         ctypes.POINTER(_VenantStats),
         ctypes.c_char_p,
         ctypes.c_size_t,
@@ -439,7 +499,7 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
     lib.venant_partition_trace.restype = ctypes.c_int
     lib.venant_record.argtypes = [ctypes.POINTER(ctypes.c_void_p), *lib.venant_solve.argtypes]
     lib.venant_record.restype = ctypes.c_int
-    lib.venant_pullback.argtypes = [ctypes.c_void_p] * 13 + [ctypes.c_char_p, ctypes.c_size_t]
+    lib.venant_pullback.argtypes = [ctypes.c_void_p] * 18 + [ctypes.c_char_p, ctypes.c_size_t]
     lib.venant_pullback.restype = ctypes.c_int
     lib.venant_release_trajectory.argtypes = [ctypes.c_void_p]
     lib.venant_release_trajectory.restype = None
@@ -516,6 +576,8 @@ class Case:
     cell_sections: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=CELL_SECTION_DTYPE))
     section_tables: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=SECTION_TABLE_DTYPE))
     section_bins: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=SECTION_BIN_DTYPE))
+    storage_cells: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=STORAGE_CELL_DTYPE))
+    storage_links: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=STORAGE_LINK_DTYPE))
 
     def __post_init__(self) -> None:
         self.cells = _contiguous_1d(self.cells, CELL_DTYPE, "cells")
@@ -531,6 +593,8 @@ class Case:
         self.cell_sections = _contiguous_1d(self.cell_sections, CELL_SECTION_DTYPE, "cell_sections")
         self.section_tables = _contiguous_1d(self.section_tables, SECTION_TABLE_DTYPE, "section_tables")
         self.section_bins = _contiguous_1d(self.section_bins, SECTION_BIN_DTYPE, "section_bins")
+        self.storage_cells = _contiguous_1d(self.storage_cells, STORAGE_CELL_DTYPE, "storage_cells")
+        self.storage_links = _contiguous_1d(self.storage_links, STORAGE_LINK_DTYPE, "storage_links")
 
     def compute_cfl_lengths(self) -> None:
         """Populate `cells['cfl_dx']` from link, junction, and structure adjacency."""
@@ -582,6 +646,10 @@ class Case:
             section_table_count=len(self.section_tables),
             section_bins=_data_ptr(self.section_bins),
             section_bin_count=len(self.section_bins),
+            storage_cells=_data_ptr(self.storage_cells),
+            storage_cell_count=len(self.storage_cells),
+            storage_links=_data_ptr(self.storage_links),
+            storage_link_count=len(self.storage_links),
         )
 
 
@@ -828,6 +896,10 @@ class Result:
     final_discharge: np.ndarray
     stations: tuple[GaugeStation, ...]
     epoch: np.datetime64 | None = None
+    storage_names: tuple[str, ...] = ()
+    storage_stage: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype=np.float64))
+    storage_volume: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype=np.float64))
+    storage_final_volume: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
 
     @property
     def timestamps(self) -> np.ndarray | None:
@@ -1057,6 +1129,10 @@ def solve(
     sample_cap = time_count * gauge_count
     samples_buf = np.empty(sample_cap, dtype=SAMPLE_DTYPE)
     final_buf = np.empty(cell_count, dtype=STATE_DTYPE)
+    storage_count = len(case.storage_cells)
+    storage_sample_cap = time_count * storage_count
+    storage_samples_buf = np.empty(storage_sample_cap, dtype=STORAGE_SAMPLE_DTYPE)
+    storage_final_buf = np.empty(storage_count, dtype=np.float64)
 
     case_view = case._to_c_view()
     options = _VenantSolveOptions(
@@ -1086,6 +1162,10 @@ def solve(
         sample_cap,
         _data_ptr(final_buf),
         cell_count,
+        _data_ptr(storage_samples_buf),
+        storage_sample_cap,
+        _data_ptr(storage_final_buf),
+        storage_count,
         ctypes.byref(stats),
         err_buf,
         _ERR_BUF_CAP,
@@ -1097,10 +1177,18 @@ def solve(
     discharge = np.ascontiguousarray(samples_2d["discharge"], dtype=np.float64)
     final_area = np.ascontiguousarray(final_buf["area"], dtype=np.float64)
     final_discharge = np.ascontiguousarray(final_buf["discharge"], dtype=np.float64)
+    storage_2d = storage_samples_buf.reshape((time_count, storage_count))
+    storage_stage = np.ascontiguousarray(storage_2d["stage"], dtype=np.float64)
+    storage_volume = np.ascontiguousarray(storage_2d["volume"], dtype=np.float64)
+    storage_final_volume = np.ascontiguousarray(storage_final_buf, dtype=np.float64)
 
     dx = case.cells["dx"]
     initial_volume = float(np.sum(case.initial["area"] * dx, dtype=np.float64))
     delta_volume = float(np.sum((final_area - case.initial["area"]) * dx, dtype=np.float64))
+    if storage_count > 0:
+        s_init = case.storage_cells["initial_volume"]
+        initial_volume += float(np.sum(s_init, dtype=np.float64))
+        delta_volume += float(np.sum(storage_final_volume - s_init, dtype=np.float64))
     denom = max(initial_volume, float(stats.gross_boundary_volume), 1.0)
     volume_residual = abs(delta_volume - float(stats.boundary_volume)) / denom
 
@@ -1151,4 +1239,8 @@ def solve(
         final_area=final_area,
         final_discharge=final_discharge,
         stations=stations,
+        storage_names=tuple(f"storage_{s}" for s in range(storage_count)),
+        storage_stage=storage_stage,
+        storage_volume=storage_volume,
+        storage_final_volume=storage_final_volume,
     )

@@ -45,6 +45,7 @@ struct Trajectory {
     Scheme scheme;
     std::vector<Step> steps;
     std::vector<std::vector<State<double>>> checkpoints;
+    std::vector<std::vector<double>> storage_checkpoints;
 };
 
 struct StructureGrad {
@@ -60,19 +61,30 @@ struct SectionGrad {
     double n_right = 0.0;
 };
 
+struct StorageLinkGrad {
+    double crest = 0.0;
+    double width = 0.0;
+    double discharge_coeff = 0.0;
+};
+
 struct Adjoint {
     std::vector<Cell<double>> cells;
     std::vector<State<double>> initial;
     std::vector<double> boundaries, samples, bases, scales;
     std::vector<StructureGrad> structures;
     std::vector<SectionGrad> cell_sections;
+    std::vector<double> storage_initial;
+    std::vector<double> storage_rainfall;
+    std::vector<StorageLinkGrad> storage_links;
 };
 
-using DeviceReverse = void(const Trajectory&, Adjoint&, const double*, const double*);
+using DeviceReverse = void(const Trajectory&, Adjoint&, const double*, const double*,
+                           const double*, const double*);
 DeviceReverse reverse_metal;
 DeviceReverse reverse_cuda;
 
 Adjoint pullback(const Trajectory& trace, const double* stage, const double* discharge,
-                 const double* area_end, const double* discharge_end);
+                 const double* area_end, const double* discharge_end,
+                 const double* storage_stage = nullptr, const double* storage_volume = nullptr);
 
 } // namespace venant

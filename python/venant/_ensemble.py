@@ -24,6 +24,9 @@ from ._core import (
     SECTION_BIN_DTYPE,
     SECTION_TABLE_DTYPE,
     STATE_DTYPE,
+    STORAGE_CELL_DTYPE,
+    STORAGE_LINK_DTYPE,
+    STORAGE_LINK_RIVER,
     STRUCTURE_DTYPE,
     WALL_BOUNDARY,
     Backend,
@@ -342,12 +345,14 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
     p_off = [0]
     s_off = [0]
     g_off = [0]
+    sc_off = [0]
     for case in cases:
         c_off.append(c_off[-1] + len(case.cells))
         p_off.append(p_off[-1] + len(case.ports))
         s_off.append(s_off[-1] + len(case.boundary_samples))
         g_off.append(g_off[-1] + len(case.gauges))
-    if max(c_off[-1], p_off[-1]) >= PORT_BIT or s_off[-1] >= 2**32:
+        sc_off.append(sc_off[-1] + len(case.storage_cells))
+    if max(c_off[-1], p_off[-1], sc_off[-1]) >= PORT_BIT or s_off[-1] >= 2**32:
         raise ValueError("packed ensemble indices overflow")
 
     cells = np.concatenate([c.cells for c in cases]) if cases else np.empty(0, dtype=CELL_DTYPE)
@@ -361,6 +366,8 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
     struct_parts: list[np.ndarray] = []
     sample_parts: list[np.ndarray] = []
     gauge_parts: list[np.ndarray] = []
+    scell_parts: list[np.ndarray] = []
+    slink_parts: list[np.ndarray] = []
     any_sections = any(len(c.cell_sections) > 0 for c in cases)
     cell_sec_parts: list[np.ndarray] = []
     sec_tbl_parts: list[np.ndarray] = []
@@ -372,6 +379,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         co = np.uint32(c_off[k])
         po = np.uint32(p_off[k])
         so = np.uint32(s_off[k])
+        sco = np.uint32(sc_off[k])
 
         links_k = case.links.copy()
         for col in ("left", "right"):
@@ -420,6 +428,18 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         if len(case.gauges):
             gauge_parts.append(case.gauges + co)
 
+        if len(case.storage_cells):
+            sc_k = case.storage_cells.copy()
+            sc_k["first_sample"] += so
+            scell_parts.append(sc_k)
+
+        if len(case.storage_links):
+            sl_k = case.storage_links.copy()
+            is_river = sl_k["mode"] == np.uint32(STORAGE_LINK_RIVER)
+            sl_k["source_idx"] = np.where(is_river, sl_k["source_idx"] + co, sl_k["source_idx"] + sco)
+            sl_k["target_idx"] += sco
+            slink_parts.append(sl_k)
+
         if any_sections:
             if len(case.cell_sections):
                 cs_k = case.cell_sections.copy()
@@ -453,6 +473,8 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         cell_sections=np.concatenate(cell_sec_parts) if cell_sec_parts else np.empty(0, dtype=CELL_SECTION_DTYPE),
         section_tables=np.concatenate(sec_tbl_parts) if sec_tbl_parts else np.empty(0, dtype=SECTION_TABLE_DTYPE),
         section_bins=np.concatenate(sec_bin_parts) if sec_bin_parts else np.empty(0, dtype=SECTION_BIN_DTYPE),
+        storage_cells=np.concatenate(scell_parts) if scell_parts else np.empty(0, dtype=STORAGE_CELL_DTYPE),
+        storage_links=np.concatenate(slink_parts) if slink_parts else np.empty(0, dtype=STORAGE_LINK_DTYPE),
     )
     return packed, c_off, g_off
 
@@ -468,11 +490,31 @@ def _unpack_member_result(
     cell_sections: np.ndarray | None = None,
     section_tables: np.ndarray | None = None,
     section_bins: np.ndarray | None = None,
+    storage_stage: np.ndarray | None = None,
+    storage_volume: np.ndarray | None = None,
+    storage_final_volume: np.ndarray | None = None,
 ) -> Result:
     from . import _build_gauge_stations, _interpolate_gauge_outputs
 
     stations = _build_gauge_stations(net._gauges, cells, cell_sections, section_tables, section_bins)
     stage, discharge = _interpolate_gauge_outputs(net._gauges, raw_stage, raw_discharge)
+    s_names = tuple(sc.name for sc in net._storage_cells)
+    t_count = raw.stage.shape[0]
+    s_stage = (
+        np.ascontiguousarray(storage_stage, dtype=np.float64)
+        if storage_stage is not None
+        else np.empty((t_count, 0), dtype=np.float64)
+    )
+    s_vol = (
+        np.ascontiguousarray(storage_volume, dtype=np.float64)
+        if storage_volume is not None
+        else np.empty((t_count, 0), dtype=np.float64)
+    )
+    s_final = (
+        np.ascontiguousarray(storage_final_volume, dtype=np.float64)
+        if storage_final_volume is not None
+        else np.empty(0, dtype=np.float64)
+    )
     return replace(
         raw,
         stage=stage,
@@ -481,6 +523,10 @@ def _unpack_member_result(
         final_discharge=np.ascontiguousarray(final_discharge, dtype=np.float64),
         stations=stations,
         epoch=net.epoch,
+        storage_names=s_names,
+        storage_stage=s_stage,
+        storage_volume=s_vol,
+        storage_final_volume=s_final,
     )
 
 
@@ -527,6 +573,8 @@ def solve_ensemble(
             len(c.boundary_samples),
             len(c.sources),
             len(c.structures),
+            len(c.storage_cells),
+            len(c.storage_links),
         )
         for c in cases
     }
@@ -544,6 +592,9 @@ def solve_ensemble(
         metallib=metallib,
     )
 
+    sc_off = [0]
+    for case in cases:
+        sc_off.append(sc_off[-1] + len(case.storage_cells))
     member_results = tuple(
         _unpack_member_result(
             net=net,
@@ -553,6 +604,11 @@ def solve_ensemble(
             raw_discharge=raw.discharge[:, g_off[k] : g_off[k + 1]],
             final_area=raw.final_area[c_off[k] : c_off[k + 1]],
             final_discharge=raw.final_discharge[c_off[k] : c_off[k + 1]],
+            storage_stage=raw.storage_stage[:, sc_off[k] : sc_off[k + 1]] if len(case.storage_cells) else None,
+            storage_volume=raw.storage_volume[:, sc_off[k] : sc_off[k + 1]] if len(case.storage_cells) else None,
+            storage_final_volume=raw.storage_final_volume[sc_off[k] : sc_off[k + 1]]
+            if len(case.storage_cells)
+            else None,
         )
         for k, (net, case) in enumerate(zip(networks_list, cases))
     )
@@ -672,11 +728,15 @@ def sweep_ensemble(
     boundaries, junctions = repeat(base.boundaries), repeat(base.junctions)
     sources, samples = repeat(base.sources), repeat(base.boundary_samples)
     structures = repeat(base.structures)
+    storage_cells = repeat(base.storage_cells)
+    storage_links = repeat(base.storage_links)
+    n_sc = len(base.storage_cells)
     has_sections = len(base.cell_sections) == n and len(base.section_tables) > 0
     cell_sections = repeat(base.cell_sections) if has_sections else np.empty((n_runs, 0), dtype=CELL_SECTION_DTYPE)
     runs = np.arange(n_runs, dtype=np.uint32)[:, None]
     co = runs * n
     po = runs * len(base.ports)
+    sco = runs * n_sc
     for col in ("left", "right"):
         links[col] += np.where((base.links[col] & _PORT_BIT_U32) != 0, po, co)
     ports["cell"] += co
@@ -689,6 +749,14 @@ def sweep_ensemble(
     for rows in (boundaries, sources, structures):
         rows["first_sample"] += (rows["sample_count"] > 0) * (runs * len(base.boundary_samples))
     structures["rtc_first_sample"] += (structures["rtc_sample_count"] > 0) * (runs * len(base.boundary_samples))
+    if n_sc > 0:
+        storage_cells["first_sample"] += runs * len(base.boundary_samples)
+    if len(base.storage_links) > 0:
+        is_river = storage_links["mode"] == np.uint32(STORAGE_LINK_RIVER)
+        storage_links["source_idx"] = np.where(
+            is_river, storage_links["source_idx"] + co, storage_links["source_idx"] + sco
+        )
+        storage_links["target_idx"] += sco
 
     for name, info in base_network._reaches.items():
         sl = slice(info.first, info.first + info.count)
@@ -772,6 +840,8 @@ def sweep_ensemble(
         cell_sections=cell_sections.ravel() if has_sections else np.empty(0, dtype=CELL_SECTION_DTYPE),
         section_tables=base.section_tables,
         section_bins=base.section_bins,
+        storage_cells=storage_cells.ravel(),
+        storage_links=storage_links.ravel(),
     )
     raw = solve(
         packed,
@@ -798,6 +868,9 @@ def sweep_ensemble(
             cell_sections[k] if has_sections else None,
             base.section_tables if has_sections else None,
             base.section_bins if has_sections else None,
+            raw.storage_stage[:, k * n_sc : (k + 1) * n_sc] if n_sc > 0 else None,
+            raw.storage_volume[:, k * n_sc : (k + 1) * n_sc] if n_sc > 0 else None,
+            raw.storage_final_volume[k * n_sc : (k + 1) * n_sc] if n_sc > 0 else None,
         )
         for k in range(n_runs)
     )

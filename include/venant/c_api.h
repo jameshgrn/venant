@@ -128,6 +128,40 @@ typedef struct VenantSectionGrad {
     double n_right;
 } VenantSectionGrad;
 
+typedef struct VenantStorageCell {
+    uint32_t first_sample;
+    uint32_t sample_count;
+    double initial_volume;
+    double rainfall;
+} VenantStorageCell;
+
+typedef struct VenantStorageLink {
+    uint32_t mode;
+    uint32_t law;
+    uint32_t source_idx;
+    uint32_t target_idx;
+    uint32_t src_deg;
+    uint32_t tgt_deg;
+    double crest;
+    double width;
+    double discharge_coeff;
+    double aux0;
+    double aux1;
+    double aux2;
+    double aux3;
+} VenantStorageLink;
+
+typedef struct VenantStorageSample {
+    double stage;
+    double volume;
+} VenantStorageSample;
+
+typedef struct VenantStorageLinkGrad {
+    double crest;
+    double width;
+    double discharge_coeff;
+} VenantStorageLinkGrad;
+
 typedef struct VenantSample {
     double stage;
     double discharge;
@@ -160,6 +194,10 @@ typedef struct VenantCaseView {
     size_t section_table_count;
     const VenantSectionBin* section_bins;
     size_t section_bin_count;
+    const VenantStorageCell* storage_cells;
+    size_t storage_cell_count;
+    const VenantStorageLink* storage_links;
+    size_t storage_link_count;
 } VenantCaseView;
 
 enum VenantBackend {
@@ -226,19 +264,26 @@ int venant_record(void** trajectory, const VenantCaseView* case_view,
                   const VenantSolveOptions* options,
                   VenantSample* out_samples, size_t out_sample_capacity,
                   VenantState* out_final, size_t out_final_capacity,
+                  VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
+                  double* out_storage_final, size_t out_storage_final_capacity,
                   VenantStats* out_stats, char* err_buf, size_t err_cap);
 void venant_release_trajectory(void* trajectory);
 int venant_pullback(const void* trajectory, const double* stage, const double* discharge,
                     const double* final_area, const double* final_discharge,
+                    const double* storage_stage, const double* storage_volume,
                     VenantCell* cells, VenantState* initial, double* boundaries, double* samples,
                     double* source_bases, double* source_scales, VenantStructureGrad* structures,
                     VenantSectionGrad* cell_sections,
+                    double* storage_initial, double* storage_rainfall,
+                    VenantStorageLinkGrad* storage_links,
                     char* err_buf, size_t err_cap);
 
 int venant_solve(const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
+                double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap);
 
@@ -253,6 +298,8 @@ int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
+                double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap);
 

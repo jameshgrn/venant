@@ -48,6 +48,8 @@ struct DeviceOptions {
     Index sources;
     Index structures;
     Index section_tables;
+    Index storage_cells;
+    Index storage_links;
 };
 
 template<class T>
@@ -80,6 +82,12 @@ template<class T>
 struct DeviceSample {
     T stage;
     T discharge;
+};
+
+template<class T>
+struct DeviceStorageSample {
+    T stage;
+    T volume;
 };
 
 template<class T>
@@ -470,6 +478,123 @@ __device__ __forceinline__ detail::UpdatedCell<T> advance_compensated_lateral_de
 }
 
 template<class T, bool UseKahan, bool HasTables>
+__global__ void storage_step_kernel(const Cell<T>* __restrict__ cells,
+                                    const State<T>* __restrict__ state,
+                                    const StorageCell<T>* __restrict__ storage_cells,
+                                    const StorageLink<T>* __restrict__ storage_links,
+                                    const BoundarySample<T>* __restrict__ bsamples,
+                                    T* __restrict__ storage_vol,
+                                    T* __restrict__ storage_mid,
+                                    T* __restrict__ storage_q0,
+                                    T* __restrict__ storage_q1,
+                                    T* __restrict__ storage_lat,
+                                    DeviceStorageSample<T>* __restrict__ storage_samples,
+                                    const DeviceOptions<T>* __restrict__ opts_ptr,
+                                    ControlBlock<T>* __restrict__ ctrl,
+                                    Volume<T>* __restrict__ storage_vol_acc,
+                                    Index second,
+                                    Index phase,
+                                    const CellSection<T>* __restrict__ cell_sections,
+                                    const SectionTableHeader<T>* __restrict__ section_tables,
+                                    const SectionBin<T>* __restrict__ section_bins) {
+    const T dt = ctrl->dt;
+    if (!(dt > T(0))) {
+        return;
+    }
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index S = options.storage_cells;
+    const Index L = options.storage_links;
+    if (S == 0u) {
+        return;
+    }
+    T* q_buf = (phase == 0u) ? storage_q0 : storage_q1;
+    const T* active_vol = (phase == 0u) ? storage_vol : storage_mid;
+    const T stage_time = ctrl->forcing_time + (phase == 0u ? T(0) : dt);
+
+    for (Index s = 0; s < S; ++s) {
+        q_buf[s] = T(0);
+    }
+    for (Index l = 0; l < L; ++l) {
+        const StorageLink<T> sl = storage_links[l];
+        if (sl.mode == storage_link_river) {
+            storage_lat[sl.source_idx] = T(0);
+        }
+    }
+    for (Index l = 0; l < L; ++l) {
+        const StorageLink<T> sl = storage_links[l];
+        T za, surf_a, avail_a;
+        if (sl.mode == storage_link_river) {
+            const Cell<T> c = cells[sl.source_idx];
+            const State<T> st = state[sl.source_idx];
+            const auto sec = cell_section_dev<T, HasTables>(
+                sl.source_idx, cell_sections, section_tables, section_bins, options.section_tables);
+            const T h = depth(c, st.area, sec);
+            za = c.bed + h;
+            surf_a = river_cell_surface_area(c, h, sec);
+            avail_a = st.area * c.dx;
+        } else {
+            const StorageCell<T> sc_a = storage_cells[sl.source_idx];
+            const T va = active_vol[sl.source_idx];
+            const auto sha = storage_stage_and_area(sc_a.first_sample, sc_a.sample_count, va, bsamples);
+            za = sha.stage;
+            surf_a = sha.area;
+            avail_a = va;
+        }
+        const StorageCell<T> sc_b = storage_cells[sl.target_idx];
+        const T vb = active_vol[sl.target_idx];
+        const auto shb = storage_stage_and_area(sc_b.first_sample, sc_b.sample_count, vb, bsamples);
+        const T q = storage_link_discharge(sl, za, surf_a, avail_a, shb.stage, shb.area, vb, stage_time, dt);
+        if (!finite_scalar(q)) {
+            atomicOr(&ctrl->errors, err_invalid_state);
+        }
+        if (sl.mode == storage_link_river) {
+            storage_lat[sl.source_idx] -= q;
+        } else {
+            q_buf[sl.source_idx] -= q;
+        }
+        q_buf[sl.target_idx] += q;
+    }
+
+    const bool final_phase = (second == 0u || phase == 1u);
+    const bool write_sample = final_phase && (ctrl->write_sample != 0u);
+    const std::size_t sample_base = write_sample ? (static_cast<std::size_t>(ctrl->interval) * S) : 0u;
+    for (Index s = 0; s < S; ++s) {
+        const StorageCell<T> sc = storage_cells[s];
+        const T v0 = storage_vol[s];
+        const T q0 = storage_q0[s];
+        const T r = sc.rainfall;
+        T next_v;
+        if (second == 0u) {
+            next_v = max_scalar(T(0), v0 + dt * (q0 + r));
+            storage_vol[s] = next_v;
+        } else if (phase == 0u) {
+            next_v = max_scalar(T(0), v0 + dt * (q0 + r));
+            storage_mid[s] = next_v;
+        } else {
+            const T q1 = storage_q1[s];
+            next_v = max_scalar(T(0), v0 + T(0.5) * dt * (q0 + q1 + T(2) * r));
+            storage_vol[s] = next_v;
+        }
+        if (!finite_scalar(next_v)) {
+            atomicOr(&ctrl->errors, err_invalid_state);
+        }
+        if (final_phase) {
+            const T rain_vol = dt * r;
+            if (rain_vol != T(0)) {
+                Volume<T> vacc = storage_vol_acc[s];
+                accumulate_val<T, UseKahan>(rain_vol, vacc.net, vacc.net_error);
+                accumulate_val<T, UseKahan>(abs_scalar(rain_vol), vacc.gross, vacc.gross_error);
+                storage_vol_acc[s] = vacc;
+            }
+            if (write_sample) {
+                const auto sh = storage_stage_and_area(sc.first_sample, sc.sample_count, next_v, bsamples);
+                storage_samples[sample_base + s] = {sh.stage, next_v};
+            }
+        }
+    }
+}
+
+template<class T, bool UseKahan, bool HasTables>
 __device__ __forceinline__ State<T> step_cell_dev(
     Index index, Cell<T> cell, T dt, T forcing_time, Index source_count,
     const Cell<T>* __restrict__ cells, const Links* __restrict__ links,
@@ -477,6 +602,7 @@ __device__ __forceinline__ State<T> step_cell_dev(
     const PortFlux<T>* __restrict__ fluxes, const Index* __restrict__ source_bits,
     const SourceSpan* __restrict__ source_spans, const LateralSource<T>* __restrict__ sources,
     const BoundarySample<T>* __restrict__ samples,
+    const T* __restrict__ storage_lat,
     const CellSection<T>* __restrict__ cell_sections,
     const SectionTableHeader<T>* __restrict__ section_tables,
     const SectionBin<T>* __restrict__ section_bins,
@@ -493,12 +619,17 @@ __device__ __forceinline__ State<T> step_cell_dev(
         link.right, cell, water, sec, cells, input, fluxes,
         cell_sections, section_tables, section_bins, section_table_count);
     T err = UseKahan ? area_err_in[index] : T(0);
-    if (source_count != 0u && has_cell_source_dev(index, source_count, source_bits)) {
-        const T q_lat = cell_lateral_q_dev(index, forcing_time, source_count,
-                                           source_bits, source_spans, sources, samples);
+    const bool has_src = source_count != 0u && has_cell_source_dev(index, source_count, source_bits);
+    const bool has_st = storage_lat != nullptr;
+    if (has_src || has_st) {
+        const T q_src = has_src
+            ? cell_lateral_q_dev(index, forcing_time, source_count,
+                                 source_bits, source_spans, sources, samples)
+            : T(0);
+        const T q_st = has_st ? storage_lat[index] : T(0);
         detail::LateralIncrement<T> lat{};
         return advance_compensated_lateral_dev<false, T, UseKahan>(
-            cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat, sec).state;
+            cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_src + q_st, dt, lat, sec).state;
     }
     return advance_compensated_dev<false, T, UseKahan>(
         cell, state, err, left, {right.mass, right.left_momentum}, dt, sec).state;
@@ -522,6 +653,7 @@ __global__ void update_cells_kernel(const Cell<T>* __restrict__ cells,
                                     const LateralSource<T>* __restrict__ sources,
                                     const BoundarySample<T>* __restrict__ boundary_samples,
                                     Volume<T>* __restrict__ volumes,
+                                    const T* __restrict__ storage_lat,
                                     const CellSection<T>* __restrict__ cell_sections,
                                     const SectionTableHeader<T>* __restrict__ section_tables,
                                     const SectionBin<T>* __restrict__ section_bins) {
@@ -572,18 +704,26 @@ __global__ void update_cells_kernel(const Cell<T>* __restrict__ cells,
                       cell_sections, section_tables, section_bins, options.section_tables);
         T err = UseKahan ? area_err_in[cell_index] : T(0);
         detail::UpdatedCell<T> update;
-        if (options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits)) {
-            const T q_lat = cell_lateral_q_dev(cell_index, ctrl->forcing_time, options.sources,
-                                               source_bits, source_spans, sources, boundary_samples);
+        const bool has_src = options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits);
+        const bool has_st = storage_lat != nullptr;
+        if (has_src || has_st) {
+            const T q_src = has_src
+                ? cell_lateral_q_dev(cell_index, ctrl->forcing_time, options.sources,
+                                     source_bits, source_spans, sources, boundary_samples)
+                : T(0);
+            const T q_st = has_st ? storage_lat[cell_index] : T(0);
             detail::LateralIncrement<T> lat{};
             update = advance_compensated_lateral_dev<true, T, UseKahan>(
-                cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_lat, dt, lat, sec);
-            const SourceSpan span = source_spans[cell_index];
-            const Index vol_idx = options.boundaries + span.volume_slot;
-            Volume<T> vol = volumes[vol_idx];
-            accumulate_val<T, UseKahan>(lat.volume, vol.net, vol.net_error);
-            accumulate_val<T, UseKahan>(abs_scalar(lat.volume), vol.gross, vol.gross_error);
-            volumes[vol_idx] = vol;
+                cell, state, water.u, err, left, {right.mass, right.left_momentum}, q_src + q_st, dt, lat, sec);
+            if (has_src) {
+                const SourceSpan span = source_spans[cell_index];
+                const Index vol_idx = options.boundaries + span.volume_slot;
+                Volume<T> vol = volumes[vol_idx];
+                const T ext_vol = lat.volume - dt * q_st;
+                accumulate_val<T, UseKahan>(ext_vol, vol.net, vol.net_error);
+                accumulate_val<T, UseKahan>(abs_scalar(ext_vol), vol.gross, vol.gross_error);
+                volumes[vol_idx] = vol;
+            }
         } else {
             update = advance_compensated_dev<true, T, UseKahan>(
                 cell, state, err, left, {right.mass, right.left_momentum}, dt, sec);
@@ -609,7 +749,7 @@ __global__ void update_cells_kernel(const Cell<T>* __restrict__ cells,
                         : step_cell_dev<T, UseKahan, HasTables>(
                               gauge, section, dt, ctrl->forcing_time, options.sources,
                               cells, links, input, area_err_in, fluxes,
-                              source_bits, source_spans, sources, boundary_samples,
+                              source_bits, source_spans, sources, boundary_samples, storage_lat,
                               cell_sections, section_tables, section_bins, options.section_tables);
                 samples[static_cast<std::size_t>(ctrl->interval) * options.gauges + j] =
                     hydrograph_sample(section, gauge_state, gauge_sec);
@@ -785,6 +925,7 @@ __global__ void rk_predict_kernel(const Cell<T>* __restrict__ cells,
                                   const LateralSource<T>* __restrict__ sources,
                                   const BoundarySample<T>* __restrict__ samples,
                                   Volume<T>* __restrict__ volumes,
+                                  const T* __restrict__ storage_lat,
                                   const CellSection<T>* __restrict__ cell_sections,
                                   const SectionTableHeader<T>* __restrict__ section_tables,
                                   const SectionBin<T>* __restrict__ section_bins) {
@@ -890,9 +1031,15 @@ __global__ void rk_predict_kernel(const Cell<T>* __restrict__ cells,
         T err = UseKahan ? area_err_in[cell_index] : T(0);
         T delta_a_total = delta_a_face;
         T dq1 = ratio * (left.momentum - right.left_momentum);
-        if (options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits)) {
-            const T q_lat = cell_lateral_q_dev(cell_index, ctrl->forcing_time, options.sources,
-                                               source_bits, source_spans, sources, samples);
+        const bool has_src = options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits);
+        const bool has_st = storage_lat != nullptr;
+        if (has_src || has_st) {
+            const T q_src = has_src
+                ? cell_lateral_q_dev(cell_index, ctrl->forcing_time, options.sources,
+                                     source_bits, source_spans, sources, samples)
+                : T(0);
+            const T q_st = has_st ? storage_lat[cell_index] : T(0);
+            const T q_lat = q_src + q_st;
             const T true_start_a = max_scalar(T(0), UseKahan ? (stage_state.area - err) : stage_state.area);
             const T a_avail = max_scalar(T(0), true_start_a + delta_a_face);
             const T u = detail::water(cell, stage_state, sec).u;
@@ -905,12 +1052,15 @@ __global__ void rk_predict_kernel(const Cell<T>* __restrict__ cells,
                 accumulate_val<T, UseKahan>(delta_a_total, a, err);
             }
             dq1 += lat.delta_discharge;
-            const SourceSpan span = source_spans[cell_index];
-            const Index vol_idx = options.boundaries + span.volume_slot;
-            Volume<T> vol = volumes[vol_idx];
-            accumulate_val<T, UseKahan>(T(0.5) * lat.volume, vol.net, vol.net_error);
-            accumulate_val<T, UseKahan>(T(0.5) * abs_scalar(lat.volume), vol.gross, vol.gross_error);
-            volumes[vol_idx] = vol;
+            if (has_src) {
+                const SourceSpan span = source_spans[cell_index];
+                const Index vol_idx = options.boundaries + span.volume_slot;
+                Volume<T> vol = volumes[vol_idx];
+                const T ext_vol = lat.volume - dt * q_st;
+                accumulate_val<T, UseKahan>(T(0.5) * ext_vol, vol.net, vol.net_error);
+                accumulate_val<T, UseKahan>(T(0.5) * abs_scalar(ext_vol), vol.gross, vol.gross_error);
+                volumes[vol_idx] = vol;
+            }
         } else {
             accumulate_val<T, UseKahan>(delta_a_total, a, err);
         }
@@ -942,6 +1092,7 @@ __global__ void rk_finish_kernel(const Cell<T>* __restrict__ cells,
                                  const LateralSource<T>* __restrict__ sources,
                                  const BoundarySample<T>* __restrict__ samples,
                                  Volume<T>* __restrict__ volumes,
+                                 const T* __restrict__ storage_lat,
                                  const CellSection<T>* __restrict__ cell_sections,
                                  const SectionTableHeader<T>* __restrict__ section_tables,
                                  const SectionBin<T>* __restrict__ section_bins) {
@@ -1047,9 +1198,15 @@ __global__ void rk_finish_kernel(const Cell<T>* __restrict__ cells,
         T delta_a2 = delta_a_face2;
         T euler_area = stage_state.area + delta_a2;
         T dq2 = ratio * (left.momentum - right.left_momentum);
-        if (options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits)) {
-            const T q_lat2 = cell_lateral_q_dev(cell_index, ctrl->forcing_time + dt, options.sources,
-                                                source_bits, source_spans, sources, samples);
+        const bool has_src = options.sources != 0u && has_cell_source_dev(cell_index, options.sources, source_bits);
+        const bool has_st = storage_lat != nullptr;
+        if (has_src || has_st) {
+            const T q_src2 = has_src
+                ? cell_lateral_q_dev(cell_index, ctrl->forcing_time + dt, options.sources,
+                                     source_bits, source_spans, sources, samples)
+                : T(0);
+            const T q_st2 = has_st ? storage_lat[cell_index] : T(0);
+            const T q_lat2 = q_src2 + q_st2;
             const T a_avail2 = max_scalar(T(0), stage_state.area + delta_a_face2);
             const T u2 = detail::water(cell, stage_state, sec).u;
             const auto lat2 = detail::resolve_lateral(cell, u2, a_avail2, q_lat2, dt);
@@ -1057,12 +1214,15 @@ __global__ void rk_finish_kernel(const Cell<T>* __restrict__ cells,
                                            : (delta_a_face2 + lat2.delta_area);
             euler_area = lat2.clamped_to_dry ? T(0) : (stage_state.area + delta_a2);
             dq2 += lat2.delta_discharge;
-            const SourceSpan span = source_spans[cell_index];
-            const Index vol_idx = options.boundaries + span.volume_slot;
-            Volume<T> vol = volumes[vol_idx];
-            accumulate_val<T, UseKahan>(T(0.5) * lat2.volume, vol.net, vol.net_error);
-            accumulate_val<T, UseKahan>(T(0.5) * abs_scalar(lat2.volume), vol.gross, vol.gross_error);
-            volumes[vol_idx] = vol;
+            if (has_src) {
+                const SourceSpan span = source_spans[cell_index];
+                const Index vol_idx = options.boundaries + span.volume_slot;
+                Volume<T> vol = volumes[vol_idx];
+                const T ext_vol2 = lat2.volume - dt * q_st2;
+                accumulate_val<T, UseKahan>(T(0.5) * ext_vol2, vol.net, vol.net_error);
+                accumulate_val<T, UseKahan>(T(0.5) * abs_scalar(ext_vol2), vol.gross, vol.gross_error);
+                volumes[vol_idx] = vol;
+            }
         }
         if (!(euler_area >= T(0) && finite_scalar(euler_area) && finite_scalar(dq2))) {
             atomicOr(&ctrl->errors, err_invalid_rk_stage);
@@ -1323,7 +1483,15 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         times.size() > std::numeric_limits<Index>::max() / input.gauges.size()) {
         throw std::invalid_argument("too many CUDA hydrograph samples");
     }
+    if (!input.storage_cells.empty() &&
+        times.size() > std::numeric_limits<Index>::max() / input.storage_cells.size()) {
+        throw std::invalid_argument("too many CUDA storage samples");
+    }
     const std::size_t sample_count = times.size() * input.gauges.size();
+    const std::size_t storage_cell_count = input.storage_cells.size();
+    const std::size_t storage_link_count = input.storage_links.size();
+    const bool has_storage = storage_cell_count > 0;
+    const std::size_t storage_sample_count = times.size() * storage_cell_count;
     const Index interval_count = as_index(times.size() - 1);
 
     std::vector<Index> source_bits((input.cells.size() + 31) / 32, 0);
@@ -1345,7 +1513,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
             }
         }
     }
-    const std::size_t volume_count = input.boundaries.size() + active_source_cells;
+    const std::size_t volume_count = input.boundaries.size() + active_source_cells + storage_cell_count;
 
     // Arena slice offsets: [0 .. upload_bytes) are mirrored in pinned host memory
     // so all input arrays upload in a single coalesced PCIe DMA transaction.
@@ -1380,6 +1548,12 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         ? reserve_slice(input.section_tables.size(), sizeof(SectionTableHeader<T>)) : 0;
     const std::size_t off_section_bins = (HasTables && !input.section_bins.empty())
         ? reserve_slice(input.section_bins.size(), sizeof(SectionBin<T>)) : 0;
+    const std::size_t off_storage_cells = has_storage
+        ? reserve_slice(storage_cell_count, sizeof(StorageCell<T>)) : 0;
+    const std::size_t off_storage_links = (has_storage && storage_link_count > 0)
+        ? reserve_slice(storage_link_count, sizeof(StorageLink<T>)) : 0;
+    const std::size_t off_storage_vol = has_storage
+        ? reserve_slice(storage_cell_count, sizeof(T)) : 0;
     const std::size_t upload_bytes = cursor;
 
     const std::size_t off_state_b = reserve_slice(input.cells.size(), sizeof(State<T>));
@@ -1388,6 +1562,16 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const std::size_t off_samples = reserve_slice(sample_count, sizeof(DeviceSample<T>));
     const std::size_t off_rk_stage = second_order ? reserve_slice(input.cells.size(), sizeof(State<T>)) : 0;
     const std::size_t off_rk_carry = second_order ? reserve_slice(input.cells.size(), sizeof(RKCarry<T>)) : 0;
+    const std::size_t off_storage_mid = has_storage
+        ? reserve_slice(storage_cell_count, sizeof(T)) : 0;
+    const std::size_t off_storage_q0 = has_storage
+        ? reserve_slice(storage_cell_count, sizeof(T)) : 0;
+    const std::size_t off_storage_q1 = has_storage
+        ? reserve_slice(storage_cell_count, sizeof(T)) : 0;
+    const std::size_t off_storage_lat = has_storage
+        ? reserve_slice(input.cells.size(), sizeof(T)) : 0;
+    const std::size_t off_storage_samples = has_storage
+        ? reserve_slice(storage_sample_count, sizeof(DeviceStorageSample<T>)) : 0;
     const auto off_record = options.trace ? reserve_slice(Trajectory::window,sizeof(ControlBlock<T>)) : 0;
     const std::size_t total_device_bytes = cursor;
 
@@ -1403,6 +1587,10 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const std::size_t h_off_final_rb = reserve_host(input.cells.size(), sizeof(State<T>));
     const std::size_t h_off_err_rb = reserve_host(UseKahan ? input.cells.size() : 1, sizeof(T));
     const std::size_t h_off_vol_rb = reserve_host(volume_count, sizeof(Volume<T>));
+    const std::size_t h_off_storage_samples_rb = has_storage
+        ? reserve_host(storage_sample_count, sizeof(DeviceStorageSample<T>)) : 0;
+    const std::size_t h_off_storage_final_rb = has_storage
+        ? reserve_host(storage_cell_count, sizeof(T)) : 0;
     auto* trace = options.trace;
     const auto log_offset = trace ? reserve_host(Trajectory::window,sizeof(ControlBlock<T>)) : 0;
     const std::size_t total_pinned_bytes = h_cursor;
@@ -1549,6 +1737,41 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         }
     }
 
+    StorageCell<T>* h_storage_cells = has_storage
+        ? static_cast<StorageCell<T>*>(h_ptr(off_storage_cells)) : nullptr;
+    if (has_storage) {
+        auto* h_storage_vol = static_cast<T*>(h_ptr(off_storage_vol));
+        for (std::size_t i = 0; i < storage_cell_count; ++i) {
+            const auto& sc = input.storage_cells[i];
+            const T v0 = as_scalar<T>(sc.initial_volume);
+            h_storage_cells[i] = {sc.first_sample, sc.sample_count, v0, as_scalar<T>(sc.rainfall)};
+            h_storage_vol[i] = v0;
+            if constexpr (sizeof(T) == 4) {
+                for (Index j = 1; j < sc.sample_count; ++j) {
+                    const Index idx = sc.first_sample + j;
+                    if (!(h_bsamples[idx].time > h_bsamples[idx - 1].time) ||
+                        !(h_bsamples[idx].value > h_bsamples[idx - 1].value)) {
+                        throw std::invalid_argument(
+                            "storage cell elevation or volume knots are indistinguishable in CUDA precision");
+                    }
+                }
+            }
+        }
+        if (storage_link_count > 0) {
+            auto* h_storage_links = static_cast<StorageLink<T>*>(h_ptr(off_storage_links));
+            for (std::size_t i = 0; i < storage_link_count; ++i) {
+                const auto& sl = input.storage_links[i];
+                h_storage_links[i] = {
+                    sl.mode, sl.law, sl.source_idx, sl.target_idx, sl.src_deg, sl.tgt_deg,
+                    as_scalar<T>(sl.crest),
+                    sl.law == storage_law_breach ? as_scalar<T>(sl.width) : positive_scalar<T>(sl.width),
+                    positive_scalar<T>(sl.discharge_coeff),
+                    as_scalar<T>(sl.aux0), as_scalar<T>(sl.aux1),
+                    as_scalar<T>(sl.aux2), as_scalar<T>(sl.aux3)};
+            }
+        }
+    }
+
     const T cfl = positive_scalar<T>(options.cfl);
     *static_cast<DeviceOptions<T>*>(h_ptr(off_options)) = {
         second_order ? std::min(cfl, T(second_order_cfl(input))) : cfl,
@@ -1561,7 +1784,9 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         update_groups,
         as_index(input.sources.size()),
         as_index(input.structures.size()),
-        HasTables ? as_index(input.section_tables.size()) : 0u};
+        HasTables ? as_index(input.section_tables.size()) : 0u,
+        as_index(storage_cell_count),
+        as_index(storage_link_count)};
     *static_cast<ControlBlock<T>*>(h_ptr(off_ctrl)) = {};
 
     auto* h_ctrl_rb = static_cast<ControlBlock<T>*>(h_ptr(h_off_ctrl_rb));
@@ -1593,6 +1818,19 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         ? static_cast<const SectionTableHeader<T>*>(d_ptr(off_section_tables)) : nullptr;
     auto* d_section_bins = (HasTables && !input.section_bins.empty())
         ? static_cast<const SectionBin<T>*>(d_ptr(off_section_bins)) : nullptr;
+    auto* d_storage_cells = has_storage
+        ? static_cast<const StorageCell<T>*>(d_ptr(off_storage_cells)) : nullptr;
+    auto* d_storage_links = (has_storage && storage_link_count > 0)
+        ? static_cast<const StorageLink<T>*>(d_ptr(off_storage_links)) : nullptr;
+    auto* d_storage_vol = has_storage ? static_cast<T*>(d_ptr(off_storage_vol)) : nullptr;
+    auto* d_storage_mid = has_storage ? static_cast<T*>(d_ptr(off_storage_mid)) : nullptr;
+    auto* d_storage_q0 = has_storage ? static_cast<T*>(d_ptr(off_storage_q0)) : nullptr;
+    auto* d_storage_q1 = has_storage ? static_cast<T*>(d_ptr(off_storage_q1)) : nullptr;
+    auto* d_storage_lat = has_storage ? static_cast<T*>(d_ptr(off_storage_lat)) : nullptr;
+    auto* d_storage_samples = has_storage
+        ? static_cast<DeviceStorageSample<T>*>(d_ptr(off_storage_samples)) : nullptr;
+    auto* d_storage_vol_acc = has_storage
+        ? (d_volumes + input.boundaries.size() + active_source_cells) : nullptr;
     auto* d_fluxes = static_cast<PortFlux<T>*>(d_ptr(off_fluxes));
     auto* d_partials = static_cast<T*>(d_ptr(off_partials));
     auto* d_samples = static_cast<DeviceSample<T>*>(d_ptr(off_samples));
@@ -1601,6 +1839,9 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
 
     // Single coalesced PCIe DMA upload of all input tables
     VENANT_CUDA_CHECK(cudaMemcpyAsync(d_base, h_base, upload_bytes, cudaMemcpyHostToDevice, stream));
+    if (has_storage && !input.cells.empty()) {
+        VENANT_CUDA_CHECK(cudaMemsetAsync(d_storage_lat, 0, input.cells.size() * sizeof(T), stream));
+    }
     double total_gpu_ms = 0.0;
     VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_start(), stream));
 
@@ -1644,20 +1885,36 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                         in_state, d_fluxes, d_options, d_ctrl, d_volumes, 0u,
                         d_cell_sections, d_section_tables, d_section_bins);
                 }
+                if (has_storage) {
+                    storage_step_kernel<T, UseKahan, HasTables><<<1, 1, 0, stream>>>(
+                        d_cells, in_state, d_storage_cells, d_storage_links, d_bsamples,
+                        d_storage_vol, d_storage_mid, d_storage_q0, d_storage_q1,
+                        d_storage_lat, d_storage_samples, d_options, d_ctrl,
+                        d_storage_vol_acc, 1u, 0u,
+                        d_cell_sections, d_section_tables, d_section_bins);
+                }
                 rk_predict_kernel<T, UseKahan, UseWarpShuffle, HasTables><<<update_groups, block_width, 0, stream>>>(
                     d_cells, d_links, in_state, d_rk_stage, d_fluxes, d_options, d_ctrl,
                     in_err, d_rk_carry, d_source_bits, d_source_spans, d_sources, d_bsamples, d_volumes,
-                    d_cell_sections, d_section_tables, d_section_bins);
+                    d_storage_lat, d_cell_sections, d_section_tables, d_section_bins);
                 if (endpoint_groups != 0) {
                     rk_series_endpoints_kernel<T, UseKahan, HasTables><<<endpoint_groups, block_width, 0, stream>>>(
                         d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions, d_structures,
                         d_rk_stage, d_fluxes, d_options, d_ctrl, d_volumes, 1u,
                         d_cell_sections, d_section_tables, d_section_bins);
                 }
+                if (has_storage) {
+                    storage_step_kernel<T, UseKahan, HasTables><<<1, 1, 0, stream>>>(
+                        d_cells, d_rk_stage, d_storage_cells, d_storage_links, d_bsamples,
+                        d_storage_vol, d_storage_mid, d_storage_q0, d_storage_q1,
+                        d_storage_lat, d_storage_samples, d_options, d_ctrl,
+                        d_storage_vol_acc, 1u, 1u,
+                        d_cell_sections, d_section_tables, d_section_bins);
+                }
                 rk_finish_kernel<T, UseKahan, UseWarpShuffle, HasTables><<<update_groups, block_width, 0, stream>>>(
                     d_cells, d_links, in_state, d_rk_stage, out_state, d_fluxes, d_options, d_ctrl,
                     in_err, out_err, d_rk_carry, d_partials, d_source_bits, d_source_spans,
-                    d_sources, d_bsamples, d_volumes,
+                    d_sources, d_bsamples, d_volumes, d_storage_lat,
                     d_cell_sections, d_section_tables, d_section_bins);
                 if (sample_groups != 0) {
                     rk_samples_kernel<T, HasTables><<<sample_groups, block_width, 0, stream>>>(
@@ -1671,11 +1928,19 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                         in_state, d_fluxes, d_options, d_ctrl, d_volumes,
                         d_cell_sections, d_section_tables, d_section_bins);
                 }
+                if (has_storage) {
+                    storage_step_kernel<T, UseKahan, HasTables><<<1, 1, 0, stream>>>(
+                        d_cells, in_state, d_storage_cells, d_storage_links, d_bsamples,
+                        d_storage_vol, d_storage_mid, d_storage_q0, d_storage_q1,
+                        d_storage_lat, d_storage_samples, d_options, d_ctrl,
+                        d_storage_vol_acc, 0u, 0u,
+                        d_cell_sections, d_section_tables, d_section_bins);
+                }
                 update_cells_kernel<T, UseKahan, UseWarpShuffle, HasTables><<<update_groups, block_width, 0, stream>>>(
                     d_cells, d_links, in_state, out_state, in_err, out_err, d_fluxes,
                     d_options, d_ctrl, d_partials, d_gauges, d_samples,
                     d_source_bits, d_source_spans, d_sources, d_bsamples, d_volumes,
-                    d_cell_sections, d_section_tables, d_section_bins);
+                    d_storage_lat, d_cell_sections, d_section_tables, d_section_bins);
             }
         }
         if (trace) {
@@ -1729,6 +1994,14 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                 VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
                 trace->errors.emplace_back(err.begin(),err.end());
             }
+        }
+        if (trace && has_storage) {
+            std::vector<T> svol(storage_cell_count);
+            VENANT_CUDA_CHECK(cudaMemcpyAsync(svol.data(), d_storage_vol,
+                                             storage_cell_count * sizeof(T),
+                                             cudaMemcpyDeviceToHost, stream));
+            VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            trace->storage_checkpoints.emplace_back(svol.begin(), svol.end());
         }
         if (use_graph) {
             if (graph_handles[parity].exec == nullptr) {
@@ -1796,6 +2069,10 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     auto* h_final_rb = static_cast<State<T>*>(h_ptr(h_off_final_rb));
     auto* h_err_rb = static_cast<T*>(h_ptr(h_off_err_rb));
     auto* h_vol_rb = static_cast<Volume<T>*>(h_ptr(h_off_vol_rb));
+    auto* h_storage_samples_rb = has_storage
+        ? static_cast<DeviceStorageSample<T>*>(h_ptr(h_off_storage_samples_rb)) : nullptr;
+    auto* h_storage_final_rb = has_storage
+        ? static_cast<T*>(h_ptr(h_off_storage_final_rb)) : nullptr;
 
     if (sample_count > 0) {
         VENANT_CUDA_CHECK(cudaMemcpyAsync(h_samples_rb, d_samples,
@@ -1815,6 +2092,18 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     if (volume_count > 0) {
         VENANT_CUDA_CHECK(cudaMemcpyAsync(h_vol_rb, d_volumes,
                                          volume_count * sizeof(Volume<T>),
+                                         cudaMemcpyDeviceToHost, stream));
+    }
+    if (has_storage) {
+        if (storage_sample_count > storage_cell_count) {
+            VENANT_CUDA_CHECK(cudaMemcpyAsync(
+                h_storage_samples_rb + storage_cell_count,
+                d_storage_samples + storage_cell_count,
+                (storage_sample_count - storage_cell_count) * sizeof(DeviceStorageSample<T>),
+                cudaMemcpyDeviceToHost, stream));
+        }
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(h_storage_final_rb, d_storage_vol,
+                                         storage_cell_count * sizeof(T),
                                          cudaMemcpyDeviceToHost, stream));
     }
     VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1864,6 +2153,35 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         } else {
             const double area_val = std::max(0.0, static_cast<double>(h_final_rb[i].area));
             result.final.push_back({area_val, static_cast<double>(h_final_rb[i].discharge)});
+        }
+    }
+
+    if (has_storage) {
+        result.storage_samples.reserve(storage_sample_count);
+        for (std::size_t s = 0; s < storage_cell_count; ++s) {
+            const auto& sc = h_storage_cells[s];
+            const auto sh = storage_stage_and_area(sc.first_sample, sc.sample_count, sc.initial_volume, h_bsamples);
+            if (!std::isfinite(sh.stage) || !std::isfinite(sc.initial_volume)) {
+                throw std::runtime_error("CUDA solver generated a nonfinite storage sample");
+            }
+            result.storage_samples.push_back({static_cast<double>(sh.stage),
+                                              static_cast<double>(sc.initial_volume)});
+        }
+        for (std::size_t i = storage_cell_count; i < storage_sample_count; ++i) {
+            const DeviceStorageSample<T> sample = h_storage_samples_rb[i];
+            if (!std::isfinite(sample.stage) || !std::isfinite(sample.volume)) {
+                throw std::runtime_error("CUDA solver generated a nonfinite storage sample");
+            }
+            result.storage_samples.push_back({static_cast<double>(sample.stage),
+                                              static_cast<double>(sample.volume)});
+        }
+        result.storage_final.reserve(storage_cell_count);
+        for (std::size_t s = 0; s < storage_cell_count; ++s) {
+            const T vol = h_storage_final_rb[s];
+            if (!std::isfinite(vol)) {
+                throw std::runtime_error("CUDA solver generated a nonfinite storage volume");
+            }
+            result.storage_final.push_back(std::max(0.0, static_cast<double>(vol)));
         }
     }
 
@@ -1991,6 +2309,8 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
     split(input.boundaries, second.boundaries);
     split(input.sources, second.sources);
     split(input.gauges, second.gauges);
+    const auto first_storage_cells = split(input.storage_cells, second.storage_cells);
+    split(input.storage_links, second.storage_links);
     if (!input.cell_sections.empty()) {
         split(input.cell_sections, second.cell_sections);
     }
@@ -2018,6 +2338,13 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
     for (auto& src : second.sources) {
         src.cell -= cells;
         if (src.sample_count) src.first_sample -= samples;
+    }
+    for (auto& sc : second.storage_cells) {
+        if (sc.sample_count) sc.first_sample -= samples;
+    }
+    for (auto& sl : second.storage_links) {
+        sl.source_idx -= (sl.mode == storage_link_river) ? cells : first_storage_cells;
+        sl.target_idx -= first_storage_cells;
     }
     // Revalidate the cut before uploading. A graph edge across the split
     // would otherwise turn into an out-of-range device pointer.
@@ -2052,6 +2379,21 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
         both.samples.insert(both.samples.end(), a.samples.begin() + t * na, a.samples.begin() + (t + 1) * na);
         both.samples.insert(both.samples.end(), b.samples.begin() + t * nb, b.samples.begin() + (t + 1) * nb);
     }
+    both.storage_final = std::move(a.storage_final);
+    both.storage_final.insert(both.storage_final.end(), b.storage_final.begin(), b.storage_final.end());
+    both.storage_samples.reserve(a.storage_samples.size() + b.storage_samples.size());
+    const auto sa = input.storage_cells.size(), sb = second.storage_cells.size();
+    if (sa > 0 || sb > 0) {
+        const auto n_times = sa > 0 ? (a.storage_samples.size() / sa) : (b.storage_samples.size() / sb);
+        for (std::size_t t = 0; t < n_times; ++t) {
+            both.storage_samples.insert(both.storage_samples.end(),
+                                        a.storage_samples.begin() + t * sa,
+                                        a.storage_samples.begin() + (t + 1) * sa);
+            both.storage_samples.insert(both.storage_samples.end(),
+                                        b.storage_samples.begin() + t * sb,
+                                        b.storage_samples.begin() + (t + 1) * sb);
+        }
+    }
     return both;
 }
 
@@ -2077,6 +2419,24 @@ __global__ void va_rtc_kernel(reverse::Grid<T> w) {
     reverse::apply_rtc_sensors(w, i);
 }
 
+template<class T>
+__global__ void va_storage_fwd_kernel(reverse::Grid<T> w) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    reverse::storage_forward(w, i);
+}
+
+template<class T>
+__global__ void va_storage_obs_kernel(reverse::Grid<T> w) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    reverse::inject_storage(w, i);
+}
+
+template<class T>
+__global__ void va_storage_bar_kernel(reverse::Grid<T> w) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    reverse::transpose_storage(w, i);
+}
+
 template<class T, reverse::Pass pass>
 __global__ void __launch_bounds__(reverse::group) transpose_kernel(reverse::Grid<T> w) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2093,8 +2453,9 @@ __global__ void __launch_bounds__(reverse::group) transpose_kernel(reverse::Grid
 }
 
 template<class T>
-void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge) {
-    reverse::Record<T> r(tr,g,stage,discharge);
+void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge,
+                   const double* storage_stage, const double* storage_volume) {
+    reverse::Record<T> r(tr, g, stage, discharge, storage_stage, storage_volume);
     std::size_t offset = 0;
     auto reserve = [&](std::size_t count, std::size_t size) {
         const std::size_t begin = offset;
@@ -2112,6 +2473,14 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     const auto ss = reserve(r.structs.size(),sizeof(reverse::StructNode<T>));
     const auto sts = reserve(r.section_tables.size(),sizeof(SectionTableHeader<T>));
     const auto sbs = reserve(r.section_bins.size(),sizeof(SectionBin<T>));
+    const bool has_storage = r.p.storage_count > 0;
+    const auto sns = has_storage ? reserve(r.storage_nodes.size(), sizeof(reverse::StorageNode<T>)) : 0;
+    const auto sfs = has_storage
+        ? reserve(r.storage_nodes.size() * (Trajectory::window + 1), sizeof(reverse::StorageFrame<T>)) : 0;
+    const auto sls = (has_storage && !r.storage_links.empty())
+        ? reserve(r.storage_links.size(), sizeof(reverse::StorageLinkNode<T>)) : 0;
+    const auto sobs = (has_storage && !r.storage_obs.empty())
+        ? reserve(r.storage_obs.size(), sizeof(reverse::StorageObs<T>)) : 0;
     struct ScopedCudaDevice {
         int prev = -1;
         bool switched = false;
@@ -2143,7 +2512,13 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
                        reinterpret_cast<const BoundarySample<T>*>(base+rs),
                        reinterpret_cast<reverse::StructNode<T>*>(base+ss),
                        r.section_tables.empty() ? nullptr : reinterpret_cast<const SectionTableHeader<T>*>(base+sts),
-                       r.section_bins.empty() ? nullptr : reinterpret_cast<const SectionBin<T>*>(base+sbs)};
+                       r.section_bins.empty() ? nullptr : reinterpret_cast<const SectionBin<T>*>(base+sbs),
+                       has_storage ? reinterpret_cast<reverse::StorageNode<T>*>(base+sns) : nullptr,
+                       has_storage ? reinterpret_cast<reverse::StorageFrame<T>*>(base+sfs) : nullptr,
+                       (has_storage && !r.storage_links.empty())
+                           ? reinterpret_cast<reverse::StorageLinkNode<T>*>(base+sls) : nullptr,
+                       (has_storage && !r.storage_obs.empty())
+                           ? reinterpret_cast<const reverse::StorageObs<T>*>(base+sobs) : nullptr};
     auto upload = [&](std::size_t start,const auto& values) {
         if (!values.empty())
             VENANT_CUDA_CHECK(cudaMemcpyAsync(base+start,values.data(),values.size()*sizeof(values[0]),
@@ -2159,6 +2534,11 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     upload(ss,r.structs);
     upload(sts,r.section_tables);
     upload(sbs,r.section_bins);
+    if (has_storage) {
+        upload(sns, r.storage_nodes);
+        upload(sls, r.storage_links);
+        upload(sobs, r.storage_obs);
+    }
     r.execute([&](const Trajectory::Snapshot* checkpoint) {
         if (checkpoint) {
             const auto* src = static_cast<const unsigned char*>(checkpoint->page.get())+checkpoint->offset;
@@ -2166,6 +2546,9 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
                 w.frames,reinterpret_cast<const State<T>*>(src),r.p.n,tr.compensated);
         } else {
             upload(fs,r.initial);
+        }
+        if (has_storage) {
+            upload(sfs, r.storage_initial);
         }
     }, [&](reverse::Pass pass, Index count) {
         w.p = r.p;
@@ -2183,11 +2566,20 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
                 va_rtc_kernel<T><<<1, 1, 0, stream>>>(w);
                 break;
             VA_LAUNCH(clock_bar);
+            case reverse::storage_fwd:
+                va_storage_fwd_kernel<T><<<1, 1, 0, stream>>>(w);
+                break;
+            case reverse::storage_obs:
+                va_storage_obs_kernel<T><<<1, 1, 0, stream>>>(w);
+                break;
+            case reverse::storage_bar:
+                va_storage_bar_kernel<T><<<1, 1, 0, stream>>>(w);
+                break;
         }
 #undef VA_LAUNCH
     }, [&](bool paged) {
         VENANT_CUDA_CHECK(cudaGetLastError());
-        if (paged) VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (paged || has_storage) VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
     });
     VENANT_CUDA_CHECK(cudaMemcpyAsync(r.nodes.data(),w.nodes,r.nodes.size()*sizeof(r.nodes[0]),
                                      cudaMemcpyDeviceToHost,stream));
@@ -2197,14 +2589,25 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     if (!r.structs.empty())
         VENANT_CUDA_CHECK(cudaMemcpyAsync(r.structs.data(),w.structs,r.structs.size()*sizeof(r.structs[0]),
                                          cudaMemcpyDeviceToHost,stream));
+    if (!r.storage_nodes.empty())
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(r.storage_nodes.data(), w.snodes,
+                                         r.storage_nodes.size() * sizeof(r.storage_nodes[0]),
+                                         cudaMemcpyDeviceToHost, stream));
+    if (!r.storage_links.empty())
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(r.storage_links.data(), w.slinks,
+                                         r.storage_links.size() * sizeof(r.storage_links[0]),
+                                         cudaMemcpyDeviceToHost, stream));
     VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
     r.collect(g);
 }
 } // namespace
 
-void reverse_cuda(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge) {
-    if (tr.backend == Trajectory::Backend::cuda64) cuda_pullback<double>(tr,g,stage,discharge);
-    else cuda_pullback<float>(tr,g,stage,discharge);
+void reverse_cuda(const Trajectory& tr, Adjoint& g, const double* stage, const double* discharge,
+                  const double* storage_stage, const double* storage_volume) {
+    if (tr.backend == Trajectory::Backend::cuda64)
+        cuda_pullback<double>(tr, g, stage, discharge, storage_stage, storage_volume);
+    else
+        cuda_pullback<float>(tr, g, stage, discharge, storage_stage, storage_volume);
 }
 
 } // namespace venant
