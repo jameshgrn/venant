@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import pickle
 import sys
@@ -647,17 +648,29 @@ def main() -> None:
         "--cache",
         type=Path,
         default=Path(
-            "/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01/scratch/shear_11rivers.pkl"
+            os.environ.get(
+                "VENANT_SHEAR_CACHE_PKL",
+                str(REPO_ROOT / "bench-results/multi_river_m2/shear_11rivers.pkl"),
+            )
         ),
     )
     parser.add_argument(
         "--miss-json",
         type=Path,
         default=Path(
-            "/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01/scratch/swot_m2_compact.json"
+            os.environ.get(
+                "VENANT_MISSISSIPPI_SWOT_M2_JSON",
+                str(REPO_ROOT / "bench-results/mississippi_900km/swot_m2_compact.json"),
+            )
         ),
     )
     args = parser.parse_args()
+
+    if not args.miss_json.exists():
+        raise FileNotFoundError(
+            f"Mississippi SWOT M2 compact JSON not found: {args.miss_json}. "
+            "Pass --miss-json or set VENANT_MISSISSIPPI_SWOT_M2_JSON."
+        )
 
     if args.cache.exists():
         rivers = pickle.loads(args.cache.read_bytes())

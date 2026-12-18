@@ -53,7 +53,7 @@ The convergence check used the active Metal comparisons during that interruption
 | 19 | Share one halo per RK threadgroup | -3.537 | reverted |
 | 20 | Reduce the CFL maximum within one SIMD group | -3.008 | reverted |
 
-River job 9574 restored dual-platform verification. A broader check then exposed a legacy CLI expectation. The last commit aligned the bundle schema and CLI test with supercritical warning behavior. Both platforms were measured again. [Job 9575 manifest](/Users/jakegearon/projects/venant/bench-results/river_hillclimb/venant-hc-20261216T002312Z-8b922f7c7c/CODE_MANIFEST.json) records a clean final commit with two L40S devices confirmed in the CUDA receipt. The evaluator counted 1,493 AVX-512 ZMM references. The River output checksums passed.
+River job 9574 restored dual-platform verification. A broader check then exposed a legacy CLI expectation. The last commit aligned the bundle schema and CLI test with supercritical warning behavior. Both platforms were measured again. [Job 9575 manifest](bench-results/river_hillclimb/venant-hc-20261216T002312Z-8b922f7c7c/CODE_MANIFEST.json) records a clean final commit with two L40S devices confirmed in the CUDA receipt. The evaluator counted 1,493 AVX-512 ZMM references. The River output checksums passed.
 
 All 36 iteration receipt hashes matched the ledger. Six local CTests, 100 selected Python tests, and three optional bridge tests passed. Ruff and ty passed locally. The full River evaluator ran CPU and CUDA CTests and its selected Python checks. The 32-byte FP32 and 64-byte FP64 cell layouts, locked harness files and paper tree were verified. No push or pull request was made.
 
@@ -67,46 +67,46 @@ The inventory covers changes since `hillclimb-v0`. The two receipts and this sum
 ### Modified
 
 ```text
-/Users/jakegearon/projects/venant/CMakeLists.txt
-/Users/jakegearon/projects/venant/README.md
-/Users/jakegearon/projects/venant/benchmarks/hillclimb/ledger.jsonl
-/Users/jakegearon/projects/venant/include/venant/c_api.h
-/Users/jakegearon/projects/venant/include/venant/model.hpp
-/Users/jakegearon/projects/venant/include/venant/muscl.hpp
-/Users/jakegearon/projects/venant/include/venant/physics.hpp
-/Users/jakegearon/projects/venant/python/venant/__init__.py
-/Users/jakegearon/projects/venant/python/venant/_bundle.py
-/Users/jakegearon/projects/venant/python/venant/_core.py
-/Users/jakegearon/projects/venant/python/venant/_diagnostics.py
-/Users/jakegearon/projects/venant/python/venant/_ensemble.py
-/Users/jakegearon/projects/venant/python/venant/_hydraulics.py
-/Users/jakegearon/projects/venant/src/c_api.cpp
-/Users/jakegearon/projects/venant/src/cpu.cpp
-/Users/jakegearon/projects/venant/src/cuda.cu
-/Users/jakegearon/projects/venant/src/metal.mm
-/Users/jakegearon/projects/venant/src/model.cpp
-/Users/jakegearon/projects/venant/src/solver.metal
-/Users/jakegearon/projects/venant/tests/test_cli_and_mcp.py
-/Users/jakegearon/projects/venant/tests/test_diagnostics.py
-/Users/jakegearon/projects/venant/tests/test_ensemble.py
-/Users/jakegearon/projects/venant/tests/test_hydraulics.py
-/Users/jakegearon/projects/venant/tests/test_python_api.py
-/Users/jakegearon/projects/venant/tests/verification.cpp
+CMakeLists.txt
+README.md
+benchmarks/hillclimb/ledger.jsonl
+include/venant/c_api.h
+include/venant/model.hpp
+include/venant/muscl.hpp
+include/venant/physics.hpp
+python/venant/__init__.py
+python/venant/_bundle.py
+python/venant/_core.py
+python/venant/_diagnostics.py
+python/venant/_ensemble.py
+python/venant/_hydraulics.py
+src/c_api.cpp
+src/cpu.cpp
+src/cuda.cu
+src/metal.mm
+src/model.cpp
+src/solver.metal
+tests/test_cli_and_mcp.py
+tests/test_diagnostics.py
+tests/test_ensemble.py
+tests/test_hydraulics.py
+tests/test_python_api.py
+tests/verification.cpp
 ```
 
 ### Added
 
 ```text
-/Users/jakegearon/projects/venant/benchmarks/hillclimb/SUMMARY.md
-/Users/jakegearon/projects/venant/benchmarks/hillclimb/final_receipt_metal.json
-/Users/jakegearon/projects/venant/benchmarks/hillclimb/final_receipt_river_2xl40s.json
-/Users/jakegearon/projects/venant/include/venant/adjoint.hpp
-/Users/jakegearon/projects/venant/include/venant/device_pullback.hpp
-/Users/jakegearon/projects/venant/include/venant/device_record.hpp
-/Users/jakegearon/projects/venant/include/venant/tangent.hpp
-/Users/jakegearon/projects/venant/python/venant/_adjoint.py
-/Users/jakegearon/projects/venant/python/venant/autodiff.py
-/Users/jakegearon/projects/venant/src/adjoint.cpp
-/Users/jakegearon/projects/venant/tests/test_adjoint.py
-/Users/jakegearon/projects/venant/tests/test_autodiff.py
+benchmarks/hillclimb/SUMMARY.md
+benchmarks/hillclimb/final_receipt_metal.json
+benchmarks/hillclimb/final_receipt_river_2xl40s.json
+include/venant/adjoint.hpp
+include/venant/device_pullback.hpp
+include/venant/device_record.hpp
+include/venant/tangent.hpp
+python/venant/_adjoint.py
+python/venant/autodiff.py
+src/adjoint.cpp
+tests/test_adjoint.py
+tests/test_autodiff.py
 ```

@@ -31,7 +31,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VAL_JSON = REPO_ROOT / "bench-results/multi_river_m2/inputs/adcp_ehydro_validation.json"
 DEFAULT_EHYDRO_JSON = REPO_ROOT / "bench-results/multi_river_m2/inputs/ehydro_2025_multibeam_series.json"
 DEFAULT_COMPACT_JSON = Path(
-    "/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01/scratch/multi_river_12_compact.json"
+    os.environ.get(
+        "VENANT_MULTI_RIVER_COMPACT_JSON",
+        str(REPO_ROOT / "bench-results/multi_river_m2/multi_river_12_compact.json"),
+    )
 )
 DEFAULT_OUT_DIR = REPO_ROOT / "bench-results/multi_river_m2/figures"
 
@@ -391,6 +394,20 @@ def main() -> None:
     parser.add_argument("--compact-json", type=Path, default=DEFAULT_COMPACT_JSON)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     args = parser.parse_args()
+
+    for path, label, flag, env_var in (
+        (args.val_json, "ADCP validation JSON", "--val-json", None),
+        (args.ehydro_json, "eHydro multibeam series JSON", "--ehydro-json", None),
+        (
+            args.compact_json,
+            "Multi-river compact JSON",
+            "--compact-json",
+            "VENANT_MULTI_RIVER_COMPACT_JSON",
+        ),
+    ):
+        if not path.exists():
+            hint = f"Pass {flag} or set {env_var}." if env_var else f"Pass {flag}."
+            raise FileNotFoundError(f"{label} not found: {path}. {hint}")
 
     val_data = json.loads(args.val_json.read_text(encoding="utf-8"))
     eh_data = json.loads(args.ehydro_json.read_text(encoding="utf-8"))

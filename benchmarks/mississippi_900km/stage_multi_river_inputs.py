@@ -1,8 +1,9 @@
 """Stage surveyed bathymetry, SWORD multi-quantile widths, and Collection-D SWOT overpasses for 6 US coastal rivers.
 
 Extracts clean, EGM2008-aligned 1-km channel grids and 2023-2026 SWOT L2_HR_RiverSP super-observations
-from `/Users/jakegearon/projects/swot-backwater` and `/Volumes/KINGSTON` into local `.npz` bundles under
-`bench-results/multi_river_m2/inputs/` so all hydrodynamic solves and figures run inside the workspace.
+from external `swot-backwater` and SWOT `g2_nodes` archives (configured via CLI flags or environment
+variables) into local `.npz` bundles under `bench-results/multi_river_m2/inputs/` so all hydrodynamic
+solves and figures run inside the workspace.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -20,21 +22,21 @@ import pyproj
 import pyproj.network
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SWOT_BW = Path("/Users/jakegearon/projects/swot-backwater")
-WZ_DIR = SWOT_BW / "workshop/backwater_zone"
-MERGED_ISO = WZ_DIR / "merged_isolines"
-PROD_ISO = SWOT_BW / "data/derived/us_gauged/isolines"
-KINGSTON_G2 = Path(
-    "/Volumes/KINGSTON/mac_offload/projects/swot-backwater/data_cache_20261202"
-    "/backwater/g2-us-coastal-20261012-01/outputs/g2_nodes"
-)
-HOME_G2_EXP12 = Path.home() / ".backwater/g2-seaward-250m-up12-20261211-01/outputs/g2_nodes"
-ALABAMA_MOBILE_DIR = Path(
-    "/Users/jakegearon/.codex/visualizations/2026/11/04/01a1a6ee-898c-7450-ae21-d918aaf84128"
-    "/alabama_mobile_profile_shapes_20261206"
-)
 DEFAULT_OUT_DIR = REPO_ROOT / "bench-results/multi_river_m2/inputs"
 LOCAL_BED_DIR = DEFAULT_OUT_DIR / "bed_tables"
+
+
+def _optional_env_path(var: str) -> Path | None:
+    raw = os.environ.get(var, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def _require_external_path(path: Path | None, *, label: str, env_var: str, cli_flag: str) -> Path:
+    if path is None:
+        raise FileNotFoundError(f"{label} is not configured. Pass {cli_flag} or set environment variable {env_var}.")
+    if not path.exists():
+        raise FileNotFoundError(f"{label} not found at {path}. Check {cli_flag} or environment variable {env_var}.")
+    return path
 
 
 @dataclass(frozen=True)
@@ -248,7 +250,16 @@ def stage_single_river(
     ghg_df: pd.DataFrame,
     geoid: LocalGeoidConverter,
     out_dir: Path,
+    *,
+    swot_bw_dir: Path,
+    g2_nodes_dir: Path | None = None,
+    g2_alt_dir: Path | None = None,
+    alabama_mobile_dir: Path | None = None,
 ) -> dict[str, Any]:
+    wz_dir = swot_bw_dir / "workshop/backwater_zone"
+    merged_iso = wz_dir / "merged_isolines"
+    prod_iso = swot_bw_dir / "data/derived/us_gauged/isolines"
+
     out_dir.mkdir(parents=True, exist_ok=True)
     out_npz = out_dir / f"{spec.slug}.npz"
     cached_swot: dict[str, np.ndarray] | None = None
@@ -269,8 +280,8 @@ def stage_single_river(
                 )
             }
 
-    m_dir = next(MERGED_ISO.glob(f"*_{spec.river_key}"))
-    p_dir = next(PROD_ISO.glob(f"*_{spec.river_key}"))
+    m_dir = next(merged_iso.glob(f"*_{spec.river_key}"))
+    p_dir = next(prod_iso.glob(f"*_{spec.river_key}"))
 
     iso = pd.read_parquet(m_dir / "isolines.parquet")
     meta = json.loads((m_dir / "meta.json").read_text())
@@ -284,12 +295,16 @@ def stage_single_river(
     local_thal = LOCAL_BED_DIR / f"{spec.bed_slug}_thalweg_line.csv"
     if local_thal.exists():
         thal_df = pd.read_csv(local_thal).sort_values("x_km")
-    elif spec.slug == "alabama" and (ALABAMA_MOBILE_DIR / "survey_bed_navd88.csv").exists():
-        sb = pd.read_csv(ALABAMA_MOBILE_DIR / "survey_bed_navd88.csv").sort_values("x_km")
+    elif (
+        spec.slug == "alabama"
+        and alabama_mobile_dir is not None
+        and (alabama_mobile_dir / "survey_bed_navd88.csv").exists()
+    ):
+        sb = pd.read_csv(alabama_mobile_dir / "survey_bed_navd88.csv").sort_values("x_km")
         thal_df = pd.DataFrame({"x_km": sb["x_km"], "thalweg_smooth_m": sb["bed_navd88_m"]})
     else:
-        thal_df = pd.read_csv(WZ_DIR / f"{spec.bed_slug}_thalweg_line.csv").sort_values("x_km")
-    bed_csv_p = WZ_DIR / f"{spec.bed_slug}_bed.csv"
+        thal_df = pd.read_csv(wz_dir / f"{spec.bed_slug}_thalweg_line.csv").sort_values("x_km")
+    bed_csv_p = wz_dir / f"{spec.bed_slug}_bed.csv"
     bed_df = pd.read_csv(bed_csv_p).sort_values("x_km") if bed_csv_p.exists() else thal_df
 
     # Pivot SWOT quantile isolines (P5, P10, P25, P50, P75, P90, P95)
@@ -401,29 +416,33 @@ def stage_single_river(
             }
         )
     else:
-        # Extract real Collection-D SWOT super-observations from KINGSTON or ~/.backwater g2_nodes
-        part_dir = KINGSTON_G2 / f"outlet_reach_id={spec.river_key}"
-        home_part = HOME_G2_EXP12 / f"river_key={spec.river_key}"
-        cand_dirs = []
-        if home_part.exists():
-            cand_dirs.append(home_part)
-        if part_dir.exists():
-            cand_dirs.append(part_dir)
-        if not cand_dirs:
-            king_back = KINGSTON_G2.parents[2]
-            extra_parts = [
-                p
-                for pat in (
-                    f"*/outputs/g2_nodes/outlet_reach_id={spec.river_key}",
-                    f"*/outputs/g2_nodes/river_key={spec.river_key}",
-                )
-                for p in sorted(king_back.glob(pat))
-                if not p.name.startswith("._")
-            ]
-            cand_dirs = extra_parts
+        # Extract real Collection-D SWOT super-observations from configured g2_nodes archives
+        cand_dirs: list[Path] = []
+        for root in (g2_alt_dir, g2_nodes_dir):
+            if root is None:
+                continue
+            for sub in (f"river_key={spec.river_key}", f"outlet_reach_id={spec.river_key}"):
+                part = root / sub
+                if part.exists():
+                    cand_dirs.append(part)
+        if not cand_dirs and g2_nodes_dir is not None and len(g2_nodes_dir.parents) > 2:
+            g2_parent = g2_nodes_dir.parents[2]
+            if g2_parent.exists():
+                cand_dirs = [
+                    p
+                    for pat in (
+                        f"*/outputs/g2_nodes/outlet_reach_id={spec.river_key}",
+                        f"*/outputs/g2_nodes/river_key={spec.river_key}",
+                    )
+                    for p in sorted(g2_parent.glob(pat))
+                    if not p.name.startswith("._")
+                ]
         pq_files = [str(pq) for cd in cand_dirs for pq in sorted(cd.glob("*.parquet")) if not pq.name.startswith("._")]
         if not pq_files:
-            raise FileNotFoundError(f"No KINGSTON g2_nodes parquet files found for {spec.slug} ({spec.river_key})")
+            raise FileNotFoundError(
+                f"No SWOT g2_nodes parquet files found for {spec.slug} ({spec.river_key}). "
+                "Pass --g2-nodes-dir (or --g2-alt-dir) or set VENANT_G2_NODES_DIR."
+            )
 
         con = duckdb.connect()
         con.register("xmap_df", nodes[["node_id", "x_km"]])
@@ -573,13 +592,57 @@ def stage_single_river(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument(
+        "--swot-backwater-dir",
+        type=Path,
+        default=_optional_env_path("SWOT_BACKWATER_DIR"),
+        help="Path to external swot-backwater dataset checkout (or set SWOT_BACKWATER_DIR).",
+    )
+    parser.add_argument(
+        "--g2-nodes-dir",
+        type=Path,
+        default=_optional_env_path("VENANT_G2_NODES_DIR"),
+        help="Path to Collection-D SWOT g2_nodes directory (or set VENANT_G2_NODES_DIR).",
+    )
+    parser.add_argument(
+        "--g2-alt-dir",
+        type=Path,
+        default=_optional_env_path("VENANT_G2_ALT_DIR"),
+        help="Optional secondary SWOT g2_nodes directory (or set VENANT_G2_ALT_DIR).",
+    )
+    parser.add_argument(
+        "--alabama-mobile-dir",
+        type=Path,
+        default=_optional_env_path("VENANT_ALABAMA_MOBILE_DIR"),
+        help="Optional directory containing Alabama survey_bed_navd88.csv (or set VENANT_ALABAMA_MOBILE_DIR).",
+    )
     args = parser.parse_args()
 
-    sw_widths = pd.read_parquet(WZ_DIR / "sword_node_widths.parquet")
-    ghg_df = pd.read_csv(WZ_DIR / "gauge_hydraulic_geometry.csv")
+    swot_bw_dir = _require_external_path(
+        args.swot_backwater_dir,
+        label="External swot-backwater directory",
+        env_var="SWOT_BACKWATER_DIR",
+        cli_flag="--swot-backwater-dir",
+    )
+    wz_dir = swot_bw_dir / "workshop/backwater_zone"
+    sw_widths = pd.read_parquet(wz_dir / "sword_node_widths.parquet")
+    ghg_df = pd.read_csv(wz_dir / "gauge_hydraulic_geometry.csv")
     geoid = LocalGeoidConverter()
 
-    manifest = [stage_single_river(spec, sw_widths, ghg_df, geoid, args.out_dir) for spec in RIVER_SPECS]
+    manifest = [
+        stage_single_river(
+            spec,
+            sw_widths,
+            ghg_df,
+            geoid,
+            args.out_dir,
+            swot_bw_dir=swot_bw_dir,
+            g2_nodes_dir=args.g2_nodes_dir,
+            g2_alt_dir=args.g2_alt_dir,
+            alabama_mobile_dir=args.alabama_mobile_dir,
+        )
+        for spec in RIVER_SPECS
+    ]
     (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     print(f"Saved {len(manifest)}-river staged inputs to {args.out_dir}")
 
