@@ -1,18 +1,54 @@
 [build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "venant"
-version = "0.3.0"
+version = "0.4.0b1"
 description = "Apple-silicon Metal, NVIDIA CUDA, and multicore CPU 1D/quasi-2D Saint-Venant river network solver and discrete adjoint engine"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
+authors = [
+    { name = "James H. Gearon", email = "james.gearon@unc.edu" },
+]
+keywords = [
+    "hydraulics",
+    "hydrology",
+    "saint-venant",
+    "shallow-water",
+    "river-network",
+    "gpu",
+    "cuda",
+    "metal",
+    "adjoint",
+    "differentiable-physics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Hydrology",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 dependencies = [
     "numpy",
     "scipy",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jameshgrn/venant"
+Repository = "https://github.com/jameshgrn/venant"
+Issues = "https://github.com/jameshgrn/venant/issues"
+Changelog = "https://github.com/jameshgrn/venant/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 tabular = [
@@ -51,8 +87,31 @@ dev = [
     "ty",
 ]
 
-[tool.setuptools.packages.find]
-where = ["python"]
+[tool.scikit-build]
+cmake.version = ">=3.20"
+cmake.build-type = "Release"
+cmake.args = [
+    "-DVENANT_BUILD_TOOLS=OFF",
+    "-DVENANT_NATIVE_ARCH=OFF",
+]
+wheel.packages = ["python/venant"]
+wheel.py-api = "py3"
+sdist.include = [
+    "CMakeLists.txt",
+    "LICENSE",
+    "README.md",
+    "include/**",
+    "python/**",
+    "src/**",
+]
+sdist.exclude = [
+    "bench-results/**",
+    "benchmarks/**",
+    "build*/**",
+    "notes/**",
+    "paper/**",
+    "tests/**",
+]
 
 [tool.ruff]
 line-length = 120

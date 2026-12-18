@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -38,6 +39,12 @@ from benchmarks.mississippi_900km.model import MAINSTEM_GAUGES, rbf_weights  # n
 
 DEFAULT_IN_DIR = REPO_ROOT / "bench-results/multi_river_m2/inputs"
 DEFAULT_OUT_DIR = REPO_ROOT / "bench-results/multi_river_m2/figures"
+DEFAULT_MISS_JSON = Path(
+    os.environ.get(
+        "VENANT_MISSISSIPPI_SWOT_M2_JSON",
+        str(REPO_ROOT / "bench-results/mississippi_900km/swot_m2_compact.json"),
+    )
+)
 MISS_INPUTS_NPZ = REPO_ROOT / "bench-results/mississippi_900km/inputs/mississippi_900km_inputs.npz"
 MISS_POST_NPZ = REPO_ROOT / "bench-results/mississippi_900km/calibrated/posterior_state.npz"
 
@@ -1574,7 +1581,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--in-dir", type=Path, default=DEFAULT_IN_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--miss-json", type=Path, default=None)
+    parser.add_argument("--miss-json", type=Path, default=DEFAULT_MISS_JSON)
     parser.add_argument("--widget-json", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1606,9 +1613,12 @@ def main() -> None:
             flush=True,
         )
 
-    miss_j = args.miss_json or Path(
-        "/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01/scratch/swot_m2_compact.json"
-    )
+    miss_j = args.miss_json
+    if not miss_j.exists():
+        raise FileNotFoundError(
+            f"Mississippi SWOT M2 compact JSON not found: {miss_j}. "
+            "Pass --miss-json or set VENANT_MISSISSIPPI_SWOT_M2_JSON."
+        )
     miss_res = load_mississippi_calibrated_result(miss_j)
     render_three_panel_river(
         miss_res,

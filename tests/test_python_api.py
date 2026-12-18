@@ -380,6 +380,34 @@ def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tm
 
     assert venant.AUTO_GPU_MIN_CELLS == {"first": 1024, "second": 640}
     assert isinstance(venant.__version__, str) and len(venant.__version__) > 0
+    for name in (
+        "BRIDGE_STRUCTURE",
+        "CULVERT_STRUCTURE",
+        "PUMP_STRUCTURE",
+        "STORAGE_LAW_BREACH",
+        "STORAGE_LAW_CULVERT",
+        "STORAGE_LAW_ORIFICE",
+        "STORAGE_LAW_WEIR",
+        "STORAGE_LINK_BASIN",
+        "STORAGE_LINK_RIVER",
+        "STRUCTURE_FLAG_CIRCULAR",
+        "total_area_from_depth",
+    ):
+        assert name in venant.__all__
+        assert hasattr(venant, name)
+    fake_pkg = tmp_path / "pkg_venant"
+    fake_pkg.mkdir()
+    fake_lib_name = "libvenant_c.dylib" if sys.platform == "darwin" else "libvenant_c.so"
+    (fake_pkg / fake_lib_name).write_bytes(b"stub")
+    (fake_pkg / "venant.metallib").write_bytes(b"stub")
+    monkeypatch.setattr(core, "_native_search_dirs", lambda: [fake_pkg])
+    monkeypatch.delenv("VENANT_LIB", raising=False)
+    monkeypatch.delenv("VENANT_METALLIB", raising=False)
+    assert core._resolve_library_path() == fake_pkg / fake_lib_name
+    assert core._resolve_metallib_path(None) == str(fake_pkg / "venant.metallib").encode("utf-8")
+    monkeypatch.undo()
+    monkeypatch.setattr(core, "_METAL_DEVICE_AVAILABLE", True)
+    monkeypatch.setattr(core, "_CUDA_DEVICE_AVAILABLE", False)
     assert venant.resolve_backend("auto", cell_count=639, scheme="second", metallib=fake_metallib) == "cpu"
     assert venant.resolve_backend("auto", cell_count=640, scheme="second", metallib=fake_metallib) == "metal"
     assert venant.resolve_backend("auto", cell_count=1023, scheme="first", metallib=fake_metallib) == "cpu"

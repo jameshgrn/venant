@@ -298,8 +298,23 @@ assert _ACTUAL_ITEMSIZES == _EXPECTED_ITEMSIZES, (
     f"ABI struct size mismatch: {_ACTUAL_ITEMSIZES} != {_EXPECTED_ITEMSIZES}"
 )
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PKG_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _PKG_DIR.parents[1]
 _ERR_BUF_CAP = 1024
+
+
+def _native_search_dirs() -> list[Path]:
+    dirs: list[Path] = [_PKG_DIR]
+    pkg = sys.modules.get(__package__ or "venant")
+    if pkg is not None:
+        for entry in getattr(pkg, "__path__", ()):
+            p = Path(entry).resolve()
+            if p not in dirs:
+                dirs.append(p)
+    build_dir = _REPO_ROOT / "build"
+    if build_dir not in dirs:
+        dirs.append(build_dir)
+    return dirs
 
 
 class _VenantCaseView(ctypes.Structure):
@@ -376,13 +391,16 @@ def _resolve_library_path() -> Path:
         candidates = ("venant_c.dll", "libvenant_c.dll")
     else:
         candidates = ("libvenant_c.so", "libvenant_c.dylib")
-    for name in candidates:
-        candidate = _REPO_ROOT / "build" / name
-        if candidate.is_file():
-            return candidate
-    expected = _REPO_ROOT / "build" / candidates[0]
+    search_dirs = _native_search_dirs()
+    for directory in search_dirs:
+        for name in candidates:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    searched = ", ".join(str(d / candidates[0]) for d in search_dirs)
     raise FileNotFoundError(
-        f"C solver shared library not found at {expected}. Build it with `cmake --build build` or set VENANT_LIB."
+        f"C solver shared library not found (searched: {searched}). "
+        "Install with `pip install .`, build with `cmake --build build`, or set VENANT_LIB."
     )
 
 
@@ -393,9 +411,10 @@ def _resolve_metallib_path(metallib: str | Path | None) -> bytes | None:
     env_metallib = os.environ.get("VENANT_METALLIB")
     if env_metallib:
         return env_metallib.encode("utf-8")
-    default_path = _REPO_ROOT / "build" / "venant.metallib"
-    if default_path.is_file():
-        return os.fspath(default_path).encode("utf-8")
+    for directory in _native_search_dirs():
+        candidate = directory / "venant.metallib"
+        if candidate.is_file():
+            return os.fspath(candidate).encode("utf-8")
     return None
 
 

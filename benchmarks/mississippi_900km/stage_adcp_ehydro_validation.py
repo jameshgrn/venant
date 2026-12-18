@@ -12,9 +12,11 @@ Gathers and stages into `bench-results/multi_river_m2/inputs/adcp_ehydro_validat
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -29,7 +31,14 @@ from scipy.spatial import KDTree
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUT_JSON = REPO_ROOT / "bench-results/multi_river_m2/inputs/adcp_ehydro_validation.json"
 CACHE_DIR = REPO_ROOT / "bench-results/multi_river_m2/inputs/_field_cache"
-SWOT_BW = Path("/Users/jakegearon/projects/swot-backwater")
+
+
+def _optional_env_path(var: str) -> Path | None:
+    raw = os.environ.get(var, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+SWOT_BW: Path | None = _optional_env_path("SWOT_BACKWATER_DIR")
 
 OGC = "https://api.waterdata.usgs.gov/ogcapi/v0/collections"
 EHYDRO_QUERY_URL = (
@@ -135,10 +144,11 @@ def discover_ogc_bbox_sites(bbox: tuple[float, float, float, float], tag: str) -
     return found
 
 
-def load_site_channel_measurements(site_no: str) -> pd.DataFrame:
+def load_site_channel_measurements(site_no: str, swot_bw: Path | None = None) -> pd.DataFrame:
     """Load channel measurements from local swot-backwater cache if present, else USGS OGC API."""
-    local_fp = SWOT_BW / f"workshop/depth_inversion/usgs_channel_measurements/chan_{site_no}.json"
-    if local_fp.exists() and local_fp.stat().st_size > 50:
+    bw_dir = swot_bw if swot_bw is not None else SWOT_BW
+    local_fp = bw_dir / f"workshop/depth_inversion/usgs_channel_measurements/chan_{site_no}.json" if bw_dir else None
+    if local_fp is not None and local_fp.exists() and local_fp.stat().st_size > 50:
         feats = json.loads(local_fp.read_text(encoding="utf-8")).get("features", [])
     else:
         url = (
@@ -199,7 +209,7 @@ def load_site_channel_measurements(site_no: str) -> pd.DataFrame:
     return df.sort_values("dt_utc").reset_index(drop=True)
 
 
-def load_daily_stage_m(site_no: str) -> pd.Series:
+def load_daily_stage_m(site_no: str, swot_bw: Path | None = None) -> pd.Series:
     """Load full 2005-2026 daily mean gage height / WSE (m) from USGS OGC daily API (00065 or 63160) + local IV."""
     parts: list[pd.Series] = []
     for pcode in ("00065", "63160"):
@@ -226,21 +236,25 @@ def load_daily_stage_m(site_no: str) -> pd.Series:
             parts.append(s_ogc.astype(float))
             break
 
-    for cand in (
-        SWOT_BW / f"data/derived/gauges/longterm/USGS_{site_no}_00065.parquet",
-        SWOT_BW / f"data/derived/gauges/iv/USGS_{site_no}_00065_iv.parquet",
-    ):
-        if cand.exists():
-            try:
-                pdf = pd.read_parquet(cand)
-                tcol = "date" if "date" in pdf.columns else "time_utc"
-                vcol = "stage_m" if "stage_m" in pdf.columns else [c for c in pdf.columns if c != tcol][0]
-                s_loc = (
-                    pdf.groupby(pd.to_datetime(pdf[tcol], utc=True).dt.strftime("%Y-%m-%d"))[vcol].mean().astype(float)
-                )
-                parts.append(s_loc)
-            except Exception:
-                pass
+    bw_dir = swot_bw if swot_bw is not None else SWOT_BW
+    if bw_dir is not None:
+        for cand in (
+            bw_dir / f"data/derived/gauges/longterm/USGS_{site_no}_00065.parquet",
+            bw_dir / f"data/derived/gauges/iv/USGS_{site_no}_00065_iv.parquet",
+        ):
+            if cand.exists():
+                try:
+                    pdf = pd.read_parquet(cand)
+                    tcol = "date" if "date" in pdf.columns else "time_utc"
+                    vcol = "stage_m" if "stage_m" in pdf.columns else [c for c in pdf.columns if c != tcol][0]
+                    s_loc = (
+                        pdf.groupby(pd.to_datetime(pdf[tcol], utc=True).dt.strftime("%Y-%m-%d"))[vcol]
+                        .mean()
+                        .astype(float)
+                    )
+                    parts.append(s_loc)
+                except Exception:
+                    pass
 
     if not parts:
         return pd.Series(dtype=float)
@@ -248,17 +262,19 @@ def load_daily_stage_m(site_no: str) -> pd.Series:
     return combined[~combined.index.duplicated(keep="first")].sort_index()
 
 
-def load_daily_q_m3s(site_no: str) -> pd.Series:
+def load_daily_q_m3s(site_no: str, swot_bw: Path | None = None) -> pd.Series:
     """Load daily mean mainstem discharge (m3/s) for pairing upper & lower ADCP transects on common Q."""
-    cand = SWOT_BW / f"data/derived/gauges/longterm/USGS_{site_no}_00060.parquet"
-    if cand.exists():
-        try:
-            pdf = pd.read_parquet(cand)
-            tcol = "date" if "date" in pdf.columns else "time_utc"
-            s = pdf.groupby(pd.to_datetime(pdf[tcol]).dt.strftime("%Y-%m-%d"))["Q"].mean()
-            return s.astype(float)
-        except Exception:
-            pass
+    bw_dir = swot_bw if swot_bw is not None else SWOT_BW
+    if bw_dir is not None:
+        cand = bw_dir / f"data/derived/gauges/longterm/USGS_{site_no}_00060.parquet"
+        if cand.exists():
+            try:
+                pdf = pd.read_parquet(cand)
+                tcol = "date" if "date" in pdf.columns else "time_utc"
+                s = pdf.groupby(pd.to_datetime(pdf[tcol]).dt.strftime("%Y-%m-%d"))["Q"].mean()
+                return s.astype(float)
+            except Exception:
+                pass
     url = (
         f"{OGC}/daily/items?f=json&limit=10000"
         f"&monitoring_location_id={urllib.parse.quote('USGS-' + site_no)}"
@@ -346,13 +362,14 @@ def compute_stage_controlled_scour(df: pd.DataFrame, stage_s: pd.Series, q_bf_m3
     }
 
 
-def analyze_local_repeat_ehydro(q_br_daily: pd.Series) -> list[dict[str, Any]]:
+def analyze_local_repeat_ehydro(q_br_daily: pd.Series, swot_bw: Path | None = None) -> list[dict[str, Any]]:
     """Check local swot-backwater eHydro archives & USACE FeatureServer for multi-date repeat trough surveys."""
     results: list[dict[str, Any]] = []
 
     # 1. Inspect local swot-backwater/workshop/backwater_zone/*_bed.csv if present (already has per-survey node elevations!)
-    wz = SWOT_BW / "workshop/backwater_zone"
-    if wz.exists():
+    bw_dir = swot_bw if swot_bw is not None else SWOT_BW
+    wz = bw_dir / "workshop/backwater_zone" if bw_dir is not None else None
+    if wz is not None and wz.exists():
         for bed_csv in sorted(wz.glob("*_bed.csv")):
             try:
                 bdf = pd.read_csv(bed_csv)
@@ -528,6 +545,22 @@ def try_diff_ehydro_zips(lo_s: dict[str, Any], hi_s: dict[str, Any], tag: str) -
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-json", type=Path, default=OUT_JSON)
+    parser.add_argument(
+        "--swot-backwater-dir",
+        type=Path,
+        default=SWOT_BW,
+        help="Optional local swot-backwater cache directory (or set SWOT_BACKWATER_DIR).",
+    )
+    args = parser.parse_args()
+    swot_bw: Path | None = args.swot_backwater_dir
+    if swot_bw is not None and not swot_bw.exists():
+        raise FileNotFoundError(
+            f"External swot-backwater directory not found at {swot_bw}. "
+            "Check --swot-backwater-dir or environment variable SWOT_BACKWATER_DIR."
+        )
+
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     print("1. Discovering lower Alabama / Tombigbee / Mobile USGS stream gauges via OGC API...", flush=True)
     ogc_extra = discover_ogc_bbox_sites((-88.20, 30.80, -87.50, 31.85), "lower_mobile_basin")
@@ -555,11 +588,11 @@ def main() -> None:
     }
 
     # Load daily master discharges for pairing upper & lower gauges on common mainstem Q
-    q_br_daily = load_daily_q_m3s("07374000")
-    q_ap_daily = load_daily_q_m3s("02358000")
-    q_sac_daily = load_daily_q_m3s("11447650")
-    q_al_daily = load_daily_q_m3s("02428400")
-    q_tb_daily = load_daily_q_m3s("02469761")
+    q_br_daily = load_daily_q_m3s("07374000", swot_bw=swot_bw)
+    q_ap_daily = load_daily_q_m3s("02358000", swot_bw=swot_bw)
+    q_sac_daily = load_daily_q_m3s("11447650", swot_bw=swot_bw)
+    q_al_daily = load_daily_q_m3s("02428400", swot_bw=swot_bw)
+    q_tb_daily = load_daily_q_m3s("02469761", swot_bw=swot_bw)
     master_q_map = {
         "mississippi": q_br_daily,
         "apalachicola": q_ap_daily,
@@ -572,7 +605,7 @@ def main() -> None:
     print("\n2. Loading/fetching discrete USGS ADCP channel transects & stage-controlled scour...", flush=True)
     site_payloads: list[dict[str, Any]] = []
     for r_slug, role, sno, label, x_km in all_sites:
-        df = load_site_channel_measurements(sno)
+        df = load_site_channel_measurements(sno, swot_bw=swot_bw)
         if len(df) < 5:
             continue
         q_bf = q_bf_by_river.get(r_slug, 2000.0)
@@ -580,7 +613,7 @@ def main() -> None:
         df["q_ref_m3s"] = mq_s.reindex(df["date"]).to_numpy(dtype=np.float64)
         df["q_plot_m3s"] = np.where(np.isfinite(df["q_ref_m3s"]), df["q_ref_m3s"], df["q_m3s"])
 
-        stage_s = load_daily_stage_m(sno) if role in ("upper", "lower") else pd.Series(dtype=float)
+        stage_s = load_daily_stage_m(sno, swot_bw=swot_bw) if role in ("upper", "lower") else pd.Series(dtype=float)
         scour_info = compute_stage_controlled_scour(df, stage_s, q_bf)
 
         df_mod = df[df["year"] >= 2000].copy()
@@ -629,16 +662,16 @@ def main() -> None:
         )
 
     print("\n3. Running repeat multi-epoch USACE eHydro survey differencing...", flush=True)
-    ehydro_diffs = analyze_local_repeat_ehydro(q_br_daily)
+    ehydro_diffs = analyze_local_repeat_ehydro(q_br_daily, swot_bw=swot_bw)
 
     out_obj = {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "sites": site_payloads,
         "ehydro_repeat_diffs": ehydro_diffs,
     }
-    OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
-    print(f"\nSaved staged validation payload to {OUT_JSON}")
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
+    print(f"\nSaved staged validation payload to {args.out_json}")
 
 
 if __name__ == "__main__":

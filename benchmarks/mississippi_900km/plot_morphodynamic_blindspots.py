@@ -693,24 +693,41 @@ def main() -> None:
         "--compact-12",
         type=Path,
         default=Path(
-            "/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01/scratch/multi_river_12_compact.json"
+            os.environ.get(
+                "VENANT_MULTI_RIVER_COMPACT_JSON",
+                str(REPO_ROOT / "bench-results/multi_river_m2/multi_river_12_compact.json"),
+            )
         ),
     )
     parser.add_argument(
         "--miss-json",
         type=Path,
         default=Path(
-            "/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01/scratch/swot_m2_compact.json"
+            os.environ.get(
+                "VENANT_MISSISSIPPI_SWOT_M2_JSON",
+                str(REPO_ROOT / "bench-results/mississippi_900km/swot_m2_compact.json"),
+            )
         ),
     )
     parser.add_argument(
         "--shear-cache",
         type=Path,
         default=Path(
-            "/Users/jakegearon/.gemini/antigravity/brain/169809bb-b902-43a9-97fa-55b015375f01/scratch/shear_11rivers.pkl"
+            os.environ.get(
+                "VENANT_SHEAR_CACHE_PKL",
+                str(REPO_ROOT / "bench-results/multi_river_m2/shear_11rivers.pkl"),
+            )
         ),
     )
     args = parser.parse_args()
+
+    for path, label, flag, env_var in (
+        (args.compact_12, "Multi-river compact JSON", "--compact-12", "VENANT_MULTI_RIVER_COMPACT_JSON"),
+        (args.miss_json, "Mississippi SWOT M2 JSON", "--miss-json", "VENANT_MISSISSIPPI_SWOT_M2_JSON"),
+        (args.shear_cache, "Shear cache pickle", "--shear-cache", "VENANT_SHEAR_CACHE_PKL"),
+    ):
+        if not path.exists():
+            raise FileNotFoundError(f"{label} not found: {path}. Pass {flag} or set {env_var}.")
 
     metrics = assemble_audit_metrics(args.in_dir, args.compact_12, args.miss_json, args.shear_cache)
     render_blindspots_figure(

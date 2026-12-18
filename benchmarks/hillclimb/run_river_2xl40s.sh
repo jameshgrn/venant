@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
-# Fail-closed SLURM runner for `venant` hillclimb evaluation on UNC River's 2x NVIDIA L40S + 32T EPYC 9275F.
-# Strictly follows the `river-access` operational contract:
-#   - Uses only local `river` and `river_rsync` zsh helpers (never raw ssh/scp/rsync, never prints RIVER_PW).
+# Fail-closed SLURM runner for `venant` hillclimb evaluation on a 2x NVIDIA L40S + 32T EPYC SLURM cluster.
+# Configure remote cluster coordinates via environment variables:
+#   VENANT_HPC_HOST      Remote SLURM login host (default: hpc-login.example.org)
+#   VENANT_HPC_USER      Remote cluster username (default: $USER or hpcuser)
+#   VENANT_HPC_ROOT      Remote scratch root directory (default: /scratch/$VENANT_HPC_USER)
+#   VENANT_HPC_FROZEN_PY Remote Python executable for evaluation (default: $VENANT_HPC_ROOT/venant/.venv/bin/python)
+#   VENANT_RSYNC_CMD     Local rsync command or wrapper function (default: rsync)
+# Operational contract:
+#   - Uses local `river` helper + VENANT_RSYNC_CMD (never prints credentials).
 #   - Fail-closed single bounded auth probe (zero retries on failure).
 #   - Zero login-node computation: all CMake/CUDA compilation, CTest, and Python evaluation run inside SLURM.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HPC_HOST="${VENANT_HPC_HOST:-hpc-login.example.org}"
+HPC_USER="${VENANT_HPC_USER:-${USER:-hpcuser}}"
+HPC_ROOT="${VENANT_HPC_ROOT:-/scratch/${HPC_USER}}"
+HPC_FROZEN_PY="${VENANT_HPC_FROZEN_PY:-${HPC_ROOT}/venant/.venv/bin/python}"
+RSYNC_CMD="${VENANT_RSYNC_CMD:-rsync}"
 MODE="compare"
 BASELINE_PATH="${REPO_ROOT}/benchmarks/hillclimb/baseline_river_2xl40s_v1.json"
 OUTPUT_PATH="${REPO_ROOT}/bench-results/hillclimb_river_latest.json"
@@ -47,15 +58,15 @@ if [[ "${MODE}" == "compare" && ! -f "${BASELINE_PATH}" ]]; then
 fi
 
 # 1. Fail-closed local preflight (no auth attempt, never prints RIVER_PW)
-zsh -ic '
+VENANT_CHECK_RSYNC="${RSYNC_CMD}" zsh -ic '
   (( $+functions[river] )) || { print -u2 "STOP: river helper missing"; exit 2; }
-  (( $+functions[river_rsync] )) || { print -u2 "STOP: river_rsync helper missing"; exit 2; }
+  whence "${VENANT_CHECK_RSYNC}" >/dev/null || { print -u2 "STOP: ${VENANT_CHECK_RSYNC} helper/binary missing"; exit 2; }
   command -v sshpass >/dev/null || { print -u2 "STOP: sshpass missing"; exit 2; }
   [[ -n "${RIVER_PW:-}" ]] || { print -u2 "STOP: RIVER_PW not set"; exit 2; }
 ' >/dev/null
 
-if ! nc -vz -G 5 river.emes.unc.edu 22 >/dev/null 2>&1; then
-  echo "STOP: river.emes.unc.edu:22 unreachable (check wired campus route or UNC VPN). Do not retry." >&2
+if ! nc -vz -G 5 "${HPC_HOST}" 22 >/dev/null 2>&1; then
+  echo "STOP: ${HPC_HOST}:22 unreachable (check network route or VPN). Do not retry." >&2
   exit 2
 fi
 
@@ -74,7 +85,7 @@ if ! git -C "${REPO_ROOT}" diff --quiet || ! git -C "${REPO_ROOT}" diff --cached
 fi
 TS_UTC="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_ID="venant-hc-${TS_UTC}-${GIT_SHA}"
-REMOTE_RUN_DIR="/not_backed_up/jgearon/venant/runs/${RUN_ID}"
+REMOTE_RUN_DIR="${HPC_ROOT}/venant/runs/${RUN_ID}"
 
 STAGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/venant_river_bundle.XXXXXX")"
 trap 'rm -rf "${STAGE_TMP}"' EXIT
@@ -121,11 +132,11 @@ cat >"${STAGE_TMP}/job.sbatch" <<EOF
 set -euo pipefail
 umask 077
 
-export HOME=/not_backed_up/jgearon/slurm_home
+export HOME="${HPC_ROOT}/slurm_home"
 export PYTHONNOUSERSITE=1
-export UV_CACHE_DIR=/not_backed_up/jgearon/.uvcache
+export UV_CACHE_DIR="${HPC_ROOT}/.uvcache"
 export UV_OFFLINE=1
-export PATH="/usr/local/cuda/bin:/not_backed_up/jgearon/bin:\$PATH"
+export PATH="/usr/local/cuda/bin:${HPC_ROOT}/bin:\$PATH"
 
 run_dir="${REMOTE_RUN_DIR}"
 code_dir="\${run_dir}/code"
@@ -142,7 +153,7 @@ cmake -S "\${code_dir}" -B "\${build_dir}" \\
   -DCMAKE_CUDA_ARCHITECTURES=89
 cmake --build "\${build_dir}" --parallel 32
 
-FROZEN_PY="/not_backed_up/jgearon/hydrodynamics/runs/river-l40s-bench-04/.venv/bin/python"
+FROZEN_PY="${HPC_FROZEN_PY}"
 export VENANT_DIRECT_PYTHON=1
 export VENANT_SKIP_LINT=1
 export VENANT_LIB="\${build_dir}/libvenant_c.so"
@@ -182,7 +193,7 @@ EOF
 zsh -ic "river 'mkdir -p ${REMOTE_RUN_DIR}/outputs'" >/dev/null
 STAGE_TMP_Q="${STAGE_TMP}"
 REMOTE_DIR_Q="${REMOTE_RUN_DIR}"
-zsh -ic "river_rsync -a --checksum --partial '${STAGE_TMP_Q}/' 'jgearon@river.emes.unc.edu:${REMOTE_DIR_Q}/'" >/dev/null
+zsh -ic "${RSYNC_CMD} -a --checksum --partial '${STAGE_TMP_Q}/' '${HPC_USER}@${HPC_HOST}:${REMOTE_DIR_Q}/'" >/dev/null
 
 SUBMIT_RAW="$(zsh -ic "river 'printf JOBID_START:; sbatch --parsable ${REMOTE_DIR_Q}/job.sbatch; printf :JOBID_END'" 2>&1)"
 JOB_ID="$(printf '%s' "${SUBMIT_RAW}" | tr -d '\r\n[:space:]' | sed -n 's/.*JOBID_START:\([0-9][0-9]*\):JOBID_END.*/\1/p')"
@@ -217,7 +228,7 @@ fi
 # 6. Retrieve bounded outputs once
 LOCAL_OUT_DIR="${REPO_ROOT}/bench-results/river_hillclimb/${RUN_ID}"
 mkdir -p "${LOCAL_OUT_DIR}" "$(dirname "${OUTPUT_PATH}")"
-zsh -ic "river_rsync -a --checksum --partial --append-verify 'jgearon@river.emes.unc.edu:${REMOTE_DIR_Q}/outputs/' '${LOCAL_OUT_DIR}/'" >/dev/null
+zsh -ic "${RSYNC_CMD} -a --checksum --partial --append-verify '${HPC_USER}@${HPC_HOST}:${REMOTE_DIR_Q}/outputs/' '${LOCAL_OUT_DIR}/'" >/dev/null
 cp "${STAGE_TMP}/CODE_MANIFEST.json" "${LOCAL_OUT_DIR}/CODE_MANIFEST.json"
 
 if [[ ! -f "${LOCAL_OUT_DIR}/river_2xl40s_eval.json" ]]; then

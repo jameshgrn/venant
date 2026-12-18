@@ -7,7 +7,7 @@ to Southwest Pass / Pilots Station East (x_km = -10.86 km) over Dec 15, 2024 –
 Fuses:
   1. 15 continuous 1-hour USACE CWMS, USGS NWIS, and NOAA water-surface elevation gauges,
   2. 7 mainstem discharge records + measured USACE Old River Control Complex (ORCC) structure
-     outflows + KINGSTON USGS tributary inflows (Yazoo, Big Black, Homochitto),
+     outflows + USGS tributary inflows (Yazoo, Big Black, Homochitto),
   3. Real Collection-D SWOT L2_HR_RiverSP 5-km super-observations (-10..910 km) + 7 SWOT
      quantile isolines (P5..P95) + SWORD v17c multi-quantile widths,
   4. Surveyed CoNED 4m + USACE eHydro bank-to-bank transects (-10.86..381.4 km), 113 exported
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import importlib
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -34,15 +35,21 @@ import requests
 from scipy.spatial import KDTree
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SWOT_BACKWATER_DIR = Path("/Users/jakegearon/projects/swot-backwater")
-SWORD_V17C_DB = Path("/Users/jakegearon/projects/SWORD/data/duckdb/sword_v17c.duckdb")
-KINGSTON_DIR = Path("/Volumes/KINGSTON")
-DEFAULT_G2_PARQUET = (
-    KINGSTON_DIR
-    / "mac_offload/projects/swot-backwater/data_cache_20261202/backwater"
-    / "g2-us-coastal-20261012-01/outputs/g2_nodes/outlet_reach_id=74300100025/data_0.parquet"
-)
 DEFAULT_OUT_DIR = REPO_ROOT / "bench-results/mississippi_900km/inputs"
+
+
+def _optional_env_path(var: str) -> Path | None:
+    raw = os.environ.get(var, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def _require_external_path(path: Path | None, *, label: str, env_var: str, cli_flag: str) -> Path:
+    if path is None:
+        raise FileNotFoundError(f"{label} is not configured. Pass {cli_flag} or set environment variable {env_var}.")
+    if not path.exists():
+        raise FileNotFoundError(f"{label} not found at {path}. Check {cli_flag} or environment variable {env_var}.")
+    return path
+
 
 FT_TO_M = 0.3048
 US_SURVEY_FT_TO_M = 1200.0 / 3937.0
@@ -531,11 +538,12 @@ def fetch_usgs_ms_tributaries(grid_times_s: np.ndarray, cache_dir: Path) -> dict
 def compute_ehydro_wet_bed_stats(
     iso_nodes: pd.DataFrame,
     geoid: GeoidConverter,
+    swot_backwater_dir: Path,
 ) -> pd.DataFrame:
     """Compute per-node wet channel mean bed, p25 bed, and thalweg in EGM2008 from 113 eHydro CSVs."""
-    ehydro_dir = SWOT_BACKWATER_DIR / "data/sources/bathy/ehydro/mississippi"
-    bed_csv = SWOT_BACKWATER_DIR / "workshop/backwater_zone/mississippi_bed.csv"
-    thal_csv = SWOT_BACKWATER_DIR / "workshop/backwater_zone/mississippi_thalweg_line.csv"
+    ehydro_dir = swot_backwater_dir / "data/sources/bathy/ehydro/mississippi"
+    bed_csv = swot_backwater_dir / "workshop/backwater_zone/mississippi_bed.csv"
+    thal_csv = swot_backwater_dir / "workshop/backwater_zone/mississippi_thalweg_line.csv"
 
     df_thal = pd.read_csv(thal_csv)
     df_bed = pd.read_csv(bed_csv)
@@ -553,7 +561,7 @@ def compute_ehydro_wet_bed_stats(
     # Use bathy_profile's datum-normalized logic over the 113 exported survey CSVs
     import sys
 
-    bp_dir = str(SWOT_BACKWATER_DIR / "workshop/backwater_zone")
+    bp_dir = str(swot_backwater_dir / "workshop/backwater_zone")
     if bp_dir not in sys.path:
         sys.path.insert(0, bp_dir)
     bathy_profile = importlib.import_module("bathy_profile")
@@ -630,11 +638,11 @@ def compute_ehydro_wet_bed_stats(
     return sub_nodes
 
 
-def load_adcp_hydraulic_geometry(master_q_pq: Path) -> pd.DataFrame:
+def load_adcp_hydraulic_geometry(master_q_pq: Path, swot_backwater_dir: Path) -> pd.DataFrame:
     """Compute ADCP hydraulic depth H = A/W and width W at Q_P50 and Q_low for all mainstem sites."""
-    adcp_dir = SWOT_BACKWATER_DIR / "workshop/depth_inversion/usgs_channel_measurements"
+    adcp_dir = swot_backwater_dir / "workshop/depth_inversion/usgs_channel_measurements"
     iso_meta = json.loads(
-        (SWOT_BACKWATER_DIR / "data/derived/us_gauged/isolines/mississippi_river_74300100025/meta.json").read_text()
+        (swot_backwater_dir / "data/derived/us_gauged/isolines/mississippi_river_74300100025/meta.json").read_text()
     )
     q_p50_br = float(iso_meta["Q_P_m3s"]["P50"])
     q_p10_br = float(iso_meta["Q_P_m3s"]["P10"])
@@ -713,16 +721,21 @@ def load_adcp_hydraulic_geometry(master_q_pq: Path) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def build_inputs(out_dir: Path, g2_parquet: Path) -> None:
+def build_inputs(
+    out_dir: Path,
+    g2_parquet: Path,
+    swot_backwater_dir: Path,
+    sword_v17c_db: Path,
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     cwms_cache = out_dir / "cwms_cache"
     geoid = GeoidConverter()
     grid_times_s = np.arange(N_HOURS, dtype=np.float64) * HOUR_S
 
     print("1. Loading SWORD v17c nodes, SWOT quantile isolines, and multi-quantile widths (-11..930 km)...", flush=True)
-    iso_pq = SWOT_BACKWATER_DIR / "data/derived/us_gauged/isolines/mississippi_river_74300100025/isolines.parquet"
-    ov_pq = SWOT_BACKWATER_DIR / "data/derived/us_gauged/isolines/mississippi_river_74300100025/overpasses.parquet"
-    gated_pq = SWOT_BACKWATER_DIR / "data/derived/us_gauged/isolines/mississippi_river_74300100025/gated_cells.parquet"
+    iso_pq = swot_backwater_dir / "data/derived/us_gauged/isolines/mississippi_river_74300100025/isolines.parquet"
+    ov_pq = swot_backwater_dir / "data/derived/us_gauged/isolines/mississippi_river_74300100025/overpasses.parquet"
+    gated_pq = swot_backwater_dir / "data/derived/us_gauged/isolines/mississippi_river_74300100025/gated_cells.parquet"
 
     con = duckdb.connect()
     iso_df = con.execute(
@@ -736,7 +749,7 @@ def build_inputs(out_dir: Path, g2_parquet: Path) -> None:
     iso_nodes = iso_df.drop_duplicates("node_id")[["node_id", "reach_id", "x_km", "lat", "lon"]].sort_values("x_km")
 
     # Query SWORD v17c widths on local SSD
-    con_sw = duckdb.connect(str(SWORD_V17C_DB), read_only=True)
+    con_sw = duckdb.connect(str(sword_v17c_db), read_only=True)
     con_sw.register("want_nodes", iso_nodes[["node_id"]])
     sword_w = con_sw.execute(
         """
@@ -752,9 +765,10 @@ def build_inputs(out_dir: Path, g2_parquet: Path) -> None:
     iso_nodes = iso_nodes.merge(sword_w, on="node_id", how="left").sort_values("x_km").reset_index(drop=True)
 
     print("2. Processing 113 USACE eHydro survey point clouds + CoNED transects + USGS ADCP...", flush=True)
-    ehydro_nodes = compute_ehydro_wet_bed_stats(iso_nodes, geoid)
+    ehydro_nodes = compute_ehydro_wet_bed_stats(iso_nodes, geoid, swot_backwater_dir)
     adcp_df = load_adcp_hydraulic_geometry(
-        SWOT_BACKWATER_DIR / "data/derived/gauges/longterm/USGS_07374000_00060.parquet"
+        swot_backwater_dir / "data/derived/gauges/longterm/USGS_07374000_00060.parquet",
+        swot_backwater_dir,
     )
     print("   ADCP benchmarks:\n", adcp_df.to_string(index=False), flush=True)
 
@@ -809,16 +823,16 @@ def build_inputs(out_dir: Path, g2_parquet: Path) -> None:
         out_arr[idx[keep]] = np.asarray(rows["val"], dtype=np.float64)[keep]
         return out_arr
 
-    vicks_q_usgs = load_usgs_hourly(SWOT_BACKWATER_DIR / "data/derived/gauges/iv/USGS_07289000_00060_iv.parquet", "Q")
-    br_q_usgs = load_usgs_hourly(SWOT_BACKWATER_DIR / "data/derived/gauges/iv/USGS_07374000_00060_iv.parquet", "Q")
+    vicks_q_usgs = load_usgs_hourly(swot_backwater_dir / "data/derived/gauges/iv/USGS_07289000_00060_iv.parquet", "Q")
+    br_q_usgs = load_usgs_hourly(swot_backwater_dir / "data/derived/gauges/iv/USGS_07374000_00060_iv.parquet", "Q")
     br_stage_raw = load_usgs_hourly(
-        SWOT_BACKWATER_DIR / "data/derived/gauges/iv/USGS_07374000_00065_iv.parquet", "stage_m"
+        swot_backwater_dir / "data/derived/gauges/iv/USGS_07374000_00065_iv.parquet", "stage_m"
     )
-    bc_q_usgs = load_usgs_hourly(SWOT_BACKWATER_DIR / "data/derived/gauges/iv/USGS_07374525_00060_iv.parquet", "Q")
+    bc_q_usgs = load_usgs_hourly(swot_backwater_dir / "data/derived/gauges/iv/USGS_07374525_00060_iv.parquet", "Q")
     bc_stage_raw = load_usgs_hourly(
-        SWOT_BACKWATER_DIR / "data/derived/gauges/iv/USGS_07374525_00065_iv.parquet", "stage_m"
+        swot_backwater_dir / "data/derived/gauges/iv/USGS_07374525_00065_iv.parquet", "stage_m"
     )
-    simm_q_usgs = load_usgs_hourly(SWOT_BACKWATER_DIR / "data/derived/gauges/iv/USGS_07381490_00060_iv.parquet", "Q")
+    simm_q_usgs = load_usgs_hourly(swot_backwater_dir / "data/derived/gauges/iv/USGS_07381490_00060_iv.parquet", "Q")
 
     br_wse_geod = br_stage_raw + float(geoid.navd88_to_egm08_shift(-91.1915556, 30.4456667))
     bc_wse_geod = (
@@ -826,10 +840,10 @@ def build_inputs(out_dir: Path, g2_parquet: Path) -> None:
     )
 
     noaa_pilots = load_usgs_hourly(
-        SWOT_BACKWATER_DIR / "data/derived/gauges/noaa/NOAA_8760922_hourly.parquet", "water_level_m"
+        swot_backwater_dir / "data/derived/gauges/noaa/NOAA_8760922_hourly.parquet", "water_level_m"
     )
     noaa_pilottown = load_usgs_hourly(
-        SWOT_BACKWATER_DIR / "data/derived/gauges/noaa/NOAA_8760721_hourly.parquet", "water_level_m"
+        swot_backwater_dir / "data/derived/gauges/noaa/NOAA_8760721_hourly.parquet", "water_level_m"
     )
     tribs = fetch_usgs_ms_tributaries(grid_times_s, cwms_cache)
     for tk, tv in tribs.items():
@@ -1103,9 +1117,44 @@ def build_inputs(out_dir: Path, g2_parquet: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--g2-parquet", type=Path, default=DEFAULT_G2_PARQUET)
+    parser.add_argument(
+        "--swot-backwater-dir",
+        type=Path,
+        default=_optional_env_path("SWOT_BACKWATER_DIR"),
+        help="Path to external swot-backwater dataset checkout (or set SWOT_BACKWATER_DIR).",
+    )
+    parser.add_argument(
+        "--sword-v17c-db",
+        type=Path,
+        default=_optional_env_path("SWORD_V17C_DB"),
+        help="Path to SWORD v17c DuckDB database (or set SWORD_V17C_DB).",
+    )
+    parser.add_argument(
+        "--g2-parquet",
+        type=Path,
+        default=_optional_env_path("VENANT_G2_PARQUET"),
+        help="Path to Collection-D SWOT g2_nodes parquet file (or set VENANT_G2_PARQUET).",
+    )
     args = parser.parse_args()
-    build_inputs(args.out_dir, args.g2_parquet)
+    swot_backwater_dir = _require_external_path(
+        args.swot_backwater_dir,
+        label="External swot-backwater directory",
+        env_var="SWOT_BACKWATER_DIR",
+        cli_flag="--swot-backwater-dir",
+    )
+    sword_v17c_db = _require_external_path(
+        args.sword_v17c_db,
+        label="SWORD v17c DuckDB database",
+        env_var="SWORD_V17C_DB",
+        cli_flag="--sword-v17c-db",
+    )
+    g2_parquet = _require_external_path(
+        args.g2_parquet,
+        label="SWOT g2_nodes parquet file",
+        env_var="VENANT_G2_PARQUET",
+        cli_flag="--g2-parquet",
+    )
+    build_inputs(args.out_dir, g2_parquet, swot_backwater_dir, sword_v17c_db)
 
 
 if __name__ == "__main__":
