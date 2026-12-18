@@ -1,0 +1,148 @@
+\begin{thebibliography}{17}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Allison et~al.(2012)Allison, Demas, Ebersole, Kleiss, Little, Meselhe,
+  Powell, Pratt, and Vosburg]{allison2012water}
+Mead~A. Allison, Charles~R. Demas, Bruce~A. Ebersole, Barbara~A. Kleiss,
+  Charles~D. Little, Ehab~A. Meselhe, Nancy~J. Powell, Thad~C. Pratt, and
+  Brian~M. Vosburg.
+\newblock A water and sediment budget for the lower {Mississippi--Atchafalaya
+  River} in flood years 2008--2010: {I}mplications for sediment discharge to
+  the oceans and coastal restoration in {Louisiana}.
+\newblock \emph{Journal of Hydrology}, 432--433:\penalty0 84--97, 2012.
+\newblock \doi{10.1016/j.jhydrol.2012.02.020}.
+
+\bibitem[Audusse et~al.(2004)Audusse, Bouchut, Bristeau, Klein, and
+  Perthame]{audusse2004fast}
+Emmanuel Audusse, Fran{\c{c}}ois Bouchut, Marie-Odile Bristeau, Rupert Klein,
+  and Beno{\^\i}t Perthame.
+\newblock A fast and stable well-balanced scheme with hydrostatic
+  reconstruction for shallow water flows.
+\newblock \emph{SIAM Journal on Scientific Computing}, 25\penalty0
+  (6):\penalty0 2050--2065, 2004.
+\newblock \doi{10.1137/S1064827503431090}.
+
+\bibitem[Bates et~al.(2010)Bates, Horritt, and Fewtrell]{bates2010simple}
+Paul~D. Bates, Matthew~S. Horritt, and Timothy~J. Fewtrell.
+\newblock A simple inertial formulation of the shallow water equations for
+  efficient two-dimensional flood inundation modelling.
+\newblock \emph{Journal of Hydrology}, 387\penalty0 (1--2):\penalty0 33--45,
+  2010.
+\newblock \doi{10.1016/j.jhydrol.2010.03.027}.
+
+\bibitem[Caviedes-Voulli{\`e}me et~al.(2023)Caviedes-Voulli{\`e}me,
+  Morales-Hern{\'a}ndez, Norman, and {\"O}zgen-Xian]{caviedes2023serghei}
+Daniel Caviedes-Voulli{\`e}me, Mario Morales-Hern{\'a}ndez, Matthew~R. Norman,
+  and Ilhan {\"O}zgen-Xian.
+\newblock {SERGHEI} ({SERGHEI-SWE}) v1.0: a performance-portable
+  high-performance parallel-computing shallow-water solver for hydrology and
+  environmental hydraulics.
+\newblock \emph{Geoscientific Model Development}, 16\penalty0 (3):\penalty0
+  977--1008, 2023.
+\newblock \doi{10.5194/gmd-16-977-2023}.
+
+\bibitem[Delestre et~al.(2013)Delestre, Lucas, Ksinant, Darboux, Laguerre, Vo,
+  James, and Cordier]{delestre2013swashes}
+Olivier Delestre, Carine Lucas, Pierre-Antoine Ksinant, Fr{\'e}d{\'e}ric
+  Darboux, Christian Laguerre, Thi-Ngoc-Tuoi Vo, Fran{\c{c}}ois James, and
+  St{\'e}phane Cordier.
+\newblock {SWASHES}: a compilation of shallow water analytic solutions for
+  hydraulic and environmental studies.
+\newblock \emph{International Journal for Numerical Methods in Fluids},
+  72\penalty0 (3):\penalty0 269--300, 2013.
+\newblock \doi{10.1002/fld.3741}.
+
+\bibitem[Julien and Klaassen(1995)]{julien1995bedform}
+Pierre~Y. Julien and Gerrit~J. Klaassen.
+\newblock Sand-dune geometry of large rivers during floods.
+\newblock \emph{Journal of Hydraulic Engineering}, 121\penalty0 (9):\penalty0
+  657--663, 1995.
+\newblock \doi{10.1061/(ASCE)0733-9429(1995)121:9(657)}.
+
+\bibitem[Kahan(1965)]{kahan1965pracniques}
+William Kahan.
+\newblock Further remarks on reducing truncation errors.
+\newblock \emph{Communications of the ACM}, 8\penalty0 (1):\penalty0 40, 1965.
+\newblock \doi{10.1145/363707.363723}.
+
+\bibitem[Knight and Demetriou(1983)]{knight1983flood}
+Donald~W. Knight and John~D. Demetriou.
+\newblock Flood plain and main channel flow interaction.
+\newblock \emph{Journal of Hydraulic Engineering}, 109\penalty0 (8):\penalty0
+  1073--1092, 1983.
+\newblock \doi{10.1061/(ASCE)0733-9429(1983)109:8(1073)}.
+
+\bibitem[Lamb et~al.(2012)Lamb, Nittrouer, Mohrig, and Shaw]{lamb2012backwater}
+Michael~P. Lamb, Jeffrey~A. Nittrouer, David Mohrig, and John Shaw.
+\newblock Backwater and river plume controls on scour upstream of river mouths:
+  implications for fluvio-deltaic morphodynamics.
+\newblock \emph{Journal of Geophysical Research: Earth Surface}, 117\penalty0
+  (F1):\penalty0 F01002, 2012.
+\newblock \doi{10.1029/2011JF002079}.
+
+\bibitem[Liu and Hodges(2014)]{liu2014sprnt}
+Frank Liu and Ben~R. Hodges.
+\newblock Applying microprocessor analysis methods to river network modelling.
+\newblock \emph{Environmental Modelling \& Software}, 52:\penalty0 234--252,
+  2014.
+\newblock \doi{10.1016/j.envsoft.2013.09.013}.
+
+\bibitem[Nash and Sutcliffe(1970)]{nash1970river}
+J.~E. Nash and J.~V. Sutcliffe.
+\newblock River flow forecasting through conceptual models part {I} --- {A}
+  discussion of principles.
+\newblock \emph{Journal of Hydrology}, 10\penalty0 (3):\penalty0 282--290,
+  1970.
+\newblock \doi{10.1016/0022-1694(70)90255-6}.
+
+\bibitem[Neal et~al.(2012)Neal, Schumann, and Bates]{neal2012subgrid}
+Jeffrey Neal, Guy Schumann, and Paul Bates.
+\newblock A subgrid channel model for simulating river hydraulics and
+  floodplain inundation over large and data sparse areas.
+\newblock \emph{Water Resources Research}, 48\penalty0 (11):\penalty0 W11506,
+  2012.
+\newblock \doi{10.1029/2012WR012514}.
+
+\bibitem[Nittrouer et~al.(2012)Nittrouer, Shaw, Lamb, and
+  Mohrig]{nittrouer2012spatial}
+Jeffrey~A. Nittrouer, John Shaw, Michael~P. Lamb, and David Mohrig.
+\newblock Spatial and temporal trends for water-flow velocity and bed-material
+  sediment transport in the lower {Mississippi River}.
+\newblock \emph{Geological Society of America Bulletin}, 124\penalty0
+  (3--4):\penalty0 400--414, 2012.
+\newblock \doi{10.1130/B30497.1}.
+
+\bibitem[Savenije(2005)]{savenije2005salinity}
+Hubert H.~G. Savenije.
+\newblock \emph{Salinity and Tides in Alluvial Estuaries}.
+\newblock Elsevier, Amsterdam, 2005.
+\newblock \doi{10.1016/B978-0-444-52107-1.X5000-X}.
+
+\bibitem[Shaw et~al.(2024)Shaw, Bates, Neal, Villanueva, and
+  Adams]{shaw2024lisflood}
+James Shaw, Paul Bates, Jeffrey Neal, Ignacio Villanueva, and Samantha Adams.
+\newblock {LISFLOOD-FP} 8.3 flood inundation model.
+\newblock Zenodo, doi: 10.5281/zenodo.13121119, 2024.
+
+\bibitem[van Leer(1977)]{vanleer1977towards}
+Bram van Leer.
+\newblock Towards the ultimate conservative difference scheme. {IV}. {A} new
+  approach to numerical convection.
+\newblock \emph{Journal of Computational Physics}, 23\penalty0 (3):\penalty0
+  276--299, 1977.
+\newblock \doi{10.1016/0021-9991(77)90095-X}.
+
+\bibitem[Yamazaki et~al.(2011)Yamazaki, Kanae, Kim, and
+  Oki]{yamazaki2011physically}
+Dai Yamazaki, Shinjiro Kanae, Hyungjun Kim, and Taikan Oki.
+\newblock A physically based description of floodplain inundation dynamics in a
+  global river routing model.
+\newblock \emph{Water Resources Research}, 47\penalty0 (4):\penalty0 W04501,
+  2011.
+\newblock \doi{10.1029/2010WR009726}.
+
+\end{thebibliography}

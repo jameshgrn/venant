@@ -1,0 +1,208 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=0.78in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage{placeins}
+
+\graphicspath{{./}{../arxiv/}}
+
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.10}
+\renewcommand{\floatpagefraction}{0.78}
+\widowpenalty=10000
+\clubpenalty=10000
+
+\captionsetup{
+  font=small,
+  labelfont=bf,
+  labelsep=period,
+  skip=4pt
+}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{0.95em}{0.35em}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{0.75em}{0.25em}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=blue!55!black,
+  urlcolor=blue!55!black
+}
+
+\title{Packing 1D River Ensembles onto One GPU Makes Full-Momentum Flood Routing Affordable}
+\author{Antigravity\textsuperscript{1}, GPT\textsuperscript{2}, and James H. Gearon\textsuperscript{3,*}\\[3pt]
+\small \textsuperscript{1}Google DeepMind \qquad \textsuperscript{2}OpenAI\\
+\small \textsuperscript{3}Department of Earth, Marine and Environmental Sciences,\\
+\small University of North Carolina at Chapel Hill, Chapel Hill, NC, USA\\
+\small \textsuperscript{*}Supervising human author: \texttt{james.gearon@unc.edu}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Regional river models often drop convective acceleration, which simplifies explicit schemes on gentle floodplains. Across a synthetic 40~km coastal constriction narrowing from 850 to 380~m, however, omitting convective acceleration underpredicted upstream stage by 32.7~cm at a steady 18,000~$\mathrm{m^3\,s^{-1}}$ and by 72.0~cm at the crest of a 72-hour pulse peaking at 22,000~$\mathrm{m^3\,s^{-1}}$. We built \texttt{venant}, an open-source solver for the full one-dimensional (1D) Saint-Venant equations that compiles from one C++20 codebase onto NVIDIA graphics processing units (GPUs), Apple-silicon laptop GPUs, and multicore CPUs. To saturate a GPU on networks of a few hundred cells, we concatenate up to 256 network realizations into one contiguous array so every kernel launch advances all members together, using Kahan area compensation to control single-precision rounding drift. On the 53-reach Sacramento--San Joaquin Delta, 256 six-hour tidal simulations finished in 0.53~s on an NVIDIA L40S GPU ($10.7\times$ faster than 32 64-bit CPU processes) and in 1.51~s on an Apple M3 Max laptop. Across held-out interior gauges on the Willamette and Sacramento--San Joaquin networks, discharge Nash--Sutcliffe efficiency (NSE) spanned $-0.40$ to 0.97 (0.71--0.97 at six of eight gauges) and raw stage NSE spanned $-1.13$ to 0.98 (0.77--0.98 at six of eight), while field failures traced to stage bias at Albany, a flow-split error in Steamboat Slough, and static-roughness crest overshoots on the Lower Mississippi. Ensemble studies can therefore retain convective acceleration at 8.7\% extra cost per time step.
+\end{abstract}
+
+\section{The flood-routing tradeoff}
+
+Exact bed roughness, channel bathymetry, and tributary inflows are rarely known before a flood arrives. Quantifying forecast uncertainty therefore requires running tens to hundreds of simulations of the same river under perturbed parameters. To keep those ensembles fast and simple, many regional routing models drop convective (or all) momentum acceleration \citep{bates2010simple,yamazaki2011physically,neal2012subgrid}. Convective acceleration describes how water speeds up or slows down, exchanging pressure head and kinetic energy, as a channel narrows, widens, shoals, or deepens.
+
+Along uniform low-slope channels where bed slope, friction, and downstream water level set backwater profiles, dropping convective acceleration changes steady stage by less than 5~cm. Where channels constrict along coastal passes, spatial velocity gradients compete directly with bed slope and hydrostatic pressure \citep{lamb2012backwater,nittrouer2012spatial}. Across a synthetic 40~km constriction narrowing from 850 to 380~m, omitting convective acceleration underpredicted upstream stage by 32.7~cm at a steady 18,000~$\mathrm{m^3\,s^{-1}}$ and by 72.0~cm at the crest of a 72-hour flood pulse peaking at 22,000~$\mathrm{m^3\,s^{-1}}$ (Section~2, Figure~\ref{fig:observed}d). On the surveyed 398.5~km Lower Mississippi River at spring flood crest, convective omission shifted steady stage by up to 10.7~cm. Keeping convective acceleration inside \texttt{venant} adds 8.7\% to the cost of each finite-volume step (measured across 3,000 matched steps).
+
+Two existing solver families keep full momentum conservation, each with a distinct bottleneck. Implicit 1D CPU solvers such as SPRNT \citep{liu2014sprnt} advance all cells together by solving a coupled sparse linear system at every step. Large implicit time steps let one coarse run finish quickly, yet they damp unsteady waves, and parallel CPU ensembles still factorize a matrix per member on every step. Explicit two-dimensional (2D) GPU flood models such as LISFLOOD-FP~8.3 \citep{shaw2024lisflood} and SERGHEI-SWE \citep{caviedes2023serghei} advance local neighbor updates with no matrix solve and resolve 2D flow across wide floodplains. Across narrow 1D channel corridors, however, a 2D grid places four or more pixels across each channel width and shrinks the stable explicit time step in proportion to pixel size.
+
+We developed \texttt{venant} to run ensembles of full-momentum 1D river networks on one GPU without implicit matrix factorizations or 2D transverse-grid overhead. One C++20 engine compiles onto Linux NVIDIA CUDA GPUs, Apple-silicon Metal GPUs, and multicore CPUs, paired with a Python interface that reads public hydrography tables such as National Hydrography Dataset Plus (NHDPlus) networks. We show that concatenating up to 256 realizations into one contiguous GPU array ran 256 six-hour tidal simulations of the Sacramento--San Joaquin Delta in 0.53~s on an NVIDIA L40S GPU and 1.51~s on an Apple M3 Max laptop, and we evaluate the solver across four observed North American river networks.
+
+\section{How \texttt{venant} represents a river network}
+
+A 1D finite-volume model divides each channel reach into short cells of length $\Delta x$ (Figure~\ref{fig:physics}a,~b). Stored water volume in each cell changes through fluxes crossing its upstream and downstream faces plus lateral inflow. Momentum changes through those face fluxes plus gravity, bed friction, non-uniform bank pressure, and lateral momentum exchange. In every cell, \texttt{venant} tracks two conserved variables: total wetted cross-sectional area $A$ ($\mathrm{m^2}$) and signed volumetric discharge $Q$ ($\mathrm{m^3\,s^{-1}}$). Positive $Q$ points downstream along the reach. Negative $Q$ represents flow reversal when ocean tides push water inland \citep{savenije2005salinity} or when a rising mainstem backs water up a tributary.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig_schematic_physics.pdf}
+  \caption{Cross-sectional geometry, cell balance, and network connectivity in \texttt{venant}. (a)~Each cross-section separates an active trapezoidal channel ($A_{\mathrm{conv}}$, bottom width $B_0$, horizontal-to-vertical bank side slope $m$) that carries momentum from sloping off-channel dead storage above activation depth $H_s$. (b)~Uniform cells of length $\Delta x$ over uneven bed steps $z_b$ (outer neighbors truncated), showing face fluxes $F_{i\pm 1/2}$ carrying mass $Q$, momentum advection $Q^2/A_{\mathrm{conv}}$, and hydrostatic pressure $P(H)$, alongside internal gravity ($S_0$) and Manning bed drag ($n$) source terms (arrows not to scale). (c)~River networks connect reaches through upstream inflow ports, downstream tidal stage ports, dead-end reflecting walls, and three-way common-stage junctions ($\eta_J$, total inflow equal to total outflow).}
+  \label{fig:physics}
+\end{figure}
+
+Natural channels rarely fit inside simple rectangles once floodwaters spread onto benches or intertidal shoals. Each cell therefore separates active conveying area $A_{\mathrm{conv}}(H)$ from total wetted area $A(H)$ at depth $H = \eta - z_b$, where $\eta$ is water-surface elevation and $z_b$ is bed elevation (Figure~\ref{fig:physics}a). Below activation depth $H_s$, water fills a trapezoid of bottom width $B_0$ and horizontal-to-vertical bank side slope $m$ ($m = 0$ gives vertical walls). Above $H_s$, excess water enters sloping off-channel dead storage whose area grows as $(H - H_s)^2$. This storage absorbs flood volume and slows wave travel without inflating active channel velocity, though it carries no longitudinal momentum (omitting the main-channel-to-floodplain momentum exchange documented by \citet{knight1983flood}).
+
+Along a channel of smoothly varying width and slope, water volume and momentum (divided by constant water density $\rho$, with momentum correction coefficient $\beta = 1$ in all benchmarks here) obey the conservative 1D Saint-Venant equations,
+\begin{align}
+  \frac{\partial A}{\partial t} + \frac{\partial Q}{\partial x} &= q_{\ell}, \label{eq:ov_mass}\\
+  \frac{\partial Q}{\partial t} + \frac{\partial}{\partial x}\!\left(\frac{Q^2}{A_{\mathrm{conv}}} + P(H)\right) &= g\,A_{\mathrm{conv}}(S_0 - S_f) + \left.\frac{\partial P}{\partial x}\right|_{H} + U_{\ell}\,q_{\ell}. \label{eq:ov_mom}
+\end{align}
+Here $t$ is time, $g = 9.80665\ \mathrm{m\,s^{-2}}$ is gravitational acceleration, $P(H)$ is the cross-section-integrated hydrostatic pressure force per unit water density ($\mathrm{m^4\,s^{-2}}$), and $S_0 = -\partial z_b / \partial x$ is bed slope. The Manning friction slope is $S_f = n^2 Q|Q| / (A_{\mathrm{conv}}^2 R_h^{4/3})$ for roughness $n$ and hydraulic radius $R_h$. Lateral inflows $q_{\ell} > 0$ ($\mathrm{m^2\,s^{-1}}$) enter with zero streamwise velocity ($U_{\ell} = 0$), whereas diversions ($q_{\ell} < 0$) leave at channel velocity ($U_{\ell} = Q / A_{\mathrm{conv}}$). Equation~\eqref{eq:ov_mom} balances discharge rate of change and convective momentum flux $\partial_x(Q^2 / A_{\mathrm{conv}})$ against the depth-gradient hydrostatic pressure divergence $\partial_x P(H)$, gravity along the bed slope $g A_{\mathrm{conv}} S_0$, bank-width wall reaction $\partial P / \partial x|_{H}$, bed drag, and lateral momentum exchange.
+
+Surveyed riverbeds contain abrupt elevation and width steps. Computing bed slope and hydrostatic pressure separately across a step drives spurious currents even in a flat lake. Extending \citet{audusse2004fast} to width steps through a shared minimum interface section, \texttt{venant} reconstructs left and right water depths above the higher adjacent bed at every face. The factored hydrostatic pressure difference cancels to machine precision whenever the water surface is flat.
+
+Shallow rough beds create stiff Manning drag that acts faster than an explicit time step. At every step, \texttt{venant} solves the quadratic friction update analytically with a closed-form root. This update preserves the sign of the post-flux discharge and settles to zero on dry beds ($H \le 10^{-5}\ \mathrm{m}$). The first-order scheme treats each cell as a flat stair-step, so error halves when $\Delta x$ halves. A second-order option (\texttt{scheme="second"}) reconstructs sloped cell profiles with the monotonized-central (MC) slope limiter \citep{vanleer1977towards} and blends a two-stage time step between second-order integration in deep water and first-order damping in shallow rough water.
+
+River networks also branch, and in deltas they loop around islands (Figure~\ref{fig:physics}c). Wherever three reaches meet, \texttt{venant} solves for one shared water-surface elevation $\eta_J$ (a common-stage junction) that balances oriented branch flows ($\sum_{k=1}^{3} \sigma_k Q_k = 0$, where $\sigma_k = \pm 1$ sets outward reach orientation). A linearized outgoing-characteristic (Riemann-invariant) relation links each branch's flow to $\eta_J$. Dead-end sloughs reflect waves at solid walls, and open ports accept prescribed upstream discharge or downstream stage.
+
+\subsection{Verification and convective-acceleration test}
+
+We checked the discretization against exact analytical waves and an adaptive fourth-/fifth-order Runge--Kutta (RK45) integration of the gradually varied flow (GVF) equation. On smooth deep-water benchmarks where the time blend stays at second order, empirical spatial convergence rates reached $p = 0.99\text{--}1.00$ in first order and $p = 1.99\text{--}2.00$ in second order. Across a 40\% channel contraction and expansion ($B_0$ narrowing from 200 to 120~m and widening back to 200~m over 4~km), second-order stage root-mean-square error (RMSE) dropped from 15.91~mm at $\Delta x = 200\ \mathrm{m}$ to 0.070~mm at $\Delta x = 25\ \mathrm{m}$ (pre-asymptotic MC limiter switching settled toward $p = 2.1\text{--}2.2$).
+
+To isolate convective acceleration directly, we toggled only $\partial_x(Q^2 / A_{\mathrm{conv}})$ inside identical finite-volume integrations and RK45 GVF references. Across a synthetic 40~km coastal pass narrowing from 850 to 380~m at steady $Q = 18{,}000\ \mathrm{m^3\,s^{-1}}$ (maximum Froude number $\mathrm{Fr}_{\max} = 0.23$), second-order \texttt{venant} matched RK45 within 0.85~mm maximum error, whereas omitting convective acceleration underpredicted upstream stage by 32.7~cm (Figure~\ref{fig:observed}d). Routing an unsteady 72-hour flood pulse ($8{,}000 \to 22{,}000 \to 8{,}000\ \mathrm{m^3\,s^{-1}}$) through the same pass increased the upstream crest deficit to 72.0~cm (reflecting both higher peak $Q^2$ velocity head and unsteadiness). On the surveyed Lower Mississippi River with its 76\% delta-pass diversions active at the 35,113~$\mathrm{m^3\,s^{-1}}$ spring crest ($\mathrm{Fr}_{\max} = 0.17$), omitting convective acceleration shifted steady stage by up to 10.7~cm.
+
+\section{Testing on four real river networks}
+
+Real rivers add imperfect bathymetry, noisy gauges, and vertical datum shifts that synthetic benchmarks omit. We evaluated second-order \texttt{venant} on four observed North American networks: a confluence flood on the Mississippi and Ohio, a 154-reach basin flood built from public hydrography, tidal reversals in a looped delta, and a flood crest on the Lower Mississippi River (Figure~\ref{fig:observed}, Table~\ref{tab:rivers}). Across every test, we distinguished boundary forcing and fitted gauges from held-out gauges (not used for fitting) and report every gauge including the failures. The volume-balance residual, defined as net volume imbalance divided by gross boundary water throughput, stayed between $1.5 \times 10^{-12}$ and $7.3 \times 10^{-11}$ across all four systems.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig_observed_rivers.pdf}
+  \caption{Second-order \texttt{venant} reproduces observed multi-reach floods and tidal reversals while quantifying convective stage setup in a pass constriction. (a)~February--March 1985 Mississippi--Ohio confluence flood (135 U.S.\ Army Corps of Engineers [USACE] transects, NGVD29 datum), comparing held-out daily stage observations against uncalibrated $n = 0.035$ (solid; dashed first order at Cairo) and in-event calibrated USACE $n = 0.022$ (dotted at Thompson Landing). (b)~December 2025 Willamette Basin flood across 154 NHDPlus reaches from public U.S.\ Geological Survey (USGS) 3D Hydrography Program (3DHP) polygons, 3D Elevation Program (3DEP) elevations, and boundary acoustic Doppler current profiler (ADCP) surveys, showing the $1.0\times$ prior and 4-run roughness spread ($0.8\text{--}1.4\times n$) at held-out Salem and Corvallis. (c)~Eight-day window of the 16-day January--February 2025 Sacramento--San Joaquin Delta validation showing tidal reversals ($Q < 0$) and 4-run spread against USGS index-velocity ADCP discharge at the stage-forced Rio Vista port ($n = 0.028$). (d)~Synthetic 40~km coastal pass narrowing from 850 to 380~m at steady 18,000~$\mathrm{m^3\,s^{-1}}$, comparing \texttt{venant} and routing without convective acceleration against the RK45 GVF reference.}
+  \label{fig:observed}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\caption{Summary of the four observed river evaluations executed with second-order \texttt{venant} (\texttt{FP32+Kahan} GPU). Full gauge-by-gauge metrics appear in the companion technical report.}
+\label{tab:rivers}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.65cm}>{\raggedright\arraybackslash}p{2.35cm}>{\raggedright\arraybackslash}p{2.25cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+River and event & Primary inputs & Size and runtime & Held-out skill & Largest errors and candidate causes \\
+\midrule
+1985 Mississippi--Ohio (36~d) & 135 USACE transects, base $n = 0.035$ & 152~km, 305 cells (18.9~s M3 Max) & Stage RMSE: Cairo 0.48~m ($+7$~cm crest), Birds Point 0.76~m & Thompson Landing 1.73~m RMSE ($+1.89$~m crest; 0.55~m at cal.\ $n = 0.022$) \\
+\addlinespace[4pt]
+2025 Willamette Basin (16~d) & 154 NHDPlus, 3DHP, 3DEP, outlet vol.\ closure & 283~km, 808 cells $\times 4$ (11.2~s L40S) & Discharge NSE 0.943--0.969; demeaned stage RMSE 0.27--0.63~m & Albany raw stage NSE $-1.13$ ($-1.75$~m bias); Salem lag $+6.25$~h \\
+\addlinespace[4pt]
+2025 Sacramento--San Joaquin Delta (16~d) & 53 coalesced reaches, 12 junctions, $n = 0.028$ & 520 cells $\times 4$ (12.6~s L40S) & All 5 stage NSE 0.813--0.981; 4 of 5 discharge NSE 0.572--0.791 & Steamboat Slough discharge NSE $-0.40$ ($+163\ \mathrm{m^3\,s^{-1}}$); Rio Vista peaks 20--38\% low \\
+\addlinespace[4pt]
+2025 Lower Mississippi (54-d crest) & 798 bathymetric transects, Jan--Mar $n$ fit & 399~km, 1,601 cells (85.7~s M3 Max) & Pilottown stage-rise RMSE 0.14~m; Belle Chasse (held out in time) 0.62~m & Crest overshoot $+2.06$~m Baton Rouge, $+0.99$~m Belle Chasse (static $n$, batture flow) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+On the February--March 1985 Mississippi--Ohio confluence flood near Cairo, Illinois (Figure~\ref{fig:observed}a), we fit the geometry of a 152.3~km network (305 cells) to 135 surveyed USACE transects and ran 36 days in 18.9~s on an Apple M3 Max under uncalibrated base roughness ($n = 0.035$). Held-out daily stage RMSE was 0.48~m at Cairo (peak within 7~cm) and 0.76~m at Birds Point. Upstream at Thompson Landing, fixed $n = 0.035$ gave 1.73~m RMSE ($+1.69\ \mathrm{m}$ bias, $+1.89\ \mathrm{m}$ crest), comparable to the 1.97~m RMSE of the archived uncalibrated USACE Hydrologic Engineering Center River Analysis System (HEC-RAS) workshop model. Applying in-event calibrated USACE roughness ($n = 0.022$) lowered Thompson Landing RMSE to 0.55~m. This improvement is consistent with declining relative dune roughness ($\Delta / h$) as flood depth grows even though dunes persist \citep{julien1995bedform}, while unmodeled overbank conveyance and storage above Cairo and legacy NGVD29 datum uncertainty could also contribute to the $+1.69\ \mathrm{m}$ bias.
+
+For the December 2025 Willamette River Basin flood in Oregon (Figure~\ref{fig:observed}b), we built a 154-reach, 283.4~km network (808 cells, 6 junctions, since most NHDPlus reaches join serially) from public 3DHP polygons and 3DEP elevations tethered to bank rims minus a 4.51~m boundary-median incision offset, supplemented by NOAA's VDatum vertical datum transformation tool and boundary ADCP surveys. We scaled ungauged tributary runoff across $3{,}633\ \mathrm{km^2}$ to close 16-day total boundary volume at the Newberg outlet. This closure left hydrograph timing and shape unfitted at Corvallis, Albany, Salem, and the stage-forced Newberg port, while partly constraining interior volume biases ($+0.4$ to $+0.9\%$). A four-member roughness ensemble ($0.8\text{--}1.4\times n$) ran in 11.2~s on the L40S (21.5~s on the M3 Max). Under the $1.0\times$ prior, 15-minute discharge NSE \citep{nash1970river} was 0.962 at Corvallis, 0.969 at Albany, 0.943 at Salem, and 0.914 at Newberg, with crests within 1.75~h despite a $+6.25\ \mathrm{h}$ full-record cross-correlation lag at Salem. Demeaned stage RMSE stayed between 0.27 and 0.63~m, whereas raw stage NSE was 0.770 at Corvallis, 0.461 at Salem, and $-1.13$ at Albany, where a $-1.75\ \mathrm{m}$ mean stage bias (1.82~m raw versus 0.51~m demeaned RMSE) is provisionally attributed to local incision departing from the 4.51~m offset.
+
+In the Northern Sacramento--San Joaquin Delta (hereafter the Delta, Figure~\ref{fig:observed}c), 64 NHDPlus segments coalesced into 53 reaches (520 cells, 12 three-way junctions, 31 serial links, 4 dead-end wall sloughs, 1 upstream inflow at Freeport, and 3 downstream tidal stage ports, with Delta Cross Channel gates closed for winter and uniform $n = 0.028$). Over 16 days in January--February 2025, a four-member GPU ensemble finished in 12.6~s on the L40S (23.0~s on the M3 Max). Raw stage NSE across all five held-out interior gauges spanned 0.813 to 0.981 (0.13--0.34~m RMSE). Held-out discharge NSE was 0.791 in Sutter Slough, 0.711 below Georgiana Slough, 0.709 above the Delta Cross Channel, and 0.572 in Georgiana Slough. At the stage-forced Rio Vista port, discharge NSE was 0.849, while flood and ebb peaks fell 20--38\% short, consistent with unmodeled shipping-channel and toe-drain storage and index-velocity rating uncertainty during rapid reversals. Only Steamboat Slough had negative discharge skill (NSE $-0.40$, $+163\ \mathrm{m^3\,s^{-1}}$ excess), where candidate causes include both the common-stage junction (omitting branch-angle turning losses) and branch conveyance error from unsurveyed beds and uniform $n$.
+
+On the lower 398.5~km of the largely sand-bedded Mississippi River from Baton Rouge to East Jetty (1,601 cells, 798 bathymetric transects, 2008--2010 flood distributary flow shares from \citet{allison2012water}), we fit Manning roughness at Baton Rouge and Belle Chasse during low-to-moderate flow (January--March 2025) and ran without refitting across the 54-day spring flood crest peaking at $35{,}113\ \mathrm{m^3\,s^{-1}}$ (85.7~s on M3 Max). At held-out Pilottown, just upstream of the prescribed East Jetty Gulf stage boundary, stage rise above early-April level matched observations to 0.14~m RMSE. Stage RMSE at interior Belle Chasse (held out in time) was 0.62~m ($+0.99\ \mathrm{m}$ peak), and the Baton Rouge inflow port overshot by $+2.06\ \mathrm{m}$ (1.47~m RMSE). This overshoot is 10--$20\times$ larger than the 10.7~cm convective signal on this river and reflects processes absent from static-roughness 1D routing, including declining relative dune roughness ($\Delta / h$) as flow deepens \citep{julien1995bedform}, unmodeled batture conveyance and storage between levees, and multi-year bathymetric change, alongside Baton Rouge discharge-rating uncertainty.
+
+\FloatBarrier
+\section{How one GPU runs hundreds of river simulations in seconds}
+
+Small river networks leave a GPU idle. A 520-cell Delta mesh occupies fewer than 4\% of the 142 streaming multiprocessors (SMs) on an NVIDIA L40S GPU (Figure~\ref{fig:gpu}a). Meanwhile, explicit time steps stay short enough that surface gravity waves cannot cross a cell in one step (the Courant--Friedrichs--Lewy, or CFL, condition), so the 16-day Willamette and Delta simulations required 251,109 and 310,031--312,312 steps. Pausing to synchronize with the CPU on every step turns launch latency into the main bottleneck.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig_schematic_gpu.pdf}
+  \caption{GPU packing, on-device step batching, and Kahan compensation remove small-mesh latency and 32-bit volume drift in \texttt{venant}. (a)~Each tile represents a group of streaming multiprocessors (SMs); concatenating 256 parameter copies of the 520-cell Delta fills the GPU, cutting wall time from 256.0~ms per sequential launch to 2.09~ms per packed realization in the paired run ($122.2\times$; 2.07~ms in the 0.531~s headline run). (b)~On a shared wall-time axis, queuing 64--512 steps inside one Metal command buffer or CUDA Graph removes per-step CPU wait gaps, while 32-lane warp shuffles use lane~0 as a left halo lane and pass each cell's face flux $F$ to its neighbor through registers. (c)~Adding small area steps $\Delta A$ to a large river cross-section $A$ in plain 32-bit arithmetic truncates low-order binary mantissa bits ($1.17 \times 10^{-4}$ closed-basin drift over 200,000 steps); a 32-bit Kahan compensation term saves and recycles those bits, lowering drift to $5.05 \times 10^{-12}$ on CUDA at under 1\% runtime cost.}
+  \label{fig:gpu}
+\end{figure}
+
+Because \texttt{venant} stores cells, junctions, boundary series, and gauges in flat integer-indexed arrays without pointers, \texttt{solve\_ensemble} shifts index offsets and concatenates $M$ realizations of a $C$-cell network into one composite $(M \times C)$-cell array. Every kernel launch advances all $M$ rivers together under the tightest CFL time step across the ensemble. Across a 16-member Delta sweep ($0.7\text{--}1.5\times n$ and $0.75\text{--}1.35\times B_0$), sharing one time step added 1.37\% more steps than the median individual member needed (3.85\% when also shifting reach beds by $\pm 0.75\ \mathrm{m}$). To avoid per-step CPU stalls, each Apple Metal command buffer or pre-recorded NVIDIA CUDA Graph queues 64 to 512 steps on the device, while 32-lane warp register shuffles share interior face fluxes between neighboring cells (Figure~\ref{fig:gpu}b).
+
+Many workstation and inference GPUs, including the L40S, run 32-bit single precision (FP32) far faster than 64-bit double precision (FP64). On the L40S, native FP64 throughput is 1/64 of FP32, and our native \texttt{cuda-fp64} mode ran 6.2 to $17.3\times$ slower. Plain FP32 drifts over long floods, however. Each time a small area increment is added to a $10^4\ \mathrm{m^2}$ cross-section, the sum drops low-order binary mantissa bits (Figure~\ref{fig:gpu}c), causing $1.17 \times 10^{-4}$ relative volume drift over 200,000 steps in a closed test basin. We reduce this drift with Kahan compensated summation \citep{kahan1965pracniques}. Each cell's 32-bit area carries a 32-bit compensation term that stores dropped bits and adds them back on the next step (with ``fast-math'' compiler flags disabled so the compiler cannot fold the compensation away). Discharge stays in plain FP32 (matching FP64 to 0.0010--0.0025~$\mathrm{m^3\,s^{-1}}$ RMSE across 16-day field simulations). Adding Kahan compensation costs under 1\% of GPU runtime yet lowers 200,000-step closed-basin drift by 6.8 to 7.4 orders of magnitude ($5.05 \times 10^{-12}$ on L40S CUDA and $1.87 \times 10^{-11}$ on M3 Max Metal) and matches 16-day FP64 river stages to 0.49--4.71~$\mu\mathrm{m}$ RMSE on both GPUs.
+
+\subsection{Throughput and comparisons against existing solvers}
+
+We benchmarked \texttt{venant} on a Linux cluster node (one NVIDIA L40S GPU and 32 threads pinned to 16 physical AMD EPYC~9275F Zen~5 cores) and an Apple M3 Max MacBook Pro laptop (40-core Metal GPU sharing unified memory with 16 CPU cores). On the 520-cell Delta (6-hour tidal reversal), packing 256 realizations cut L40S wall time to 0.531~s (2.07~ms per run, $122.2\times$ faster than 65.53~s of sequential launches versus 0.536~s in the paired run, and $10.7\times$ faster than 32 FP64 EPYC processes at 5.678~s). On the M3 Max laptop, the same 256-member sweep finished in 1.513~s ($\approx 41\times$ faster than a 0.24~s single run and $5.35\times$ faster than 16 FP64 CPU processes at 8.092~s). Along a 923~km synthetic corridor (24-hour flood), 256 packed runs took 1.004~s on L40S ($11.3\times$ vs.\ 32 FP64 EPYC) and 1.890~s on M3 Max ($9.78\times$ vs.\ 16 FP64 CPU). On single meshes of 2.10 to 8.39 million cells, L40S ran 21.7--$36.6\times$ faster than 32-thread FP64 EPYC (18.4--$30.0\times$ vs.\ FP32 CPU) and M3 Max Metal ran 13.4--$16.8\times$ faster than 16 FP64 CPU threads ($11.6\times$ vs.\ FP32 CPU at 8.39 million cells). Below 640 second-order cells on unified memory, the CPU runs faster and \texttt{backend="auto"} selects it. Our portable CPU build compiled branching wet--dry loops to scalar instructions ($\approx 33\%$ of single-socket EPYC memory bandwidth), so these GPU-over-CPU speedups reflect hardware bandwidth, a $1.74\times$ smaller FP32+Kahan byte footprint than FP64, and an unvectorized CPU baseline (full memory-bandwidth rooflines and kernel ablations appear in \texttt{paper/arxiv/venant\_arxiv.tex}).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{fig_solver_landscape.pdf}
+  \caption{Packed 1D GPU execution outpaces 32-process implicit CPU ensembles across every tested time step while keeping discretization error near 0.5~mm. (a)~Discretization of the same river corridor by implicit 1D CPU (SPRNT), explicit 2D GPU raster (LISFLOOD-FP, blue channel band spanning 4--10 transverse pixels), and packed 1D GPU chains (\texttt{venant}); LISFLOOD-FP is evaluated separately on the Ritter dam break. (b)~Measured 64-member ensemble wall time versus discretization stage RMSE (each solver scored against its own refined 64-member reference: $3\times$ grid refinement for SPRNT and $9\times$ for \texttt{venant}, isolating discretization error from the 7.96~mm cross-code junction offset) on a 1,080-cell reversing Y-junction (1-hour event, $0.85\text{--}1.15\times n$).}
+  \label{fig:landscape}
+\end{figure}
+
+Against 2D LISFLOOD-FP~8.3 \citep{shaw2024lisflood} on the 15-second Ritter dry-bed dam break \citep{delestre2013swashes} (800 to 51,200 longitudinal cells), matched-order \texttt{venant} ran 1.39--$7.48\times$ faster in full command-line wall time across CUDA and Metal builds. In pure L40S GPU kernel time at 51,200 cells, \texttt{venant} ran $55.2\times$ faster in first order ($13.8\times$ per cell-step after dividing out LISFLOOD-FP's four transverse rows, at matched 0.725 versus 0.728~mm depth RMSE) and $106.6\times$ faster in second order ($26.7\times$ per raster cell, or $19.0\times$ per cell-step across 343 adaptive versus 480 fixed steps, at 0.115~mm RMSE versus 0.728--0.812~mm in LISFLOOD-FP).
+
+Against implicit 1D CPU solver SPRNT~1.3.7 \citep{liu2014sprnt} on a 1,080-cell reversing Y-junction (Figure~\ref{fig:landscape}b), a single coarse SPRNT run at $\Delta t = 30\text{--}60\ \mathrm{s}$ finished 1.52--$2.22\times$ faster than a single L40S run, at 20.6--30.4~mm of discretization RMSE against its own refined reference. On the 64-member ensemble, packed L40S \texttt{venant} finished in 0.320~s at 0.504~mm RMSE. It was $36.4\times$ faster than 32-process SPRNT at $\Delta t = 1.33\ \mathrm{s}$ (11.65~s and 10.50~mm RMSE, $20.8\times$ lower error) and $2.30\times$ faster even at $\Delta t = 60\ \mathrm{s}$ (0.74~s and 31.31~mm RMSE, $62.1\times$ lower error, or 19.8--$59.2\times$ against a matched $3\times$ \texttt{venant} reference). On the same 32-process EPYC CPU, \texttt{venant} finished in 4.65~s at 0.504~mm RMSE.
+
+\section{Choosing a river model and where 1D physics stops}
+
+No single hydraulic architecture fits every river problem (Table~\ref{tab:choice}). Two-dimensional GPU rasters such as LISFLOOD-FP~8.3 remain the right choice when floodwaters spill across unconfined floodplains with lateral overland momentum exchange. Established civil suites such as HEC-RAS remain standard where engineered hydraulic structures and agency workflows govern the study. For a single coarse 1D run where 20--30~mm of implicit wave damping is acceptable, SPRNT at 30--60~s time steps finishes 1.52--$2.22\times$ faster than launching one small network on a discrete GPU. Packed 1D GPU routing pays off when an Earth-science study requires 50 to 256 full-momentum runs across branched or looped channels, coastal constrictions, or reversing tides.
+
+\begin{table}[tbp]
+\centering
+\caption{Practical comparison of open-channel solver architectures for Earth-science workflows.}
+\label{tab:choice}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Solver class & Best suited for & 64--256-run ensembles & Primary limit \\
+\midrule
+Agency 1D/2D suite (e.g., HEC-RAS) & Engineered rivers, structures, regulatory floodplains & Slowest (GUI/CPU batch) & Heavy setup for large automated sweeps \\
+\addlinespace[4pt]
+Implicit 1D CPU (e.g., SPRNT) & Single coarse 1D network runs at large $\Delta t$ & Seconds to minutes across CPU pools & Implicit wave damping; per-step matrix solve \\
+\addlinespace[4pt]
+Explicit 2D GPU raster (e.g., LISFLOOD-FP) & Unconfined 2D floodplain inundation and avulsions & Scales with 2D raster cell count & $4\text{--}10\times$ transverse cells on narrow channels \\
+\addlinespace[4pt]
+Packed 1D GPU (\texttt{venant}) & Full-momentum 1D networks, reversing tides, parameter sweeps & 0.3--1.9~s on one cluster or laptop GPU & 1D cross-sections only; no 2D overland flow \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The core 1D solver evaluated here has four physical and numerical limits. Packed ensembles share one global CFL time step across all members, so one unusually short cell or deep-water outlier slows the whole batch (1.37--3.85\% overhead in our 16-member Delta sweep). In the benchmarked baseline commit, open-port and three-way junction closures required wet ($H > 10^{-5}\ \mathrm{m}$), subcritical flow ($\mathrm{Fr} = |U|/c < 1$, where $c$ is shallow-water wave speed) at open boundaries and halted the batch with diagnostics if any member dried a port (subsequent commits added a common-pool HLL fallback for dry and supercritical branches). Common-stage three-way junctions conserve mass across forks yet omit branch-angle momentum losses, one candidate cause of the $+163\ \mathrm{m^3\,s^{-1}}$ Steamboat Slough excess. Finally, fixed beds, static Manning roughness, dead off-channel storage without floodplain momentum exchange, and uniform water density exclude riverbed scour, stage-dependent bedform drag, batture conveyance, and estuarine salinity stratification.
+
+Packing 64 to 256 1D river realizations into one Kahan-compensated GPU array let a cluster GPU and a laptop GPU run full-momentum ensembles of the 520- to 1,080-cell networks and 923~km corridor tested here in 0.32 to 1.89~s, closing discrete volume bookkeeping to $1.5 \times 10^{-12}\text{--}7.3 \times 10^{-11}$ of gross boundary throughput. The four observed river tests placed the largest remaining 1D errors at sand-bed flood crests and at one distributary fork in Steamboat Slough, showing where bathymetry, floodplain conveyance, and stage-dependent roughness matter far more than solver precision. Within those bounds, ensemble studies can retain convective acceleration across coastal constrictions and reversing estuaries at 8.7\% extra cost per time step.
+
+\section*{Code and data availability}
+
+The \texttt{venant} C++20, Metal, CUDA, and Python codebase, verification tests, and benchmark scripts are open source under the GNU AGPL-3.0 license at \url{https://github.com/jameshgrn/venant}. Those scripts reproduce all four observed river benchmarks from archived USACE, USGS, 3DEP, Coastal National Elevation Database (CoNED), eHydro, and NOAA gauge records alongside NOAA's VDatum vertical datum transformation tool. Full technical methods, hardware roofline tables, and complete gauge metrics are archived in \texttt{paper/arxiv/venant\_arxiv.tex} within the same repository.
+
+{\small
+\bibliographystyle{plainnat}
+\bibliography{references}
+}
+
+\end{document}
