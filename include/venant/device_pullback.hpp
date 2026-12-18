@@ -5,15 +5,21 @@
 #ifdef __METAL_VERSION__
 #define VA_GLOBAL device
 #define VA_LOCAL threadgroup
+#define VA_THREAD thread
 #define VA_DEVICE
+#define VA_INLINE inline
 #define VA_SYNC threadgroup_barrier(metal::mem_flags::mem_threadgroup)
 #elif defined(__CUDACC__)
 #define VA_GLOBAL
 #define VA_LOCAL
+#define VA_THREAD
 #define VA_DEVICE __device__
+#define VA_INLINE __forceinline__
 #define VA_SYNC __syncthreads()
 #else
 #define VA_GLOBAL
+#define VA_THREAD
+#define VA_INLINE inline
 #endif
 
 namespace venant { namespace reverse {
@@ -129,7 +135,7 @@ template<class T> VA_DEVICE inline Cell<Dual<T>> active_cell(Cell<T> c, Index k)
             {c.manning,T(k==5)},c.cfl_dx,{c.storage_depth,T(k==6)},{c.storage_slope,T(k==7)}};
 }
 
-template<class T> VA_DEVICE inline Section<Dual<T>> active_section(Grid<T> w, Index i, Index sec_k) {
+template<class T> VA_DEVICE inline Section<Dual<T>> active_section(const VA_THREAD Grid<T>& w, Index i, Index sec_k) {
     if (!w.p.section_table_count) return inactive_section<Dual<T>>();
     const auto cs = w.nodes[i].section;
     if (cs.table_id == invalid_section || cs.table_id >= w.p.section_table_count) {
@@ -164,7 +170,7 @@ VA_DEVICE inline CellReconstruction<T> reconstruct(
     return {f,f};
 }
 
-template<class T> VA_DEVICE inline void prepare(Grid<T> w, Index i) {
+template<class T> VA_DEVICE VA_INLINE void prepare(const VA_THREAD Grid<T>& w, Index i) {
     if (i >= w.p.n) return;
     const auto links = w.nodes[i].links;
     const Index l = links.left & port_bit ? i : links.left;
@@ -201,14 +207,14 @@ template<class T, class SamplePtr, class Sec = NoSection> VA_DEVICE inline PortF
     return flux;
 }
 
-template<class T> VA_DEVICE inline T sensor_stage(Grid<T> w, Index sc) {
+template<class T> VA_DEVICE inline T sensor_stage(const VA_THREAD Grid<T>& w, Index sc) {
     if (sc == invalid_section) return T(0);
     const auto c = w.nodes[sc].cell;
     const auto st = w.state(sc);
     return c.bed + depth(c, st.area, w.section(sc));
 }
 
-template<class T> VA_DEVICE inline T struct_control_val(Grid<T> w, StructNode<T> st) {
+template<class T> VA_DEVICE inline T struct_control_val(const VA_THREAD Grid<T>& w, StructNode<T> st) {
     if (st.kind == weir_structure) return T(0);
     if (st.kind == culvert_structure || st.kind == bridge_structure) return st.base;
     if (st.sensor_cell != invalid_section && st.rtc_sample_count >= 2) {
@@ -223,7 +229,7 @@ template<class T> VA_DEVICE inline T struct_control_val(Grid<T> w, StructNode<T>
 
 template<class V, class T, class SecA = NoSection, class SecB = NoSection>
 VA_DEVICE inline StructureFlux<V> structure_group_eval(
-        Grid<T> w, ReconstructedFace<V> a, Port pa, ReconstructedFace<V> b, Port pb,
+        const VA_THREAD Grid<T>& w, ReconstructedFace<V> a, Port pa, ReconstructedFace<V> b, Port pb,
         Index leader, SecA sec_a = NoSection{}, SecB sec_b = NoSection{}) {
     const auto ca = face_geometry(a);
     const auto cb = face_geometry(b);
@@ -268,7 +274,7 @@ VA_DEVICE inline JunctionFlux<T> junction(
     return flux;
 }
 
-template<class T> VA_DEVICE inline PortFlux<T> value(Grid<T> w, Index i, Index side, Index other) {
+template<class T> VA_DEVICE inline PortFlux<T> value(const VA_THREAD Grid<T>& w, Index i, Index side, Index other) {
     const auto f = w.face(i,side);
     const auto sec_i = w.section(i);
     if (!(other & port_bit)) {
@@ -352,7 +358,7 @@ template<class T, class Sec = NoSection> VA_DEVICE inline Update<T> local_update
             compensated ? (a2-u.area)-y : T(0)};
 }
 
-template<class T> VA_DEVICE inline void evolve(Grid<T> w, Index i) {
+template<class T> VA_DEVICE VA_INLINE void evolve(const VA_THREAD Grid<T>& w, Index i) {
     if (i >= w.p.n) return;
     const auto link = w.nodes[i].links;
     const auto l = value(w,i,0,link.left), r = value(w,i,1,link.right);
@@ -372,7 +378,7 @@ template<class T> VA_DEVICE inline void evolve(Grid<T> w, Index i) {
     }
 }
 
-template<class T> VA_DEVICE inline void storage_forward(Grid<T> w, Index gid) {
+template<class T> VA_DEVICE VA_INLINE void storage_forward(const VA_THREAD Grid<T>& w, Index gid) {
     if (gid != 0 || !w.p.storage_count) return;
     const Index S = w.p.storage_count;
     const Index L = w.p.storage_link_count;
@@ -430,7 +436,7 @@ template<class T> VA_DEVICE inline void storage_forward(Grid<T> w, Index gid) {
 
 // One lane per scalar, no atomic scatter. The correction pass needs the
 // flux cotangent before the predictor can absorb the intermediate adjoint.
-template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
+template<class T> VA_DEVICE VA_INLINE void transpose_update(const VA_THREAD Grid<T>& w, Index gid) {
     // Keep each SIMD group on the same partial so inactive derivatives
     // can exit together, including unused source terms and bed elevation.
     const Index k = gid/w.p.n + (w.p.phase ? 11 : 0), i = gid%w.p.n;
@@ -476,12 +482,12 @@ template<class T> VA_DEVICE inline void transpose_update(Grid<T> w, Index gid) {
     }
 }
 
-template<class T> VA_DEVICE inline T port_dot(Grid<T> w, Port p, PortFlux<Dual<T>> f) {
+template<class T> VA_DEVICE inline T port_dot(const VA_THREAD Grid<T>& w, Port p, PortFlux<Dual<T>> f) {
     VA_GLOBAL const auto& n = w.nodes[p.cell];
     return (p.end ? T(-1) : T(1))*(n.flux[0]*f.mass.d+n.flux[1]*f.momentum.d);
 }
 
-template<class T> VA_DEVICE inline T face_section_bar(Grid<T> w, Index i, Index side, Index sec_k) {
+template<class T> VA_DEVICE inline T face_section_bar(const VA_THREAD Grid<T>& w, Index i, Index side, Index sec_k) {
     VA_GLOBAL const auto& n = w.nodes[i];
     const auto f = active_face(w.face(i, side), none);
     const auto sec_i = active_section(w, i, sec_k);
@@ -524,7 +530,7 @@ template<class T> VA_DEVICE inline T face_section_bar(Grid<T> w, Index i, Index 
     return port_dot(w, a, j.first) + port_dot(w, b, j.second) + port_dot(w, c, j.third);
 }
 
-template<class T> VA_DEVICE inline void transpose_faces(Grid<T> w, Index gid) {
+template<class T> VA_DEVICE VA_INLINE void transpose_faces(const VA_THREAD Grid<T>& w, Index gid) {
     const Index i = gid%w.p.n, field = gid/w.p.n;
     if (field >= 16) return;
     const Index side = field/8, k = field%8;
@@ -730,7 +736,7 @@ template<class T> VA_DEVICE inline T dot_face(VA_GLOBAL const T* b, Reconstructe
            b[4]*f.velocity.d + b[5]*f.pressure_correction.d + b[6]*f.storage_depth.d + b[7]*f.storage_slope.d;
 }
 
-template<class T> VA_DEVICE inline T from_stencil(Grid<T> w, Index i, Index j, Index k) {
+template<class T> VA_DEVICE inline T from_stencil(const VA_THREAD Grid<T>& w, Index i, Index j, Index k) {
     VA_GLOBAL const auto& n = w.nodes[j];
     const auto l = n.links.left & port_bit ? j : n.links.left;
     const auto r = n.links.right & port_bit ? j : n.links.right;
@@ -741,7 +747,7 @@ template<class T> VA_DEVICE inline T from_stencil(Grid<T> w, Index i, Index j, I
     return dot_face(n.face[0],v.left)+dot_face(n.face[1],v.right);
 }
 
-template<class T> VA_DEVICE inline void transpose_reconstruction(Grid<T> w, Index gid) {
+template<class T> VA_DEVICE VA_INLINE void transpose_reconstruction(const VA_THREAD Grid<T>& w, Index gid) {
     const Index i = gid%w.p.n, k = gid/w.p.n;
     const Index max_k = w.p.section_table_count ? 11 : 8;
     if (k >= max_k) return;
@@ -789,7 +795,7 @@ template<class T> VA_DEVICE inline void transpose_reconstruction(Grid<T> w, Inde
     else n.bar[k] = n.direct[k]+bar;
 }
 
-template<class T> VA_DEVICE inline void apply_rtc_sensors(Grid<T> w, Index gid) {
+template<class T> VA_DEVICE VA_INLINE void apply_rtc_sensors(const VA_THREAD Grid<T>& w, Index gid) {
     if (gid != 0) return;
     for (Index sid = 0; sid < w.p.struct_count; ++sid) {
         const auto st = w.structs[sid];
@@ -820,7 +826,7 @@ template<class T> VA_DEVICE inline void apply_rtc_sensors(Grid<T> w, Index gid) 
     }
 }
 
-template<class T> VA_DEVICE inline void inject_storage(Grid<T> w, Index gid) {
+template<class T> VA_DEVICE VA_INLINE void inject_storage(const VA_THREAD Grid<T>& w, Index gid) {
     if (gid != 0 || !w.p.storage_count) return;
     const Index S = w.p.storage_count;
     const Index sample = w.ticks[w.p.step].sample;
@@ -834,7 +840,7 @@ template<class T> VA_DEVICE inline void inject_storage(Grid<T> w, Index gid) {
     }
 }
 
-template<class T> VA_DEVICE inline void transpose_storage(Grid<T> w, Index gid) {
+template<class T> VA_DEVICE VA_INLINE void transpose_storage(const VA_THREAD Grid<T>& w, Index gid) {
     if (gid != 0 || !w.p.storage_count) return;
     const Index S = w.p.storage_count;
     const Index L = w.p.storage_link_count;
@@ -981,7 +987,7 @@ template<class T> VA_DEVICE inline void transpose_storage(Grid<T> w, Index gid) 
     }
 }
 
-template<class T> VA_DEVICE inline void inject(Grid<T> w, Index i) {
+template<class T> VA_DEVICE VA_INLINE void inject(const VA_THREAD Grid<T>& w, Index i) {
     if (i >= w.p.n) return;
     VA_GLOBAL auto& n = w.nodes[i];
     if (n.gauge == none) return;
@@ -1008,7 +1014,7 @@ template<class T> VA_DEVICE inline void inject(Grid<T> w, Index i) {
     n.bar[7] -= over*over*da;
 }
 
-template<class T> VA_DEVICE inline void transpose_time(Grid<T> w, Index lane, VA_LOCAL Peak<T>* partials) {
+template<class T> VA_DEVICE VA_INLINE void transpose_time(const VA_THREAD Grid<T>& w, Index lane, VA_LOCAL Peak<T>* partials) {
     VA_GLOBAL auto& event = w.clock[lane/group];
     lane %= group;
     Peak<T> a{T(0),T(0),T(0),event.begin};

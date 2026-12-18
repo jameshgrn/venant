@@ -1343,6 +1343,10 @@ public:
         }
         if (!initialized_) {
             VENANT_CUDA_CHECK(cudaSetDevice(device_id));
+            std::size_t stack_limit = 0;
+            if (cudaDeviceGetLimit(&stack_limit, cudaLimitStackSize) == cudaSuccess && stack_limit < 8192u) {
+                VENANT_CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 8192u));
+            }
             VENANT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
             VENANT_CUDA_CHECK(cudaEventCreate(&ev_start_));
             VENANT_CUDA_CHECK(cudaEventCreate(&ev_stop_));
@@ -1952,7 +1956,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     };
 
     CudaGraphHandle graph_handles[2];
-    const auto snapshot_bytes = input.cells.size()*(sizeof(State<T>)+(UseKahan ? sizeof(T) : 0));
+    const auto snapshot_bytes = align256(input.cells.size()*(sizeof(State<T>)+(UseKahan ? sizeof(T) : 0)));
     const auto capacity = Trajectory::effective_budget()/snapshot_bytes;
     const auto per_page = std::clamp<std::size_t>((8u << 20)/snapshot_bytes,1,32);
     std::shared_ptr<void> page;

@@ -666,3 +666,66 @@ def test_forward_and_adjoint_structures_v2_and_rtc_metal(scheme: venant.Scheme) 
         denom = max(1e-6, float(np.linalg.norm(g_cpu)))
         rel = float(np.linalg.norm(g_gpu - g_cpu)) / denom
         assert rel < 2e-2, f"{attr} Metal vs CPU mismatch: rel={rel:.4e}, cpu={g_cpu}, gpu={g_gpu}"
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("backend", ["cuda", "cuda-fp64"])
+@pytest.mark.parametrize("scheme", ["first", "second"])
+def test_forward_and_adjoint_structures_v2_and_rtc_cuda(backend: venant.Backend, scheme: venant.Scheme) -> None:
+    """CUDA FP32/FP64 forward and discrete adjoint match CPU across culverts, bridges, parallel dam, pump curves, and sensor-RTC."""
+    if not venant._core._cuda_available():
+        pytest.skip("CUDA GPU device not available")
+
+    net = _build_adjoint_v2_network()
+    case = net.to_case()
+    duration = 160.0
+    sample_interval = 40.0
+    n_times = len(venant.sample_times(duration, sample_interval))
+    n_gauges = len(case.gauges)
+    rng = np.random.default_rng(11)
+    cot_s = np.zeros((n_times, n_gauges), dtype=np.float64)
+    cot_q = np.zeros((n_times, n_gauges), dtype=np.float64)
+    cot_s[1:] = rng.uniform(0.5, 1.5, size=(n_times - 1, n_gauges))
+    cot_q[1:] = rng.uniform(-0.08, 0.08, size=(n_times - 1, n_gauges))
+
+    vjp_cpu = venant.case_vjp(
+        case,
+        duration=duration,
+        sample_interval=sample_interval,
+        cotangent_stage=cot_s,
+        cotangent_discharge=cot_q,
+        backend="cpu",
+        scheme=scheme,
+    )
+    vjp_gpu = venant.case_vjp(
+        case,
+        duration=duration,
+        sample_interval=sample_interval,
+        cotangent_stage=cot_s,
+        cotangent_discharge=cot_q,
+        backend=backend,
+        scheme=scheme,
+    )
+
+    if backend == "cuda-fp64":
+        np.testing.assert_allclose(vjp_gpu.forward.stage, vjp_cpu.forward.stage, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(vjp_gpu.forward.discharge, vjp_cpu.forward.discharge, rtol=1e-9, atol=1e-9)
+    else:
+        np.testing.assert_allclose(vjp_gpu.forward.stage, vjp_cpu.forward.stage, rtol=1e-3, atol=2e-3)
+        np.testing.assert_allclose(vjp_gpu.forward.discharge, vjp_cpu.forward.discharge, rtol=2e-3, atol=2e-2)
+
+    tol_g = 1e-8 if backend == "cuda-fp64" else 2e-2
+    for attr in (
+        "d_structure_crest",
+        "d_structure_width",
+        "d_structure_coeff",
+        "d_structure_base",
+        "d_boundary_samples",
+        "d_initial_area",
+        "d_bed",
+    ):
+        g_cpu = getattr(vjp_cpu, attr)
+        g_gpu = getattr(vjp_gpu, attr)
+        denom = max(1e-6, float(np.linalg.norm(g_cpu)))
+        rel = float(np.linalg.norm(g_gpu - g_cpu)) / denom
+        assert rel < tol_g, f"{attr} {backend} vs CPU mismatch: rel={rel:.4e}, cpu={g_cpu}, gpu={g_gpu}"
