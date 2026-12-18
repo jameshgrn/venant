@@ -452,3 +452,45 @@ def test_tabulated_sections_metal_forward_and_adjoint_match_cpu(scheme: venant.S
         denom = max(float(np.linalg.norm(g_cpu)), 1e-6)
         rel = float(np.linalg.norm(g_gpu - g_cpu)) / denom
         assert rel < 1e-3, f"Metal vs CPU VJP mismatch on {scheme} {attr}: rel={rel:.3e}"
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("backend", ["cuda", "cuda-fp64"])
+@pytest.mark.parametrize("scheme", ["first", "second"])
+def test_tabulated_sections_cuda_forward_and_adjoint_match_cpu(backend: venant.Backend, scheme: venant.Scheme) -> None:
+    if not venant._core._cuda_available():
+        pytest.skip("CUDA GPU device not available")
+
+    x, z, banks = _compound_transect()
+    sec = venant.CrossSection.from_transect(x, z, manning=(0.08, 0.025, 0.10), banks=banks, max_depth=8.0, bins=40)
+
+    n_cells = 12
+    bed = np.linspace(1.2, 0.6, n_cells)
+    net = venant.Network()
+    net.add_reach("main", dx=50.0, bed=bed, section=sec, initial_stage=bed + 4.4, initial_discharge=250.0)
+    net.add_pulse_boundary("main", "left", "discharge", base=250.0, amplitude=70.0, start=20.0, duration=120.0)
+    net.add_normal_boundary("main", "right", slope=5e-4)
+    net.add_gauge("g_mid", "main", distance_m=300.0)
+
+    res_cpu = net.solve(duration=200.0, sample_interval=40.0, backend="cpu", scheme=scheme)
+    res_gpu = net.solve(duration=200.0, sample_interval=40.0, backend=backend, scheme=scheme)
+
+    tol_s = 1e-10 if backend == "cuda-fp64" else 1e-4
+    tol_q = 1e-8 if backend == "cuda-fp64" else 5e-2
+    tol_v = 1e-10 if backend == "cuda-fp64" else 1e-6
+    assert res_gpu.volume_residual < tol_v
+    assert np.max(np.abs(res_gpu.stage - res_cpu.stage)) < tol_s
+    assert np.max(np.abs(res_gpu.discharge - res_cpu.discharge)) < tol_q
+
+    cot_s = np.zeros_like(res_cpu.stage)
+    cot_s[-1, 0] = 1.0
+    vjp_cpu = net.vjp(duration=200.0, sample_interval=40.0, cotangent_stage=cot_s, backend="cpu", scheme=scheme)
+    vjp_gpu = net.vjp(duration=200.0, sample_interval=40.0, cotangent_stage=cot_s, backend=backend, scheme=scheme)
+
+    tol_g = 1e-9 if backend == "cuda-fp64" else 1e-3
+    for attr in ("d_bed", "d_n_left", "d_n_main", "d_n_right"):
+        g_cpu = getattr(vjp_cpu, attr)
+        g_gpu = getattr(vjp_gpu, attr)
+        denom = max(float(np.linalg.norm(g_cpu)), 1e-6)
+        rel = float(np.linalg.norm(g_gpu - g_cpu)) / denom
+        assert rel < tol_g, f"{backend} vs CPU VJP mismatch on {scheme} {attr}: rel={rel:.3e}"

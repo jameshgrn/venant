@@ -581,3 +581,80 @@ def test_forward_and_adjoint_quasi2d_storage_metal(scheme: venant.Scheme) -> Non
         denom = max(1e-6, float(np.linalg.norm(g_cpu)))
         rel = float(np.linalg.norm(g_gpu - g_cpu)) / denom
         assert rel < 2e-2, f"{attr} Metal vs CPU mismatch: rel={rel:.4e}, cpu={g_cpu}, gpu={g_gpu}"
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("backend", ["cuda", "cuda-fp64"])
+@pytest.mark.parametrize("scheme", ["first", "second"])
+def test_forward_and_adjoint_quasi2d_storage_cuda(backend: venant.Backend, scheme: venant.Scheme) -> None:
+    """CUDA FP32/FP64 forward and discrete adjoint match CPU across Quasi-2D storage cells, breach, rainfall, and inter-basin links."""
+    if not venant._core._cuda_available():
+        pytest.skip("CUDA GPU device not available")
+
+    net = _build_adjoint_q2d_network()
+    case = net.to_case()
+    duration = 120.0
+    sample_interval = 30.0
+    n_times = len(venant.sample_times(duration, sample_interval))
+    n_gauges = len(case.gauges)
+    n_storage = len(case.storage_cells)
+
+    rng = np.random.default_rng(29)
+    cot_s = np.zeros((n_times, n_gauges), dtype=np.float64)
+    cot_q = np.zeros((n_times, n_gauges), dtype=np.float64)
+    cot_s[1:] = rng.uniform(0.4, 1.2, size=(n_times - 1, n_gauges))
+    cot_q[1:] = rng.uniform(-0.05, 0.05, size=(n_times - 1, n_gauges))
+    cot_ss = rng.uniform(0.5, 1.5, size=(n_times, n_storage))
+    cot_sv = rng.uniform(1e-4, 4e-4, size=(n_times, n_storage))
+
+    vjp_cpu = venant.case_vjp(
+        case,
+        duration=duration,
+        sample_interval=sample_interval,
+        cotangent_stage=cot_s,
+        cotangent_discharge=cot_q,
+        cotangent_storage_stage=cot_ss,
+        cotangent_storage_volume=cot_sv,
+        backend="cpu",
+        scheme=scheme,
+    )
+    vjp_gpu = venant.case_vjp(
+        case,
+        duration=duration,
+        sample_interval=sample_interval,
+        cotangent_stage=cot_s,
+        cotangent_discharge=cot_q,
+        cotangent_storage_stage=cot_ss,
+        cotangent_storage_volume=cot_sv,
+        backend=backend,
+        scheme=scheme,
+    )
+
+    if backend == "cuda-fp64":
+        np.testing.assert_allclose(vjp_gpu.forward.stage, vjp_cpu.forward.stage, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(vjp_gpu.forward.storage_stage, vjp_cpu.forward.storage_stage, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(
+            vjp_gpu.forward.storage_volume, vjp_cpu.forward.storage_volume, rtol=1e-10, atol=1e-8
+        )
+        assert vjp_gpu.forward.volume_residual < 1e-10
+    else:
+        np.testing.assert_allclose(vjp_gpu.forward.stage, vjp_cpu.forward.stage, rtol=1e-3, atol=2e-3)
+        np.testing.assert_allclose(vjp_gpu.forward.storage_stage, vjp_cpu.forward.storage_stage, rtol=1e-3, atol=2e-3)
+        np.testing.assert_allclose(vjp_gpu.forward.storage_volume, vjp_cpu.forward.storage_volume, rtol=2e-3, atol=5.0)
+        assert vjp_gpu.forward.volume_residual < 1e-4
+
+    tol_g = 1e-8 if backend == "cuda-fp64" else 2e-2
+    for attr in (
+        "d_storage_initial",
+        "d_storage_rainfall",
+        "d_storage_link_crest",
+        "d_storage_link_width",
+        "d_storage_link_coeff",
+        "d_initial_area",
+        "d_bed",
+    ):
+        g_cpu = getattr(vjp_cpu, attr)
+        g_gpu = getattr(vjp_gpu, attr)
+        denom = max(1e-6, float(np.linalg.norm(g_cpu)))
+        rel = float(np.linalg.norm(g_gpu - g_cpu)) / denom
+        assert rel < tol_g, f"{attr} {backend} vs CPU mismatch: rel={rel:.4e}, cpu={g_cpu}, gpu={g_gpu}"
