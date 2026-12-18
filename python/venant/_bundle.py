@@ -149,6 +149,7 @@ def schema_spec() -> dict[str, Any]:
         "units": {
             "length": "m",
             "area": "m2",
+            "volume": "m3",
             "discharge": "m3/s",
             "velocity": "m/s",
             "time": "s",
@@ -230,6 +231,30 @@ def schema_spec() -> dict[str, Any]:
                         "unit": "m3/s",
                         "default": 0.0,
                         "constraints": "must be 0 when dry",
+                    },
+                    "section_id": {
+                        "type": "int64",
+                        "required": False,
+                        "default": -1,
+                        "constraints": "-1 for trapezoidal; >= 0 references sections.table_id",
+                    },
+                    "n_left": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "s/m^(1/3)",
+                        "constraints": ">= 0; tabulated left overbank Manning n",
+                    },
+                    "n_main": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "s/m^(1/3)",
+                        "constraints": ">= 0; tabulated main-channel Manning n",
+                    },
+                    "n_right": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "s/m^(1/3)",
+                        "constraints": ">= 0; tabulated right overbank Manning n",
                     },
                 },
             },
@@ -495,6 +520,170 @@ def schema_spec() -> dict[str, Any]:
                     "value": {"type": "float64", "required": True, "unit": "m3/s or m2/s"},
                 },
             },
+            "sections": {
+                "description": (
+                    "Optional tabulated 3-zone compound cross-section headers referenced by cells.section_id; "
+                    "must be provided together with section_bins."
+                ),
+                "columns": {
+                    "table_id": {"type": "int64", "required": True, "constraints": "unique >= 0"},
+                    "dh": {"type": "float64", "required": True, "unit": "m", "constraints": "> 0"},
+                    "n_left": {"type": "float64", "required": True, "unit": "s/m^(1/3)", "constraints": ">= 0"},
+                    "n_main": {"type": "float64", "required": True, "unit": "s/m^(1/3)", "constraints": ">= 0"},
+                    "n_right": {"type": "float64", "required": True, "unit": "s/m^(1/3)", "constraints": ">= 0"},
+                    "bed_m": {"type": "float64", "required": False, "default": 0.0, "unit": "m"},
+                },
+            },
+            "section_bins": {
+                "description": (
+                    "Uniform depth-bin hydraulic lookup rows for tabulated sections; "
+                    "must be provided together with sections."
+                ),
+                "columns": {
+                    "table_id": {"type": "int64", "required": True, "constraints": "references sections.table_id"},
+                    "bin_index": {
+                        "type": "int64",
+                        "required": True,
+                        "constraints": "0..K-1 per table_id, >= 2 rows per table",
+                    },
+                    "area": {"type": "float64", "required": True, "unit": "m2"},
+                    "top_width": {"type": "float64", "required": True, "unit": "m"},
+                    "i1_over_g": {"type": "float64", "required": True, "unit": "m3"},
+                    "a_left": {"type": "float64", "required": True, "unit": "m2"},
+                    "a_right": {"type": "float64", "required": True, "unit": "m2"},
+                    "k0_left": {"type": "float64", "required": True, "unit": "m^(8/3)"},
+                    "k0_main": {"type": "float64", "required": True, "unit": "m^(8/3)"},
+                    "k0_right": {"type": "float64", "required": True, "unit": "m^(8/3)"},
+                },
+            },
+            "storage_cells": {
+                "description": (
+                    "Optional quasi-2D 0D floodplain storage basins; must be provided together with storage_curves."
+                ),
+                "columns": {
+                    "name": {"type": "string", "required": True, "constraints": "unique non-empty storage identifier"},
+                    "initial_volume_m3": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m3",
+                        "default": 0.0,
+                        "constraints": ">= 0; takes precedence over initial_stage_m when non-null",
+                    },
+                    "initial_stage_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "constraints": "inverted via storage_curves when initial_volume_m3 is omitted/null",
+                    },
+                    "rainfall_m3_s": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m3/s",
+                        "default": 0.0,
+                    },
+                },
+            },
+            "storage_curves": {
+                "description": (
+                    "Piecewise-linear elevation-volume hypsometric curves for storage_cells; "
+                    "must be provided together with storage_cells."
+                ),
+                "columns": {
+                    "name": {"type": "string", "required": True, "constraints": "references storage_cells.name"},
+                    "elevation_m": {
+                        "type": "float64",
+                        "required": True,
+                        "unit": "m",
+                        "constraints": "strictly increasing, >= 2 rows per storage cell",
+                    },
+                    "volume_m3": {
+                        "type": "float64",
+                        "required": True,
+                        "unit": "m3",
+                        "constraints": "strictly increasing, starting at 0.0",
+                    },
+                },
+            },
+            "storage_links": {
+                "description": (
+                    "Optional river-to-basin levee/breach links (mode='river') and inter-basin links (mode='basin')."
+                ),
+                "columns": {
+                    "name": {"type": "string", "required": False, "constraints": "unique when provided"},
+                    "mode": {"type": "string", "required": True, "enum": ["river", "basin"]},
+                    "kind": {
+                        "type": "string",
+                        "required": True,
+                        "enum": ["weir", "orifice", "breach", "culvert"],
+                    },
+                    "reach": {"type": "string", "required": "required when mode='river'"},
+                    "distance_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "constraints": "point river link location; cannot combine with start_m/end_m",
+                    },
+                    "start_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "constraints": "distributed river link interval start",
+                    },
+                    "end_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "constraints": "distributed river link interval end",
+                    },
+                    "source_storage": {
+                        "type": "string",
+                        "required": "required when mode='basin'",
+                        "constraints": "references storage_cells.name",
+                    },
+                    "target_storage": {
+                        "type": "string",
+                        "required": True,
+                        "constraints": "references storage_cells.name",
+                    },
+                    "crest": {"type": "float64", "required": True, "unit": "m"},
+                    "width": {
+                        "type": "float64",
+                        "required": True,
+                        "unit": "m",
+                        "constraints": ">= 0 (> 0 except initial breach width)",
+                    },
+                    "discharge_coeff": {
+                        "type": "float64",
+                        "required": False,
+                        "default": 0.58,
+                        "constraints": "> 0",
+                    },
+                    "aux0": {
+                        "type": "float64",
+                        "required": False,
+                        "default": 0.0,
+                        "constraints": "opening (m) for orifice/culvert; final_crest (m) for breach",
+                    },
+                    "aux1": {
+                        "type": "float64",
+                        "required": False,
+                        "default": 0.0,
+                        "constraints": "final_width (m) for breach; culvert_length (m) for culvert",
+                    },
+                    "aux2": {
+                        "type": "float64",
+                        "required": False,
+                        "default": 0.0,
+                        "constraints": "breach_start (s) for breach; manning for culvert",
+                    },
+                    "aux3": {
+                        "type": "float64",
+                        "required": False,
+                        "default": 0.0,
+                        "constraints": "breach_duration (s) for breach; loss_coeff for culvert",
+                    },
+                },
+            },
         },
         "output_hydrograph": {
             "description": "Long-format Arrow/Parquet/DuckDB table returned by `Result.to_arrow()`.",
@@ -514,6 +703,20 @@ def schema_spec() -> dict[str, Any]:
                 "discharge_m3_s": {"type": "float64", "nullable": False, "unit": "m3/s"},
                 "velocity_m_s": {"type": "float64", "nullable": False, "unit": "m/s"},
                 "froude": {"type": "float64", "nullable": False, "unit": "1"},
+            },
+        },
+        "output_storage": {
+            "description": "Long-format Arrow/Parquet/DuckDB table returned by `Result.storage_to_arrow()`.",
+            "columns": {
+                "timestamp": {
+                    "type": "timestamp[ns, tz=UTC]",
+                    "nullable": False,
+                    "present": "included when Network/Result has a non-null epoch",
+                },
+                "time_s": {"type": "float64", "nullable": False, "unit": "s"},
+                "storage": {"type": "string", "nullable": False},
+                "stage_m": {"type": "float64", "nullable": False, "unit": "m"},
+                "volume_m3": {"type": "float64", "nullable": False, "unit": "m3"},
             },
         },
     }

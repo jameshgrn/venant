@@ -184,17 +184,114 @@ def result_to_xarray(result: Result) -> xr.Dataset:
     }
     if result.epoch is not None:
         attrs["epoch"] = format_epoch_iso(result.epoch)
+    data_vars: dict[str, Any] = {
+        "stage": (("time", "gauge"), result.stage, {"units": "m"}),
+        "depth": (("time", "gauge"), result.depth, {"units": "m"}),
+        "discharge": (("time", "gauge"), result.discharge, {"units": "m3 s-1"}),
+        "velocity": (("time", "gauge"), result.velocity, {"units": "m s-1"}),
+        "froude": (("time", "gauge"), result.froude, {"units": "1"}),
+    }
+    if result.storage_names:
+        coords["storage"] = ("storage", list(result.storage_names))
+        data_vars["storage_stage"] = (("time", "storage"), result.storage_stage, {"units": "m"})
+        data_vars["storage_volume"] = (("time", "storage"), result.storage_volume, {"units": "m3"})
     return xr.Dataset(
-        data_vars={
-            "stage": (("time", "gauge"), result.stage, {"units": "m"}),
-            "depth": (("time", "gauge"), result.depth, {"units": "m"}),
-            "discharge": (("time", "gauge"), result.discharge, {"units": "m3 s-1"}),
-            "velocity": (("time", "gauge"), result.velocity, {"units": "m s-1"}),
-            "froude": (("time", "gauge"), result.froude, {"units": "1"}),
-        },
+        data_vars=data_vars,
         coords=coords,
         attrs=attrs,
     )
+
+
+def result_storage_to_dict(result: Result) -> dict[str, np.ndarray]:
+    """Flatten `Result` storage-cell hydrographs into time-major 1D NumPy columns."""
+    storage_count = len(result.storage_names)
+    time_count = len(result.times)
+    if storage_count > 0:
+        expected = (time_count, storage_count)
+        if result.storage_stage.shape != expected or result.storage_volume.shape != expected:
+            raise ValueError(
+                f"storage arrays must have shape {expected}, got "
+                f"storage_stage={result.storage_stage.shape}, storage_volume={result.storage_volume.shape}"
+            )
+        times = np.repeat(np.asarray(result.times, dtype=np.float64), storage_count)
+        names = np.tile(np.array(result.storage_names, dtype=object), time_count)
+        stage_flat = np.ascontiguousarray(result.storage_stage, dtype=np.float64).ravel()
+        vol_flat = np.ascontiguousarray(result.storage_volume, dtype=np.float64).ravel()
+    else:
+        times = np.empty(0, dtype=np.float64)
+        names = np.empty(0, dtype=object)
+        stage_flat = np.empty(0, dtype=np.float64)
+        vol_flat = np.empty(0, dtype=np.float64)
+    out: dict[str, np.ndarray] = {}
+    ts = result.timestamps
+    if ts is not None:
+        out["timestamp"] = np.repeat(ts, storage_count) if storage_count > 0 else np.empty(0, dtype="datetime64[ns]")
+    out.update(
+        {
+            "time_s": times,
+            "storage": names,
+            "stage_m": stage_flat,
+            "volume_m3": vol_flat,
+        }
+    )
+    return out
+
+
+def result_storage_to_arrow(result: Result) -> pa.Table:
+    """Convert `Result` storage-cell hydrographs to a typed PyArrow table with solver run metadata."""
+    import pyarrow as pa
+
+    cols = result_storage_to_dict(result)
+    fields: list[pa.Field] = []
+    arrays: list[pa.Array] = []
+    if "timestamp" in cols:
+        fields.append(pa.field("timestamp", pa.timestamp("ns", tz="UTC"), nullable=False))
+        arrays.append(pa.array(cols["timestamp"], type=pa.timestamp("ns", tz="UTC")))
+    fields.extend(
+        [
+            pa.field("time_s", pa.float64(), nullable=False),
+            pa.field("storage", pa.string(), nullable=False),
+            pa.field("stage_m", pa.float64(), nullable=False),
+            pa.field("volume_m3", pa.float64(), nullable=False),
+        ]
+    )
+    metadata = {
+        "device": result.device,
+        "steps": str(result.steps),
+        "gpu_seconds": repr(result.gpu_seconds),
+        "boundary_volume": repr(result.boundary_volume),
+        "gross_boundary_volume": repr(result.gross_boundary_volume),
+        "volume_residual": repr(result.volume_residual),
+    }
+    if result.epoch is not None:
+        metadata["epoch"] = format_epoch_iso(result.epoch)
+    schema = pa.schema(fields, metadata=metadata)
+    arrays.extend(
+        [
+            pa.array(cols["time_s"], type=pa.float64()),
+            pa.array(cols["storage"], type=pa.string()),
+            pa.array(cols["stage_m"], type=pa.float64()),
+            pa.array(cols["volume_m3"], type=pa.float64()),
+        ]
+    )
+    return pa.Table.from_arrays(arrays, schema=schema)
+
+
+def result_storage_to_dataframe(result: Result) -> pd.DataFrame:
+    """Convert `Result` storage-cell hydrographs to a tidy Pandas DataFrame."""
+    import pandas as pd
+
+    return pd.DataFrame(result_storage_to_dict(result))
+
+
+def result_storage_to_polars(result: Result) -> pl.DataFrame:
+    """Convert `Result` storage-cell hydrographs to a tidy Polars DataFrame via Arrow."""
+    import polars as pl
+
+    df = pl.from_arrow(result_storage_to_arrow(result))
+    if not isinstance(df, pl.DataFrame):
+        raise TypeError(f"expected Polars DataFrame from Arrow table, got {type(df).__name__}")
+    return df
 
 
 def _arrow_table_to_columns(pa_table: pa.Table) -> dict[str, np.ndarray]:

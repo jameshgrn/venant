@@ -1,4 +1,5 @@
-"""Lazy first-order bridges. Both return stage, discharge, final area and final discharge.
+"""Lazy first-order bridges. Return stage, discharge, final area and final discharge
+(plus storage stage and storage volume when `include_storage=True`).
 
 Pass a Case and a mapping from VJP field names without the d_ prefix to
 floating tensors, e.g. torch_solve(case, {"bed": z}, duration=60, sample_interval=10).
@@ -33,6 +34,11 @@ _FIELDS = {
     "n_left": ("cell_sections", "n_left"),
     "n_main": ("cell_sections", "n_main"),
     "n_right": ("cell_sections", "n_right"),
+    "storage_initial": ("storage_cells", "initial_volume"),
+    "storage_rainfall": ("storage_cells", "rainfall"),
+    "storage_link_crest": ("storage_links", "crest"),
+    "storage_link_width": ("storage_links", "width"),
+    "storage_link_coeff": ("storage_links", "discharge_coeff"),
 }
 
 
@@ -71,14 +77,20 @@ def _snapshot_case(case: Case) -> Case:
         cell_sections=case.cell_sections.copy(),
         section_tables=case.section_tables.copy(),
         section_bins=case.section_bins.copy(),
+        storage_cells=case.storage_cells.copy(),
+        storage_links=case.storage_links.copy(),
     )
 
 
-def _outputs(f: Result) -> tuple[np.ndarray, ...]:
+def _outputs(f: Result, *, include_storage: bool = False) -> tuple[np.ndarray, ...]:
+    if include_storage:
+        return f.stage, f.discharge, f.final_area, f.final_discharge, f.storage_stage, f.storage_volume
     return f.stage, f.discharge, f.final_area, f.final_discharge
 
 
-def torch_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tuple[Any, ...]:
+def torch_solve(
+    case: Case, parameters: Mapping[str, Any], *, include_storage: bool = False, **options: Any
+) -> tuple[Any, ...]:
     """Use the native trajectory for torch.autograd, including repeated pullbacks."""
     torch = import_module("torch")
     names = _inputs(case, parameters)
@@ -94,7 +106,8 @@ def torch_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tu
             data = tuple(x.detach().cpu().double().numpy() for x in args)
             ctx.record = _Recording(_apply(case, names, data), None, **options)
             return tuple(
-                torch.as_tensor(x, device=args[0].device, dtype=args[0].dtype) for x in _outputs(ctx.record.forward)
+                torch.as_tensor(x, device=args[0].device, dtype=args[0].dtype)
+                for x in _outputs(ctx.record.forward, include_storage=include_storage)
             )
 
         @staticmethod
@@ -112,7 +125,9 @@ def torch_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tu
     return Solve.apply(*values)
 
 
-def jax_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tuple[Any, ...]:
+def jax_solve(
+    case: Case, parameters: Mapping[str, Any], *, include_storage: bool = False, **options: Any
+) -> tuple[Any, ...]:
     """JIT-compatible custom VJP. Pure callbacks recompute the primal in backward."""
     jax = import_module("jax")
     base_case = _snapshot_case(case)
@@ -127,15 +142,18 @@ def jax_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tupl
     dtype = values[0].dtype
     if not all(np.issubdtype(x.dtype, np.floating) and x.dtype == dtype for x in values):
         raise ValueError("provide JAX arrays of a common floating dtype")
-    shape = (len(sample_times(options["duration"], options["sample_interval"])), len(base_case.gauges))
-    outputs = tuple(
-        jax.ShapeDtypeStruct(s, dtype) for s in (shape, shape, base_case.initial.shape, base_case.initial.shape)
-    )
+    time_count = len(sample_times(options["duration"], options["sample_interval"]))
+    shape = (time_count, len(base_case.gauges))
+    out_shapes: tuple[tuple[int, ...], ...] = (shape, shape, base_case.initial.shape, base_case.initial.shape)
+    if include_storage:
+        storage_shape = (time_count, len(base_case.storage_cells))
+        out_shapes = (*out_shapes, storage_shape, storage_shape)
+    outputs = tuple(jax.ShapeDtypeStruct(s, dtype) for s in out_shapes)
     gradients = tuple(jax.ShapeDtypeStruct(x.shape, dtype) for x in values)
 
     def primal(*xs):
         result = solve(_apply(base_case, names, xs), **options)
-        return tuple(x.astype(dtype, copy=False) for x in _outputs(result))
+        return tuple(x.astype(dtype, copy=False) for x in _outputs(result, include_storage=include_storage))
 
     def transpose(xs, cots):
         g = case_vjp(
@@ -144,6 +162,8 @@ def jax_solve(case: Case, parameters: Mapping[str, Any], **options: Any) -> tupl
             cotangent_discharge=cots[1],
             cotangent_final_area=cots[2],
             cotangent_final_discharge=cots[3],
+            cotangent_storage_stage=cots[4] if include_storage else None,
+            cotangent_storage_volume=cots[5] if include_storage else None,
             **options,
         )
         return tuple(getattr(g, "d_" + k).astype(dtype, copy=False) for k in names)

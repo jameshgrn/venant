@@ -546,3 +546,104 @@ def test_mcp_and_cli_subprocess_stdio() -> None:
     assert responses[1]["result"] == {}
     assert len(responses[2]["result"]["tools"]) == 5
     assert responses[3]["result"]["isError"] is False
+
+
+def test_schema_spec_sections_and_storage_plus_cli_mcp_storage_sql(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spec = schema_spec()
+    tables = spec["input_tables"]
+    for key in ("sections", "section_bins", "storage_cells", "storage_curves", "storage_links"):
+        assert key in tables
+    for col in ("section_id", "n_left", "n_main", "n_right"):
+        assert col in tables["cells"]["columns"]
+    assert spec["units"]["volume"] == "m3"
+    assert set(spec["output_storage"]["columns"]) == {"timestamp", "time_s", "storage", "stage_m", "volume_m3"}
+
+    net = venant.Network()
+    net.add_reach("main", dx=50.0, bed=0.0, width=10.0, manning=0.025, initial_stage=2.8, cells=8)
+    net.add_pulse_boundary("main", "left", "discharge", base=20.0)
+    net.add_pulse_boundary("main", "right", "stage", base=2.4)
+    net.add_gauge("mid", "main", distance_m=200.0)
+    net.add_storage_cell("polder", elevations=[1.0, 4.0], volumes=[0.0, 15000.0], initial_volume=0.0, rainfall=2.0)
+    net.add_levee_link("main", "polder", crest=2.2, length=30.0, distance_m=200.0)
+
+    bundle_dir = tmp_path / "storage_bundle"
+    save_network(net, bundle_dir)
+
+    sql = "SELECT storage, MAX(volume_m3) AS peak_vol FROM storage GROUP BY storage"
+    assert (
+        cli_main(
+            [
+                "solve",
+                str(bundle_dir),
+                "--duration",
+                "120",
+                "--sample-interval",
+                "60",
+                "--backend",
+                "cpu",
+                "--sql",
+                sql,
+            ]
+        )
+        == 0
+    )
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["ok"] is True
+    assert cli_out["storage_cells"] == ["polder"]
+    assert cli_out["query_rows"][0]["storage"] == "polder"
+    assert cli_out["query_rows"][0]["peak_vol"] > 200.0
+
+    inline_tables = {
+        "cells": [
+            {"reach": "main", "dx": 50.0, "bed": 0.0, "width": 10.0, "manning": 0.025, "initial_stage": 2.8}
+            for _ in range(6)
+        ],
+        "boundaries": [
+            {"reach": "main", "end": "left", "kind": "discharge", "base": 20.0},
+            {"reach": "main", "end": "right", "kind": "stage", "base": 2.4},
+        ],
+        "gauges": [{"name": "mid", "reach": "main", "distance_m": 150.0}],
+        "storage_cells": [{"name": "basin_a", "initial_volume_m3": 0.0, "rainfall_m3_s": 1.5}],
+        "storage_curves": [
+            {"name": "basin_a", "elevation_m": 1.0, "volume_m3": 0.0},
+            {"name": "basin_a", "elevation_m": 4.0, "volume_m3": 15000.0},
+        ],
+        "storage_links": [
+            {
+                "name": "lev",
+                "mode": "river",
+                "kind": "weir",
+                "reach": "main",
+                "distance_m": 150.0,
+                "target_storage": "basin_a",
+                "crest": 2.2,
+                "width": 25.0,
+            }
+        ],
+    }
+    mcp_resp = handle_mcp_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "venant_solve",
+                "arguments": {
+                    "tables": inline_tables,
+                    "duration": 120.0,
+                    "sample_interval": 60.0,
+                    "backend": "cpu",
+                    "sql": sql,
+                },
+            },
+        }
+    )
+    assert mcp_resp is not None
+    assert mcp_resp["result"]["isError"] is False
+    mcp_payload = json.loads(mcp_resp["result"]["content"][0]["text"])
+    assert mcp_payload["storage_cells"] == ["basin_a"]
+    assert mcp_payload["query_rows"][0]["storage"] == "basin_a"
+    assert mcp_payload["query_rows"][0]["peak_vol"] > 150.0

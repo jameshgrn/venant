@@ -1009,10 +1009,34 @@ class Result:
         return result_to_polars(self)
 
     def to_xarray(self) -> xr.Dataset:
-        """Return an xarray Dataset indexed by `(time, gauge)`."""
+        """Return an xarray Dataset indexed by `(time, gauge)` (and `storage` when present)."""
         from ._tabular import result_to_xarray
 
         return result_to_xarray(self)
+
+    def storage_to_dict(self) -> dict[str, np.ndarray]:
+        """Return time-major 1D NumPy columns for all sampled storage-cell hydrographs."""
+        from ._tabular import result_storage_to_dict
+
+        return result_storage_to_dict(self)
+
+    def storage_to_arrow(self) -> pa.Table:
+        """Return a typed PyArrow table of sampled storage-cell hydrographs for DuckDB/Parquet workflows."""
+        from ._tabular import result_storage_to_arrow
+
+        return result_storage_to_arrow(self)
+
+    def storage_to_dataframe(self) -> pd.DataFrame:
+        """Return a tidy Pandas DataFrame of sampled storage-cell hydrographs."""
+        from ._tabular import result_storage_to_dataframe
+
+        return result_storage_to_dataframe(self)
+
+    def storage_to_polars(self) -> pl.DataFrame:
+        """Return a tidy Polars DataFrame of sampled storage-cell hydrographs."""
+        from ._tabular import result_storage_to_polars
+
+        return result_storage_to_polars(self)
 
 
 def _metal_available() -> bool:

@@ -47,12 +47,13 @@ def _json_safe(value: Any) -> Any:
 
 
 def _query_result_sql(result: Result, sql: str) -> list[dict[str, Any]]:
-    """Run a DuckDB SQL query over `res` (registered as an Arrow table) and return JSON-safe row dicts."""
+    """Run a DuckDB SQL query over `res` and `storage` Arrow tables and return JSON-safe row dicts."""
     import duckdb
 
     con = duckdb.connect()
     try:
         con.register("res", result.to_arrow())
+        con.register("storage", result.storage_to_arrow())
         rel = con.sql(sql)
         if rel is None:
             return []
@@ -95,6 +96,8 @@ def _solve_payload(
         "gauges": list(res.gauge_names),
         "sample_count": len(res.times),
     }
+    if res.storage_names:
+        payload["storage_cells"] = list(res.storage_names)
     if output is not None:
         import pyarrow.parquet as pq
 
@@ -175,7 +178,7 @@ def _build_parser() -> _JsonArgumentParser:
     solve_p.add_argument("--max-step", type=float, default=180.0, help="Maximum time step in seconds.")
     solve_p.add_argument("--cfl", type=float, default=0.45, help="CFL safety number.")
     solve_p.add_argument("--output", default=None, help="Optional Parquet output path for sampled hydrographs.")
-    solve_p.add_argument("--sql", default=None, help="Optional DuckDB SQL query over table `res`.")
+    solve_p.add_argument("--sql", default=None, help="Optional DuckDB SQL query over tables `res` and `storage`.")
 
     return parser
 

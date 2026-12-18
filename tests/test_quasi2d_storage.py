@@ -240,6 +240,117 @@ def test_quasi2d_bundle_roundtrip_and_ensembles(tmp_path: Path) -> None:
     np.testing.assert_allclose(ens_multi.results[1].storage_volume, res_orig.storage_volume, atol=1e-12, rtol=1e-12)
 
 
+def test_storage_tabular_arrow_duckdb_and_xarray_exports() -> None:
+    """Result and EnsembleResult export storage hydrographs to dict, Arrow, DuckDB, Pandas, Polars, and xarray."""
+    import duckdb
+    import pandas as pd
+    import polars as pl
+
+    net = venant.Network(epoch="2025-05-01T00:00:00Z")
+    net.add_reach("main", dx=50.0, bed=np.linspace(0.5, 0.0, 10), width=10.0, manning=0.025, initial_stage=2.6)
+    net.add_pulse_boundary("main", "left", "discharge", base=25.0)
+    net.add_pulse_boundary("main", "right", "stage", base=2.2)
+    net.add_gauge("mid", "main", distance_m=250.0)
+    net.add_storage_cell("fp1", elevations=[0.8, 4.0], volumes=[0.0, 16000.0], initial_stage=1.8, rainfall=1.0)
+    net.add_storage_cell("fp2", elevations=[0.6, 4.0], volumes=[0.0, 12000.0], initial_volume=200.0)
+    net.add_levee_link("main", "fp1", crest=2.1, length=40.0, distance_m=250.0)
+    net.add_storage_link("fp1", "fp2", crest=1.2, width=5.0, kind="orifice", opening=0.5)
+
+    res = net.solve(duration=180.0, sample_interval=60.0, backend="cpu", scheme="second")
+    arrow_tbl = res.storage_to_arrow()
+    assert arrow_tbl.column_names == ["timestamp", "time_s", "storage", "stage_m", "volume_m3"]
+    assert arrow_tbl.num_rows == len(res.times) * 2
+    assert arrow_tbl.schema.metadata is not None
+    assert arrow_tbl.schema.metadata[b"epoch"] == b"2025-05-01T00:00:00Z"
+
+    con = duckdb.connect()
+    try:
+        rows = con.sql(
+            "SELECT storage, MAX(stage_m) AS peak_stage, MAX(volume_m3) AS peak_vol "
+            "FROM arrow_tbl GROUP BY storage ORDER BY storage"
+        ).fetchall()
+    finally:
+        con.close()
+    assert [r[0] for r in rows] == ["fp1", "fp2"]
+    assert rows[0][1] == pytest.approx(float(np.max(res.storage_stage[:, 0])))
+    assert rows[1][2] == pytest.approx(float(np.max(res.storage_volume[:, 1])))
+
+    df_pd = res.storage_to_dataframe()
+    assert isinstance(df_pd, pd.DataFrame)
+    assert list(df_pd.columns) == ["timestamp", "time_s", "storage", "stage_m", "volume_m3"]
+    assert len(df_pd) == len(res.times) * 2
+
+    df_pl = res.storage_to_polars()
+    assert isinstance(df_pl, pl.DataFrame)
+    assert df_pl.columns == ["timestamp", "time_s", "storage", "stage_m", "volume_m3"]
+    assert df_pl.height == len(res.times) * 2
+
+    ds = res.to_xarray()
+    assert list(ds.coords["storage"].values) == ["fp1", "fp2"]
+    np.testing.assert_allclose(ds["storage_stage"].values, res.storage_stage)
+    np.testing.assert_allclose(ds["storage_volume"].values, res.storage_volume)
+
+    # Empty storage case returns typed 0-row tables and omits xarray storage dim.
+    net_1d = venant.Network()
+    net_1d.add_reach("r", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=6)
+    net_1d.add_wall("r", "left")
+    net_1d.add_wall("r", "right")
+    net_1d.add_gauge("g", "r", distance_m=150.0)
+    res_1d = net_1d.solve(duration=60.0, sample_interval=30.0, backend="cpu")
+    empty_arrow = res_1d.storage_to_arrow()
+    assert empty_arrow.column_names == ["time_s", "storage", "stage_m", "volume_m3"]
+    assert empty_arrow.num_rows == 0
+    assert res_1d.storage_to_dataframe().empty
+    assert res_1d.storage_to_polars().height == 0
+    assert "storage" not in res_1d.to_xarray().coords
+
+    # Ensemble storage exports + DuckDB aggregation + xarray 3D storage vars.
+    ens = venant.sweep_ensemble(
+        net,
+        {"run_id": ["low_n", "high_n"], "manning_scale": [0.9, 1.1]},
+        duration=180.0,
+        sample_interval=60.0,
+        backend="cpu",
+    )
+    ens_arrow = ens.storage_to_arrow()
+    assert ens_arrow.column_names == ["run_id", "timestamp", "time_s", "storage", "stage_m", "volume_m3"]
+    assert ens_arrow.num_rows == 2 * len(res.times) * 2
+    assert len(ens.storage_to_dataframe()) == ens_arrow.num_rows
+    assert ens.storage_to_polars().height == ens_arrow.num_rows
+
+    con = duckdb.connect()
+    try:
+        ens_rows = con.sql(
+            "SELECT run_id, COUNT(DISTINCT storage) AS n_basins FROM ens_arrow GROUP BY run_id ORDER BY run_id"
+        ).fetchall()
+    finally:
+        con.close()
+    assert ens_rows == [("high_n", 2), ("low_n", 2)]
+
+    ens_ds = ens.to_xarray()
+    assert ens_ds["storage_volume"].dims == ("run", "time", "storage")
+    assert ens_ds["storage_volume"].shape == (2, len(res.times), 2)
+
+    # Heterogeneous storage cells across ensemble members fail fast in to_xarray().
+    net_no_epoch = venant.Network()
+    net_no_epoch.add_reach("r", dx=50.0, bed=0.0, width=10.0, initial_stage=2.0, cells=6)
+    net_no_epoch.add_wall("r", "left")
+    net_no_epoch.add_wall("r", "right")
+    net_no_epoch.add_gauge("g", "r", distance_m=150.0)
+    net_no_epoch.add_storage_cell("only_one", elevations=[0.0, 4.0], volumes=[0.0, 4000.0], initial_volume=100.0)
+    net_no_epoch.add_levee_link("r", "only_one", crest=1.5, length=10.0, distance_m=150.0)
+    het_ens = venant.solve_ensemble([net_1d, net_no_epoch], duration=60.0, sample_interval=30.0, backend="cpu")
+    with pytest.raises(ValueError, match="uniform storage names"):
+        het_ens.to_xarray()
+    assert het_ens.storage_to_arrow().num_rows == 3
+
+    from dataclasses import replace
+
+    bad_res = replace(res, storage_stage=np.empty((0, 0), dtype=np.float64))
+    with pytest.raises(ValueError, match="storage arrays must have shape"):
+        bad_res.storage_to_dict()
+
+
 # ---------------------------------------------------------------------------
 # 6. Exact Discrete Adjoints (CPU FD-verified + Metal Parity)
 # ---------------------------------------------------------------------------
