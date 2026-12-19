@@ -2,7 +2,7 @@
 
 **GPU-accelerated 1D and quasi-2D Saint-Venant river network solver and checkpointed discrete adjoint engine** for Apple Silicon (Metal), NVIDIA GPUs (single- and multi-GPU CUDA), and multicore CPUs.
 
-> **Status:** Public beta (`0.4.0b1`). Read the 9-page Earth-science technical overview: **[paper/overview/venant_overview.pdf](paper/overview/venant_overview.pdf)**.
+> **Status:** Pre-release beta (`0.4.0b1`, active benchmarking). Papers: **[9-page Earth-science overview (PDF)](paper/overview/venant_overview.pdf)** · **[22-page full technical manuscript (PDF)](paper/arxiv/venant_arxiv.pdf)**.
 
 ![Discretization comparison and 64-member reversing Y-junction benchmark](paper/overview/fig_solver_landscape.png)
 
@@ -95,8 +95,8 @@ Native CLI benchmark binaries (`./build/venant run`, `./build/venant benchmark`,
 
 ## Papers and benchmarks
 
-- **Human-facing Earth-science overview**: [paper/overview/venant_overview.pdf](paper/overview/venant_overview.pdf) ([TeX source](paper/overview/venant_overview.tex))
-- **Full technical manuscript & JOSS summary (Paper 1, pure 1D GPU solver)**: [paper/arxiv/venant_arxiv.tex](paper/arxiv/venant_arxiv.tex) and [paper/joss/paper.md](paper/joss/paper.md). The pre-v0.2 Paper-1 solver snapshot is preserved on branch `feat/venant-baseline` (commit `bb95cff`).
+- **Human-facing Earth-science overview (9 pp.)**: [paper/overview/venant_overview.pdf](paper/overview/venant_overview.pdf) ([TeX source](paper/overview/venant_overview.tex))
+- **Full technical manuscript & JOSS summary (22 pp., Paper 1 pure 1D GPU solver)**: [paper/arxiv/venant_arxiv.pdf](paper/arxiv/venant_arxiv.pdf) ([TeX source](paper/arxiv/venant_arxiv.tex)) and [paper/joss/paper.md](paper/joss/paper.md). The pre-v0.2 Paper-1 solver snapshot is preserved on branch `feat/venant-baseline` (commit `bb95cff`).
 - **Benchmark suites**:
   - Multi-platform scaling, roofline, and competitor comparisons (`LISFLOOD-FP 8.3`, `SPRNT 1.3.7`): [benchmarks/scaling/README.md](benchmarks/scaling/README.md)
   - Accuracy race & order convergence: [benchmarks/accuracy/README.md](benchmarks/accuracy/README.md)
