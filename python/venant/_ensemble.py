@@ -91,6 +91,13 @@ class EnsembleResult:
     gpu_seconds: float
     total_volume_residual: float
 
+    def __repr__(self) -> str:
+        gpu_part = f", gpu_ms={self.gpu_seconds * 1e3:.2f}" if self.gpu_seconds > 0.0 else ""
+        return (
+            f"EnsembleResult(members={len(self.results)}, device={self.device!r}, "
+            f"steps={self.steps}{gpu_part}, total_vol_residual={self.total_volume_residual:.2e} m^3)"
+        )
+
     def _stack_3d(self, attr: str) -> np.ndarray:
         if not self.results:
             raise ValueError("ensemble has no results")

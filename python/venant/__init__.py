@@ -60,8 +60,11 @@ from ._core import (
     Case,
     GaugeLocation,
     GaugeStation,
+    Profile,
     Result,
     Scheme,
+    backends,
+    doctor,
     resolve_backend,
     sample_times,
     solve,
@@ -150,8 +153,11 @@ __all__ = [
     "GaugeLocation",
     "GaugeStation",
     "Network",
+    "Profile",
     "Result",
+    "backends",
     "decompose_macro_edges",
+    "doctor",
     "fit_transect",
     "inspect_network",
     "load_network",
@@ -2047,6 +2053,88 @@ class Network:
     def warm_start(self, *, t0: Any = 0.0) -> None:
         """Compute steady 1D gradually varied flow initial conditions in place."""
         warm_start_network(self, t0=t0)
+
+    def set_state_from_result(self, result: Result) -> None:
+        """Overwrite initial reach areas/discharges (and storage volumes) from a prior `Result`."""
+        area = np.asarray(result.final_area, dtype=np.float64)
+        discharge = np.asarray(result.final_discharge, dtype=np.float64)
+        if area.ndim != 1 or discharge.ndim != 1 or len(area) != self._cell_count or len(discharge) != self._cell_count:
+            raise ValueError(
+                f"Result final state lengths ({len(area)}, {len(discharge)}) do not match "
+                f"network cell count ({self._cell_count})"
+            )
+        if not np.isfinite(area).all() or not np.isfinite(discharge).all():
+            raise ValueError("Result final_area and final_discharge must contain finite values")
+        if np.any(area < 0.0):
+            raise ValueError(f"Result final_area contains negative values (min={float(np.min(area)):.3e})")
+
+        n_storage = len(self._storage_cells)
+        if n_storage > 0:
+            s_vol = np.asarray(result.storage_final_volume, dtype=np.float64)
+            if s_vol.ndim != 1 or len(s_vol) != n_storage:
+                raise ValueError(
+                    f"Result storage_final_volume length ({len(s_vol)}) does not match "
+                    f"network storage cell count ({n_storage})"
+                )
+            expected_names = tuple(sc.name for sc in self._storage_cells)
+            if result.storage_names and result.storage_names != expected_names:
+                raise ValueError(
+                    f"Result storage_names {result.storage_names!r} do not match network storage cells {expected_names!r}"
+                )
+            if not np.isfinite(s_vol).all() or np.any(s_vol < 0.0):
+                raise ValueError("Result storage_final_volume must contain finite non-negative values")
+            for idx, v in enumerate(s_vol):
+                self._storage_cells[idx] = replace(self._storage_cells[idx], initial_volume=float(v))
+
+        for r_idx, info in enumerate(self._reaches.values()):
+            sl = slice(info.first, info.first + info.count)
+            a_r = area[sl]
+            q_r = np.where(a_r > 0.0, discharge[sl], 0.0)
+            self._initial[r_idx]["area"] = a_r
+            self._initial[r_idx]["discharge"] = q_r
+
+    def summary(self) -> dict[str, Any]:
+        """Return structured network size, discretization, and component counts."""
+        total_length = float(sum(info.length for info in self._reaches.values()))
+        if self._cells:
+            min_dx = float(min(float(np.min(c["dx"])) for c in self._cells))
+            max_dx = float(max(float(np.max(c["dx"])) for c in self._cells))
+        else:
+            min_dx = 0.0
+            max_dx = 0.0
+        return {
+            "reaches": len(self._reaches),
+            "cells": self._cell_count,
+            "total_length_m": total_length,
+            "min_dx_m": min_dx,
+            "max_dx_m": max_dx,
+            "junctions": len(self._junctions),
+            "serial_links": len(self._serial_links),
+            "boundaries": len(self._boundaries),
+            "gauges": len(self._gauges),
+            "lateral_sources": len(self._lateral_sources),
+            "structures": len(self._structures),
+            "storage_cells": len(self._storage_cells),
+            "storage_links": len(self._storage_links),
+            "epoch": str(self.epoch) if self.epoch is not None else None,
+        }
+
+    def __repr__(self) -> str:
+        s = self.summary()
+        dx_str = f"{s['min_dx_m']:g} m" if s["min_dx_m"] == s["max_dx_m"] else f"{s['min_dx_m']:g}..{s['max_dx_m']:g} m"
+        extras: list[str] = []
+        if s["junctions"]:
+            extras.append(f"junctions={s['junctions']}")
+        if s["structures"]:
+            extras.append(f"structures={s['structures']}")
+        if s["storage_cells"]:
+            extras.append(f"storage={s['storage_cells']}")
+        extras.append(f"gauges={s['gauges']}")
+        extra_str = ", ".join(extras)
+        return (
+            f"Network(reaches={s['reaches']}, cells={s['cells']}, "
+            f"length={s['total_length_m'] / 1e3:.2f} km, dx={dx_str}, {extra_str})"
+        )
 
     def save(self, directory: str | Path) -> Path:
         """Save this `Network` as a self-contained Parquet + JSON bundle directory."""

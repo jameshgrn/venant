@@ -5,8 +5,10 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+import importlib.util
 import os
 from pathlib import Path
+import platform
 import sys
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -17,6 +19,8 @@ if TYPE_CHECKING:
     import polars as pl
     import pyarrow as pa
     import xarray as xr
+
+    from . import Network
 
 GRAVITY = 9.80665
 DRY_DEPTH = 1e-5
@@ -899,6 +903,114 @@ class GaugeStation:
 
 
 @dataclass(frozen=True, slots=True)
+class Profile:
+    """Whole-network cell-center longitudinal profile extracted from a `Result`."""
+
+    time_s: float
+    reach: np.ndarray
+    cell_index: np.ndarray
+    distance_m: np.ndarray
+    dx_m: np.ndarray
+    bed_m: np.ndarray
+    stage_m: np.ndarray
+    depth_m: np.ndarray
+    area_m2: np.ndarray
+    conveyance_area_m2: np.ndarray
+    top_width_m: np.ndarray
+    discharge_m3s: np.ndarray
+    velocity_ms: np.ndarray
+    froude: np.ndarray
+
+    def __len__(self) -> int:
+        return int(len(self.cell_index))
+
+    def __repr__(self) -> str:
+        n_cells = len(self.cell_index)
+        n_reaches = len(dict.fromkeys(self.reach.tolist())) if n_cells else 0
+        max_stage = float(np.max(self.stage_m)) if n_cells else 0.0
+        max_fr = float(np.max(self.froude)) if n_cells else 0.0
+        return (
+            f"Profile(reaches={n_reaches}, cells={n_cells}, time_s={self.time_s:g}, "
+            f"max_stage={max_stage:.3f} m, max_froude={max_fr:.3f})"
+        )
+
+    def to_dict(self) -> dict[str, np.ndarray]:
+        """Return 1D NumPy columns for all cells in network order."""
+        return {
+            "reach": self.reach,
+            "cell_index": self.cell_index,
+            "distance_m": self.distance_m,
+            "dx_m": self.dx_m,
+            "bed_m": self.bed_m,
+            "stage_m": self.stage_m,
+            "depth_m": self.depth_m,
+            "area_m2": self.area_m2,
+            "conveyance_area_m2": self.conveyance_area_m2,
+            "top_width_m": self.top_width_m,
+            "discharge_m3s": self.discharge_m3s,
+            "velocity_ms": self.velocity_ms,
+            "froude": self.froude,
+        }
+
+    def to_arrow(self) -> pa.Table:
+        """Return a typed PyArrow table of the cell-center longitudinal profile."""
+        import pyarrow as pa
+
+        schema = pa.schema(
+            [
+                pa.field("reach", pa.string(), nullable=False),
+                pa.field("cell_index", pa.int64(), nullable=False),
+                pa.field("distance_m", pa.float64(), nullable=False),
+                pa.field("dx_m", pa.float64(), nullable=False),
+                pa.field("bed_m", pa.float64(), nullable=False),
+                pa.field("stage_m", pa.float64(), nullable=False),
+                pa.field("depth_m", pa.float64(), nullable=False),
+                pa.field("area_m2", pa.float64(), nullable=False),
+                pa.field("conveyance_area_m2", pa.float64(), nullable=False),
+                pa.field("top_width_m", pa.float64(), nullable=False),
+                pa.field("discharge_m3s", pa.float64(), nullable=False),
+                pa.field("velocity_ms", pa.float64(), nullable=False),
+                pa.field("froude", pa.float64(), nullable=False),
+            ],
+            metadata={"time_s": repr(self.time_s)},
+        )
+        arrays = [
+            pa.array(self.reach.tolist(), type=pa.string()),
+            pa.array(self.cell_index, type=pa.int64()),
+            pa.array(self.distance_m, type=pa.float64()),
+            pa.array(self.dx_m, type=pa.float64()),
+            pa.array(self.bed_m, type=pa.float64()),
+            pa.array(self.stage_m, type=pa.float64()),
+            pa.array(self.depth_m, type=pa.float64()),
+            pa.array(self.area_m2, type=pa.float64()),
+            pa.array(self.conveyance_area_m2, type=pa.float64()),
+            pa.array(self.top_width_m, type=pa.float64()),
+            pa.array(self.discharge_m3s, type=pa.float64()),
+            pa.array(self.velocity_ms, type=pa.float64()),
+            pa.array(self.froude, type=pa.float64()),
+        ]
+        return pa.Table.from_arrays(arrays, schema=schema)
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        return self.to_arrow().__arrow_c_stream__(requested_schema=requested_schema)
+
+    def to_dataframe(self) -> pd.DataFrame:
+        """Return a tidy Pandas DataFrame of the cell-center longitudinal profile."""
+        import pandas as pd
+
+        return pd.DataFrame(self.to_dict())
+
+    def to_polars(self) -> pl.DataFrame:
+        """Return a tidy Polars DataFrame of the cell-center longitudinal profile."""
+        import polars as pl
+
+        out = pl.from_arrow(self.to_arrow())
+        if not isinstance(out, pl.DataFrame):
+            raise TypeError(f"expected Polars DataFrame from Arrow table, got {type(out).__name__}")
+        return out
+
+
+@dataclass(frozen=True, slots=True)
 class Result:
     """Simulation output, timing, and mass-conservation summary."""
 
@@ -1057,6 +1169,102 @@ class Result:
 
         return result_storage_to_polars(self)
 
+    def __repr__(self) -> str:
+        gpu_part = f", gpu_ms={self.gpu_seconds * 1e3:.2f}" if self.gpu_seconds > 0.0 else ""
+        storage_part = f", storage={len(self.storage_names)}" if self.storage_names else ""
+        return (
+            f"Result(device={self.device!r}, steps={self.steps}{gpu_part}, "
+            f"samples={len(self.times)}, gauges={len(self.stations)}{storage_part}, "
+            f"cells={len(self.final_area)}, vol_residual={self.volume_residual:.2e} m^3)"
+        )
+
+    def final_profile(self, network: Network) -> Profile:
+        """Build a whole-network cell-center longitudinal profile from `final_area` and `final_discharge`."""
+        n_cells = network._cell_count
+        if len(self.final_area) != n_cells or len(self.final_discharge) != n_cells:
+            raise ValueError(
+                f"Result cell count ({len(self.final_area)}, {len(self.final_discharge)}) "
+                f"does not match network cell count ({n_cells})"
+            )
+        area = np.ascontiguousarray(self.final_area, dtype=np.float64)
+        q = np.ascontiguousarray(self.final_discharge, dtype=np.float64)
+        reach_col = np.empty(n_cells, dtype=object)
+        cell_index = np.empty(n_cells, dtype=np.int64)
+        distance_m = np.empty(n_cells, dtype=np.float64)
+        dx_m = np.empty(n_cells, dtype=np.float64)
+        bed_m = np.empty(n_cells, dtype=np.float64)
+        width = np.empty(n_cells, dtype=np.float64)
+        side_slope = np.empty(n_cells, dtype=np.float64)
+        s_depth = np.empty(n_cells, dtype=np.float64)
+        s_slope = np.empty(n_cells, dtype=np.float64)
+
+        for r_idx, (r_name, info) in enumerate(network._reaches.items()):
+            sl = slice(info.first, info.first + info.count)
+            cells_r = network._cells[r_idx]
+            reach_col[sl] = r_name
+            cell_index[sl] = np.arange(info.count, dtype=np.int64)
+            distance_m[sl] = info.centers
+            dx_m[sl] = cells_r["dx"]
+            bed_m[sl] = cells_r["bed"]
+            width[sl] = cells_r["width"]
+            side_slope[sl] = cells_r["side_slope"]
+            s_depth[sl] = cells_r["storage_depth"]
+            s_slope[sl] = cells_r["storage_slope"]
+
+        depth = depth_from_total_area(area, width, side_slope, s_depth, s_slope)
+        a_conv = conveyance_area_from_depth(depth, width, side_slope)
+        b_conv = width + 2.0 * side_slope * depth
+        top_w = b_conv + 2.0 * s_slope * np.maximum(0.0, depth - s_depth)
+        beta = np.ones(n_cells, dtype=np.float64)
+
+        if network._section_tables:
+            for r_idx, info in enumerate(network._reaches.values()):
+                csec = network._cell_sections[r_idx]
+                if csec is None:
+                    continue
+                for local_i in range(info.count):
+                    tid = int(csec["table_id"][local_i])
+                    if tid == INVALID_SECTION or tid >= len(network._section_tables):
+                        continue
+                    g_i = info.first + local_i
+                    sec = network._section_tables[tid]
+                    h_i = float(section_depth_from_area(np.array([area[g_i]]), sec.dh, sec.bins)[0])
+                    depth[g_i] = h_i
+                    a_tab, b_tab, _, beta_tab = section_hydraulics_from_depth(
+                        np.array([h_i]),
+                        sec.dh,
+                        sec.bins,
+                        float(csec["n_left"][local_i]),
+                        float(csec["n_main"][local_i]),
+                        float(csec["n_right"][local_i]),
+                    )
+                    a_conv[g_i] = float(a_tab[0])
+                    b_conv[g_i] = float(b_tab[0])
+                    top_w[g_i] = float(b_tab[0])
+                    beta[g_i] = float(beta_tab[0])
+
+        stage = bed_m + depth
+        u = np.divide(q, a_conv, out=np.zeros_like(q), where=a_conv > 0.0)
+        u = np.where(depth > DRY_DEPTH, u, 0.0)
+        c = np.sqrt(GRAVITY * np.divide(a_conv, b_conv, out=np.zeros_like(a_conv), where=b_conv > 0.0))
+        fr = np.divide(np.sqrt(beta) * np.abs(u), c, out=np.zeros_like(u), where=(depth > DRY_DEPTH) & (c > 0.0))
+        return Profile(
+            time_s=float(self.times[-1]) if len(self.times) else 0.0,
+            reach=reach_col,
+            cell_index=cell_index,
+            distance_m=distance_m,
+            dx_m=dx_m,
+            bed_m=bed_m,
+            stage_m=stage,
+            depth_m=depth,
+            area_m2=area,
+            conveyance_area_m2=a_conv,
+            top_width_m=top_w,
+            discharge_m3s=q,
+            velocity_ms=u,
+            froude=fr,
+        )
+
 
 def _metal_available() -> bool:
     global _METAL_DEVICE_AVAILABLE
@@ -1080,6 +1288,76 @@ def _cuda_available() -> bool:
     except OSError:
         return False
     return _CUDA_DEVICE_AVAILABLE
+
+
+def backends(*, metallib: str | Path | None = None) -> tuple[ConcreteBackend, ...]:
+    """Return concrete execution backends available on this host."""
+    try:
+        lib = _get_library()
+    except OSError:
+        return ()
+    order: tuple[ConcreteBackend, ...] = ("cpu", "cpu-fp32", "metal", "cuda", "cuda-fp64")
+    available: list[ConcreteBackend] = []
+    for name in order:
+        if not bool(lib.venant_backend_available(BACKENDS[name])):
+            continue
+        if name == "metal":
+            resolved = _resolve_metallib_path(metallib)
+            if resolved is None or not Path(resolved.decode("utf-8")).is_file():
+                continue
+        available.append(name)
+    return tuple(available)
+
+
+def doctor(*, metallib: str | Path | None = None) -> dict[str, Any]:
+    """Inspect native library, GPU backend availability, and optional Python integrations."""
+    from . import __version__
+
+    lib_path: str | None = None
+    lib_error: str | None = None
+    lib: ctypes.CDLL | None = None
+    try:
+        resolved_lib = _resolve_library_path()
+        lib_path = str(resolved_lib)
+        lib = _load_library_from_path(os.fspath(resolved_lib))
+    except OSError as exc:
+        lib_error = str(exc)
+
+    metallib_bytes = _resolve_metallib_path(metallib)
+    metallib_path = metallib_bytes.decode("utf-8") if metallib_bytes is not None else None
+    metallib_exists = metallib_path is not None and Path(metallib_path).is_file()
+
+    order: tuple[ConcreteBackend, ...] = ("cpu", "cpu-fp32", "metal", "cuda", "cuda-fp64")
+    backend_map: dict[str, bool] = {}
+    for name in order:
+        ok = lib is not None and bool(lib.venant_backend_available(BACKENDS[name]))
+        if name == "metal":
+            ok = ok and metallib_exists
+        backend_map[name] = ok
+
+    cuda_count = int(lib.venant_cuda_device_count()) if lib is not None else 0
+    avail = [name for name in order if backend_map[name]]
+    default_gpu: str | None = "cuda" if backend_map["cuda"] else ("metal" if backend_map["metal"] else None)
+
+    optional_names = ("pyarrow", "duckdb", "pandas", "polars", "xarray", "geopandas", "torch", "jax")
+    optional_packages = {pkg: importlib.util.find_spec(pkg) is not None for pkg in optional_names}
+
+    return {
+        "ok": lib is not None and backend_map["cpu"],
+        "version": __version__,
+        "platform": sys.platform,
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "library_path": lib_path,
+        "library_error": lib_error,
+        "metallib_path": metallib_path,
+        "metallib_exists": metallib_exists,
+        "backends": backend_map,
+        "available_backends": avail,
+        "cuda_device_count": cuda_count,
+        "default_gpu_backend": default_gpu,
+        "optional_packages": optional_packages,
+    }
 
 
 def resolve_backend(
