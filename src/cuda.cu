@@ -477,6 +477,24 @@ __device__ __forceinline__ detail::UpdatedCell<T> advance_compensated_lateral_de
     return {{a, q}, h};
 }
 
+template<class T>
+__device__ __forceinline__ void atomic_add_scalar(T* address, T val) {
+    atomicAdd(address, val);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+template<>
+__device__ __forceinline__ void atomic_add_scalar<double>(double* address, double val) {
+    unsigned long long* addr_ull = reinterpret_cast<unsigned long long*>(address);
+    unsigned long long old = *addr_ull;
+    unsigned long long assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(addr_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+}
+#endif
+
 template<class T, bool UseKahan, bool HasTables>
 __global__ void storage_step_kernel(const Cell<T>* __restrict__ cells,
                                     const State<T>* __restrict__ state,
@@ -507,20 +525,24 @@ __global__ void storage_step_kernel(const Cell<T>* __restrict__ cells,
     if (S == 0u) {
         return;
     }
+    const Index tid = threadIdx.x;
+    const Index stride = blockDim.x;
     T* q_buf = (phase == 0u) ? storage_q0 : storage_q1;
     const T* active_vol = (phase == 0u) ? storage_vol : storage_mid;
     const T stage_time = ctrl->forcing_time + (phase == 0u ? T(0) : dt);
 
-    for (Index s = 0; s < S; ++s) {
+    for (Index s = tid; s < S; s += stride) {
         q_buf[s] = T(0);
     }
-    for (Index l = 0; l < L; ++l) {
+    for (Index l = tid; l < L; l += stride) {
         const StorageLink<T> sl = storage_links[l];
         if (sl.mode == storage_link_river) {
             storage_lat[sl.source_idx] = T(0);
         }
     }
-    for (Index l = 0; l < L; ++l) {
+    __syncthreads();
+
+    for (Index l = tid; l < L; l += stride) {
         const StorageLink<T> sl = storage_links[l];
         T za, surf_a, avail_a;
         if (sl.mode == storage_link_river) {
@@ -548,17 +570,18 @@ __global__ void storage_step_kernel(const Cell<T>* __restrict__ cells,
             atomicOr(&ctrl->errors, err_invalid_state);
         }
         if (sl.mode == storage_link_river) {
-            storage_lat[sl.source_idx] -= q;
+            atomic_add_scalar(&storage_lat[sl.source_idx], -q);
         } else {
-            q_buf[sl.source_idx] -= q;
+            atomic_add_scalar(&q_buf[sl.source_idx], -q);
         }
-        q_buf[sl.target_idx] += q;
+        atomic_add_scalar(&q_buf[sl.target_idx], q);
     }
+    __syncthreads();
 
     const bool final_phase = (second == 0u || phase == 1u);
     const bool write_sample = final_phase && (ctrl->write_sample != 0u);
     const std::size_t sample_base = write_sample ? (static_cast<std::size_t>(ctrl->interval) * S) : 0u;
-    for (Index s = 0; s < S; ++s) {
+    for (Index s = tid; s < S; s += stride) {
         const StorageCell<T> sc = storage_cells[s];
         const T v0 = storage_vol[s];
         const T q0 = storage_q0[s];
@@ -1872,6 +1895,9 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         : static_cast<unsigned>(std::clamp<std::size_t>(
               2'000'000 / std::max<std::size_t>(1, input.cells.size()), 64, 512));
 
+    const unsigned storage_threads =
+        (std::max(input.storage_cells.size(), input.storage_links.size()) <= 32u) ? 32u : 256u;
+
     auto enqueue_batch = [&](unsigned start_parity) {
         for (unsigned step = 0; step < batch_steps; ++step) {
             const bool alternate = ((start_parity ^ step) & 1u) != 0u;
@@ -1890,7 +1916,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                         d_cell_sections, d_section_tables, d_section_bins);
                 }
                 if (has_storage) {
-                    storage_step_kernel<T, UseKahan, HasTables><<<1, 1, 0, stream>>>(
+                    storage_step_kernel<T, UseKahan, HasTables><<<1, storage_threads, 0, stream>>>(
                         d_cells, in_state, d_storage_cells, d_storage_links, d_bsamples,
                         d_storage_vol, d_storage_mid, d_storage_q0, d_storage_q1,
                         d_storage_lat, d_storage_samples, d_options, d_ctrl,
@@ -1908,7 +1934,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                         d_cell_sections, d_section_tables, d_section_bins);
                 }
                 if (has_storage) {
-                    storage_step_kernel<T, UseKahan, HasTables><<<1, 1, 0, stream>>>(
+                    storage_step_kernel<T, UseKahan, HasTables><<<1, storage_threads, 0, stream>>>(
                         d_cells, d_rk_stage, d_storage_cells, d_storage_links, d_bsamples,
                         d_storage_vol, d_storage_mid, d_storage_q0, d_storage_q1,
                         d_storage_lat, d_storage_samples, d_options, d_ctrl,
@@ -1933,7 +1959,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                         d_cell_sections, d_section_tables, d_section_bins);
                 }
                 if (has_storage) {
-                    storage_step_kernel<T, UseKahan, HasTables><<<1, 1, 0, stream>>>(
+                    storage_step_kernel<T, UseKahan, HasTables><<<1, storage_threads, 0, stream>>>(
                         d_cells, in_state, d_storage_cells, d_storage_links, d_bsamples,
                         d_storage_vol, d_storage_mid, d_storage_q0, d_storage_q1,
                         d_storage_lat, d_storage_samples, d_options, d_ctrl,

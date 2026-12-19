@@ -6,7 +6,6 @@
 #include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
 #else
-#include <atomic>
 #include <memory>
 #include <unistd.h>
 #ifdef __linux__
@@ -15,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1224,6 +1224,218 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     return solve_dispatch<float>(input, options, scheme, cells, std::move(initial), boundaries,
                                  samples, sources, structures, cell_sections, section_tables,
                                  section_bins, storage_cells, storage_links);
+}
+
+namespace {
+
+template<class Vec>
+std::size_t per_member_count(const Vec& table, std::size_t members) {
+    if (table.size() % members != 0) {
+        throw std::invalid_argument("unequal sweep table lengths");
+    }
+    return table.size() / members;
+}
+
+Index shift_index(Index value, Index offset, const char* label) {
+    if (value < offset) {
+        throw std::invalid_argument(std::string("ensemble member edge crosses boundary: ") + label);
+    }
+    return value - offset;
+}
+
+Case slice_member_case(const Case& input, std::size_t members, std::size_t member_idx) {
+    const std::size_t c_per = per_member_count(input.cells, members);
+    const std::size_t i_per = per_member_count(input.initial, members);
+    const std::size_t l_per = per_member_count(input.links, members);
+    const std::size_t p_per = per_member_count(input.ports, members);
+    const std::size_t j_per = per_member_count(input.junctions, members);
+    const std::size_t b_per = per_member_count(input.boundaries, members);
+    const std::size_t g_per = per_member_count(input.gauges, members);
+    const std::size_t s_per = per_member_count(input.boundary_samples, members);
+    const std::size_t src_per = per_member_count(input.sources, members);
+    const std::size_t st_per = per_member_count(input.structures, members);
+    const std::size_t sc_per = per_member_count(input.storage_cells, members);
+    const std::size_t sl_per = per_member_count(input.storage_links, members);
+    const std::size_t cs_per = input.cell_sections.empty()
+        ? 0
+        : per_member_count(input.cell_sections, members);
+
+    const Index cell_off = static_cast<Index>(member_idx * c_per);
+    const Index port_off = static_cast<Index>(member_idx * p_per);
+    const Index sample_off = static_cast<Index>(member_idx * s_per);
+    const Index sc_off = static_cast<Index>(member_idx * sc_per);
+
+    auto slice = [&](const auto& table, std::size_t per) {
+        const auto first = table.begin() + static_cast<std::ptrdiff_t>(member_idx * per);
+        return std::vector<typename std::decay_t<decltype(table)>::value_type>(
+            first, first + static_cast<std::ptrdiff_t>(per));
+    };
+
+    Case shard;
+    shard.cells = slice(input.cells, c_per);
+    shard.initial = slice(input.initial, i_per);
+    shard.links = slice(input.links, l_per);
+    shard.ports = slice(input.ports, p_per);
+    shard.junctions = slice(input.junctions, j_per);
+    shard.boundaries = slice(input.boundaries, b_per);
+    shard.gauges = slice(input.gauges, g_per);
+    shard.boundary_samples = slice(input.boundary_samples, s_per);
+    shard.sources = slice(input.sources, src_per);
+    shard.structures = slice(input.structures, st_per);
+    if (!input.cell_sections.empty()) {
+        shard.cell_sections = slice(input.cell_sections, cs_per);
+    }
+    shard.section_tables = input.section_tables;
+    shard.section_bins = input.section_bins;
+    shard.storage_cells = slice(input.storage_cells, sc_per);
+    shard.storage_links = slice(input.storage_links, sl_per);
+
+    for (auto& link : shard.links) {
+        link.left = is_port(link.left)
+            ? (port_bit | shift_index(link.left & ~port_bit, port_off, "link.left port"))
+            : shift_index(link.left, cell_off, "link.left cell");
+        link.right = is_port(link.right)
+            ? (port_bit | shift_index(link.right & ~port_bit, port_off, "link.right port"))
+            : shift_index(link.right, cell_off, "link.right cell");
+    }
+    for (auto& port : shard.ports) {
+        port.cell = shift_index(port.cell, cell_off, "port.cell");
+    }
+    for (auto& gauge : shard.gauges) {
+        gauge = shift_index(gauge, cell_off, "gauge");
+    }
+    for (auto& j : shard.junctions) {
+        for (auto& id : j.ports) {
+            id = shift_index(id, port_off, "junction.port");
+        }
+    }
+    for (auto& st : shard.structures) {
+        st.ports[0] = shift_index(st.ports[0], port_off, "structure.ports[0]");
+        st.ports[1] = shift_index(st.ports[1], port_off, "structure.ports[1]");
+        if (st.sample_count) {
+            st.first_sample = shift_index(st.first_sample, sample_off, "structure.first_sample");
+        }
+        if (st.sensor_cell != invalid_section) {
+            st.sensor_cell = shift_index(st.sensor_cell, cell_off, "structure.sensor_cell");
+        }
+        if (st.rtc_sample_count) {
+            st.rtc_first_sample = shift_index(st.rtc_first_sample, sample_off, "structure.rtc_first_sample");
+        }
+    }
+    for (auto& b : shard.boundaries) {
+        b.port = shift_index(b.port, port_off, "boundary.port");
+        if (b.sample_count) {
+            b.first_sample = shift_index(b.first_sample, sample_off, "boundary.first_sample");
+        }
+    }
+    for (auto& src : shard.sources) {
+        src.cell = shift_index(src.cell, cell_off, "source.cell");
+        if (src.sample_count) {
+            src.first_sample = shift_index(src.first_sample, sample_off, "source.first_sample");
+        }
+    }
+    for (auto& sc : shard.storage_cells) {
+        if (sc.sample_count) {
+            sc.first_sample = shift_index(sc.first_sample, sample_off, "storage_cell.first_sample");
+        }
+    }
+    for (auto& sl : shard.storage_links) {
+        sl.source_idx = shift_index(
+            sl.source_idx,
+            sl.mode == storage_link_river ? cell_off : sc_off,
+            "storage_link.source_idx");
+        sl.target_idx = shift_index(sl.target_idx, sc_off, "storage_link.target_idx");
+    }
+    return shard;
+}
+
+} // namespace
+
+Result solve_cpu_ensemble(const Case& input, const Options& options, Scheme scheme,
+                          std::size_t members, bool fp32) {
+    const unsigned requested = options.cpu_threads == 0 ? default_cpu_threads() : options.cpu_threads;
+    if (members < 2 || requested <= 1 || options.trace != nullptr) {
+        return fp32 ? solve_cpu_fp32(input, options, scheme) : solve_cpu(input, options, scheme);
+    }
+
+    // Validate uniform divisibility up front before launching workers.
+    const std::size_t g_per = per_member_count(input.gauges, members);
+    const std::size_t sc_per = per_member_count(input.storage_cells, members);
+    (void)per_member_count(input.cells, members);
+    (void)per_member_count(input.initial, members);
+    (void)per_member_count(input.links, members);
+    (void)per_member_count(input.ports, members);
+    (void)per_member_count(input.junctions, members);
+    (void)per_member_count(input.boundaries, members);
+    (void)per_member_count(input.boundary_samples, members);
+    (void)per_member_count(input.sources, members);
+    (void)per_member_count(input.structures, members);
+    (void)per_member_count(input.storage_links, members);
+    if (!input.cell_sections.empty()) {
+        (void)per_member_count(input.cell_sections, members);
+    }
+
+    const std::size_t workers = std::min<std::size_t>(members, requested);
+    std::vector<Result> results(members);
+    std::atomic<std::size_t> next_member{0};
+
+    Options single_opts = options;
+    single_opts.cpu_threads = 1;
+    single_opts.trace = nullptr;
+
+    run_tiles(workers, [&](std::size_t) {
+        for (;;) {
+            const std::size_t m = next_member.fetch_add(1, std::memory_order_relaxed);
+            if (m >= members) break;
+            Case shard = slice_member_case(input, members, m);
+            validate(shard, single_opts);
+            results[m] = fp32 ? solve_cpu_fp32(shard, single_opts, scheme)
+                              : solve_cpu(shard, single_opts, scheme);
+        }
+    });
+
+    const auto times = sample_times(options);
+    const std::size_t n_times = times.size();
+    Result combined;
+    combined.device = (fp32 ? "CPU FP32 (" : "CPU FP64 (") +
+                      std::to_string(workers) + " workers)";
+    if (scheme == Scheme::second_order) {
+        combined.device += " (MUSCL SSPRK2)";
+    }
+    combined.final.reserve(input.cells.size());
+    combined.storage_final.reserve(input.storage_cells.size());
+    for (std::size_t m = 0; m < members; ++m) {
+        combined.steps = std::max(combined.steps, results[m].steps);
+        combined.boundary_volume += results[m].boundary_volume;
+        combined.gross_boundary_volume += results[m].gross_boundary_volume;
+        combined.final.insert(combined.final.end(), results[m].final.begin(), results[m].final.end());
+        combined.storage_final.insert(combined.storage_final.end(),
+                                      results[m].storage_final.begin(),
+                                      results[m].storage_final.end());
+    }
+    if (g_per > 0) {
+        combined.samples.reserve(n_times * input.gauges.size());
+        for (std::size_t t = 0; t < n_times; ++t) {
+            for (std::size_t m = 0; m < members; ++m) {
+                const auto first = results[m].samples.begin() + static_cast<std::ptrdiff_t>(t * g_per);
+                combined.samples.insert(combined.samples.end(),
+                                        first,
+                                        first + static_cast<std::ptrdiff_t>(g_per));
+            }
+        }
+    }
+    if (sc_per > 0) {
+        combined.storage_samples.reserve(n_times * input.storage_cells.size());
+        for (std::size_t t = 0; t < n_times; ++t) {
+            for (std::size_t m = 0; m < members; ++m) {
+                const auto first = results[m].storage_samples.begin() + static_cast<std::ptrdiff_t>(t * sc_per);
+                combined.storage_samples.insert(combined.storage_samples.end(),
+                                                first,
+                                                first + static_cast<std::ptrdiff_t>(sc_per));
+            }
+        }
+    }
+    return combined;
 }
 
 } // namespace venant

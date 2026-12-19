@@ -96,6 +96,8 @@ double cuda_stream_triad_gbps(std::size_t n_floats = 67'108'864);
 
 Result solve_cpu(const Case& input, const Options& options, Scheme scheme = Scheme::first_order);
 Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme = Scheme::first_order);
+Result solve_cpu_ensemble(const Case& input, const Options& options, Scheme scheme,
+                          std::size_t members, bool fp32);
 Result solve_metal(const Case& input, const Options& options,
                    const std::filesystem::path& metallib,
                    Scheme scheme = Scheme::first_order);

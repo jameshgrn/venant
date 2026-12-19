@@ -729,6 +729,13 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                 storage_page = buffer<float>(device, windows * storage_count, @"Storage checkpoints");
             }
         }
+        const NSUInteger storage_max_width = use_storage
+            ? std::min<NSUInteger>(256, threadgroup_width(storage_step_pipe))
+            : 1;
+        const NSUInteger storage_items = std::max<NSUInteger>(storage_count, input.storage_links.size());
+        const NSUInteger storage_width = (storage_items <= 32)
+            ? std::min<NSUInteger>(32, storage_max_width)
+            : storage_max_width;
         auto dispatch_storage = [&](id<MTLComputeCommandEncoder> enc) {
             static constexpr Index kStorageSlots[8] = {
                 link_slot, port_slot, boundary_slot, junction_slot,
@@ -742,7 +749,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             [enc setBuffer:storage_q1_buf offset:0 atIndex:partial_slot];
             [enc setBuffer:storage_samples_buf offset:0 atIndex:interval_slot];
             [enc setBytes:&storage_opts length:sizeof(storage_opts) atIndex:gauge_slot];
-            dispatch(enc, storage_step_pipe, 1, 1);
+            dispatch(enc, storage_step_pipe, 1, storage_width);
             for (Index slot : kStorageSlots) {
                 [enc setBuffer:buffers[slot] offset:0 atIndex:slot];
             }

@@ -443,9 +443,13 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         } else if (options->backend == VENANT_BACKEND_CUDA_FP64) {
             result = venant::solve_cuda_fp64(input, opts, scheme);
         } else if (options->backend == VENANT_BACKEND_CPU_FP64) {
-            result = venant::solve_cpu(input, opts, scheme);
+            result = (!trajectory && members >= 2)
+                ? venant::solve_cpu_ensemble(input, opts, scheme, members, false)
+                : venant::solve_cpu(input, opts, scheme);
         } else {
-            result = venant::solve_cpu_fp32(input, opts, scheme);
+            result = (!trajectory && members >= 2)
+                ? venant::solve_cpu_ensemble(input, opts, scheme, members, true)
+                : venant::solve_cpu_fp32(input, opts, scheme);
         }
 
         if (result.samples.size() != expected_samples || result.final.size() != out_final_capacity ||

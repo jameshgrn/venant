@@ -543,10 +543,10 @@ kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
                          device float* storage_vol [[buffer(boundary_slot)]],
                          device float* storage_mid [[buffer(junction_slot)]],
                          device const State<float>* input [[buffer(state_in_slot)]],
-                         device float* storage_q0 [[buffer(flux_slot)]],
+                         device atomic_float* storage_q0 [[buffer(flux_slot)]],
                          constant DeviceOptions& options [[buffer(options_slot)]],
                          device const Clock& clock [[buffer(clock_slot)]],
-                         device float* storage_q1 [[buffer(partial_slot)]],
+                         device atomic_float* storage_q1 [[buffer(partial_slot)]],
                          device float2* storage_samples [[buffer(interval_slot)]],
                          device Volume* volumes [[buffer(volume_slot)]],
                          constant StorageOptions& storage_opts [[buffer(gauge_slot)]],
@@ -555,12 +555,10 @@ kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
                          device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
                          device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
                          device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
-                         device float* storage_lat [[buffer(storage_lat_slot)]],
+                         device atomic_float* storage_lat [[buffer(storage_lat_slot)]],
                          constant uint& phase [[buffer(rk_phase_slot)]],
-                         uint gid [[thread_position_in_grid]]) {
-    if (gid != 0) {
-        return;
-    }
+                         uint tid [[thread_position_in_threadgroup]],
+                         uint tcount [[threads_per_threadgroup]]) {
     const float dt = clock.dt;
     if (dt <= 0.0f) {
         return;
@@ -568,19 +566,21 @@ kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
     const uint S = storage_opts.storage_count;
     const uint L = storage_opts.storage_link_count;
     const float t = clock.forcing_time + (phase == 0 ? 0.0f : dt);
-    device float* q_buf = phase == 0 ? storage_q0 : storage_q1;
+    device atomic_float* q_buf = phase == 0 ? storage_q0 : storage_q1;
     device const float* vol_in = phase == 0 ? storage_vol : storage_mid;
 
-    for (uint s = 0; s < S; ++s) {
-        q_buf[s] = 0.0f;
+    for (uint s = tid; s < S; s += tcount) {
+        atomic_store_explicit(&q_buf[s], 0.0f, memory_order_relaxed);
     }
-    for (uint l = 0; l < L; ++l) {
+    for (uint l = tid; l < L; l += tcount) {
         const auto sl = storage_links[l];
         if (sl.mode == storage_link_river) {
-            storage_lat[sl.source_idx] = 0.0f;
+            atomic_store_explicit(&storage_lat[sl.source_idx], 0.0f, memory_order_relaxed);
         }
     }
-    for (uint l = 0; l < L; ++l) {
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (uint l = tid; l < L; l += tcount) {
         const auto sl = storage_links[l];
         float za = 0.0f;
         float surf_a = 0.0f;
@@ -613,19 +613,21 @@ kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
             atomic_fetch_or_explicit(&errors, invalid_state, memory_order_relaxed);
         }
         if (sl.mode == storage_link_river) {
-            storage_lat[sl.source_idx] -= q;
+            atomic_fetch_add_explicit(&storage_lat[sl.source_idx], -q, memory_order_relaxed);
         } else {
-            q_buf[sl.source_idx] -= q;
+            atomic_fetch_add_explicit(&q_buf[sl.source_idx], -q, memory_order_relaxed);
         }
-        q_buf[sl.target_idx] += q;
+        atomic_fetch_add_explicit(&q_buf[sl.target_idx], q, memory_order_relaxed);
     }
+    threadgroup_barrier(mem_flags::mem_device);
 
     const bool final_phase = storage_opts.second_order == 0 || phase != 0;
-    Volume vol = final_phase ? volumes[storage_opts.volume_index] : Volume{0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint s = 0; s < S; ++s) {
+    float local_rain_net = 0.0f;
+    float local_rain_gross = 0.0f;
+    for (uint s = tid; s < S; s += tcount) {
         const auto sc = storage_cells[s];
         const float v0 = storage_vol[s];
-        const float q0 = storage_q0[s];
+        const float q0 = atomic_load_explicit(&storage_q0[s], memory_order_relaxed);
         const float r = sc.rainfall;
         float v_raw = 0.0f;
         if (storage_opts.second_order == 0) {
@@ -633,7 +635,7 @@ kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
         } else if (phase == 0) {
             v_raw = v0 + dt * (q0 + r);
         } else {
-            const float q1 = storage_q1[s];
+            const float q1 = atomic_load_explicit(&storage_q1[s], memory_order_relaxed);
             v_raw = v0 + 0.5f * dt * (q0 + q1 + 2.0f * r);
         }
         const float v_next = venant::detail::larger(0.0f, v_raw);
@@ -647,8 +649,8 @@ kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
         }
         if (final_phase) {
             if (r != 0.0f) {
-                accumulate(dt * r, vol.net, vol.net_error);
-                accumulate(dt * abs(r), vol.gross, vol.gross_error);
+                local_rain_net += dt * r;
+                local_rain_gross += dt * abs(r);
             }
             if (clock.write_sample != 0) {
                 const auto sh = storage_stage_and_area(sc.first_sample, sc.sample_count,
@@ -658,7 +660,23 @@ kernel void storage_step(device const Cell<float>* cells [[buffer(cell_slot)]],
         }
     }
     if (final_phase) {
-        volumes[storage_opts.volume_index] = vol;
+        threadgroup float tg_net[256];
+        threadgroup float tg_gross[256];
+        tg_net[tid] = local_rain_net;
+        tg_gross[tid] = local_rain_gross;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            Volume vol = volumes[storage_opts.volume_index];
+            for (uint i = 0; i < tcount; ++i) {
+                if (tg_net[i] != 0.0f) {
+                    accumulate(tg_net[i], vol.net, vol.net_error);
+                }
+                if (tg_gross[i] != 0.0f) {
+                    accumulate(tg_gross[i], vol.gross, vol.gross_error);
+                }
+            }
+            volumes[storage_opts.volume_index] = vol;
+        }
     }
 }
 
