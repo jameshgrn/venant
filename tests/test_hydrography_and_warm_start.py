@@ -8,6 +8,7 @@ from typing import Literal
 
 import duckdb
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -466,3 +467,48 @@ def test_warm_start_multi_outlet_delta_and_multi_loop_braided_network() -> None:
     res_braid = braid.solve(duration=1800.0, sample_interval=300.0, backend="cpu", scheme="second")
     assert float(np.max(np.abs(res_braid.stage[-1] - res_braid.stage[0]))) < 0.02
     assert res_braid.volume_residual < 1e-11
+
+
+def test_decompose_macro_edges_polymorphic_tables_loops_and_cycles() -> None:
+    assert venant.decompose_macro_edges({"reach": [], "from_node": [], "to_node": []}) == []
+    assert (
+        venant.decompose_macro_edges(pd.DataFrame(columns=["comid", "from_node", "to_node"]), reach_col="comid") == []
+    )
+
+    rows_dict = {
+        "comid": [101, 102, 201, 202, 301, 302, 401],
+        "from_node": [1, 2, 3, 4, 3, 5, 6],
+        "to_node": [2, 3, 4, 6, 5, 6, 7],
+    }
+    expected = [[101, 102], [201, 202], [301, 302], [401]]
+    assert sorted(venant.decompose_macro_edges(rows_dict, reach_col="comid")) == expected
+    assert sorted(venant.decompose_macro_edges(pd.DataFrame(rows_dict), reach_col="comid")) == expected
+    assert sorted(venant.decompose_macro_edges(pa.table(rows_dict), reach_col="comid")) == expected
+
+    con = duckdb.connect()
+    rel = con.sql(
+        "SELECT * FROM (VALUES ('r1','a','b'), ('r2','b','c'), ('r3','c','d1'), ('r4','c','d2')) "
+        "AS t(reach, from_node, to_node)"
+    )
+    assert sorted(venant.decompose_macro_edges(rel)) == [["r1", "r2"], ["r3"], ["r4"]]
+    con.close()
+
+    cyc = pd.DataFrame(
+        [
+            {"reach": 10, "from_node": 1, "to_node": 2},
+            {"reach": 20, "from_node": 2, "to_node": 3},
+            {"reach": 30, "from_node": 3, "to_node": 1},
+        ]
+    )
+    assert venant.decompose_macro_edges(cyc) == [[10, 20, 30]]
+
+
+def test_decompose_macro_edges_validation_errors() -> None:
+    with pytest.raises(ValueError, match="missing column 'reach'"):
+        venant.decompose_macro_edges({"comid": [1], "from_node": [1], "to_node": [2]})
+
+    with pytest.raises(ValueError, match="duplicate"):
+        venant.decompose_macro_edges({"reach": ["a", "a"], "from_node": [1, 2], "to_node": [2, 3]})
+
+    with pytest.raises(ValueError, match="missing reach or node value"):
+        venant.decompose_macro_edges({"reach": ["a", None], "from_node": [1, 2], "to_node": [2, 3]})

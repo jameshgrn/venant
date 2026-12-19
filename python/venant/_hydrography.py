@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -965,3 +966,98 @@ def network_from_hydrography(
 
     net._validate_ports_assigned()
     return net
+
+
+def _sort_key(value: Any) -> tuple[str, Any]:
+    return (type(value).__qualname__, value)
+
+
+def decompose_macro_edges(
+    reaches: Any,
+    *,
+    reach_col: str = "reach",
+    from_col: str = "from_node",
+    to_col: str = "to_node",
+) -> list[list[Any]]:
+    """Collapse maximal degree-2 directed chains between bifurcations, confluences, and ports.
+
+    Accepts dicts, Pandas/GeoPandas/Polars DataFrames, PyArrow tables, or DuckDB relations.
+    Returns ordered lists of reach identifiers (upstream to downstream along each chain),
+    handling looped networks and isolated pure cycles deterministically.
+    """
+    cols = _extract_columns(reaches, "reaches")
+    for required in (reach_col, from_col, to_col):
+        if required not in cols:
+            raise ValueError(
+                f"decompose_macro_edges missing column {required!r} in reaches; "
+                f"available columns: {sorted(cols.keys())}"
+            )
+
+    reach_vals = cols[reach_col].tolist()
+    from_vals = cols[from_col].tolist()
+    to_vals = cols[to_col].tolist()
+    if len(reach_vals) == 0:
+        return []
+
+    seen_reaches: set[Any] = set()
+    deg: dict[Any, int] = defaultdict(int)
+    out_edges: dict[Any, list[tuple[Any, Any]]] = defaultdict(list)
+    in_edges: dict[Any, list[tuple[Any, Any]]] = defaultdict(list)
+    rows: list[tuple[Any, Any, Any]] = []
+
+    for idx, (rid, u, v) in enumerate(zip(reach_vals, from_vals, to_vals)):
+        if _is_missing(rid) or _is_missing(u) or _is_missing(v):
+            raise ValueError(
+                f"decompose_macro_edges encountered missing reach or node value at row {idx}: "
+                f"({reach_col}={rid!r}, {from_col}={u!r}, {to_col}={v!r})"
+            )
+        if rid in seen_reaches:
+            raise ValueError(f"decompose_macro_edges requires unique reach IDs, got duplicate {rid!r}")
+        seen_reaches.add(rid)
+        deg[u] += 1
+        deg[v] += 1
+        out_edges[u].append((v, rid))
+        in_edges[v].append((u, rid))
+        rows.append((rid, u, v))
+
+    for u_key in out_edges:
+        out_edges[u_key].sort(key=lambda item: _sort_key(item[1]))
+
+    visited: set[Any] = set()
+    chains: list[list[Any]] = []
+    junction_nodes = sorted(
+        (n for n, d in deg.items() if d != 2 or len(in_edges[n]) != 1 or len(out_edges[n]) != 1),
+        key=_sort_key,
+    )
+    for start_n in junction_nodes:
+        for nxt_n, first_rid in out_edges.get(start_n, ()):
+            if first_rid in visited:
+                continue
+            chain = [first_rid]
+            visited.add(first_rid)
+            cur = nxt_n
+            while deg[cur] == 2 and len(in_edges[cur]) == 1 and len(out_edges[cur]) == 1:
+                nxt2, rid2 = out_edges[cur][0]
+                if rid2 in visited:
+                    break
+                chain.append(rid2)
+                visited.add(rid2)
+                cur = nxt2
+            chains.append(chain)
+
+    for rid0, _, to_n in sorted(rows, key=lambda item: _sort_key(item[0])):
+        if rid0 in visited:
+            continue
+        chain = [rid0]
+        visited.add(rid0)
+        cur = to_n
+        while len(out_edges[cur]) == 1:
+            nxt2, rid2 = out_edges[cur][0]
+            if rid2 in visited:
+                break
+            chain.append(rid2)
+            visited.add(rid2)
+            cur = nxt2
+        chains.append(chain)
+
+    return chains

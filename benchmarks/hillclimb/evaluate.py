@@ -368,7 +368,7 @@ def run_hard_gates(
         "tests/test_compound_storage.py",
         "tests/test_lateral.py",
         "tests/test_ensemble.py",
-        "tests/test_inversion.py",
+        "tests/test_hydrography_and_warm_start.py",
         "tests/test_adjoint.py",
         "tests/test_autodiff.py",
     ]
