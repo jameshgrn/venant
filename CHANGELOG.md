@@ -2,6 +2,11 @@
 
 All notable changes to `venant` are documented in this file.
 
+## [Unreleased]
+
+### Removed
+- Stdio MCP server (`python -m venant.mcp`, the `venant-mcp` script, and its `venant_schema`, `venant_inspect`, `venant_warm_start`, `venant_solve`, and `venant_fit_transect` tools). The JSON CLI covers the same operations, and `venant.fit_transect` remains in the Python API.
+
 ## [0.4.0b1] - 2026-12-18
 
 Public beta release preparing `venant` for standalone Python installation and open scientific use.

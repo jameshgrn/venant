@@ -13,16 +13,11 @@ Only `AssertionError` counts as the expected failure, so an API change or a cras
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
-
 import numpy as np
 import pytest
 from scipy.optimize import brentq
 
 import venant
-from venant.mcp import handle_mcp_message
 
 GRAVITY = 9.80665
 
@@ -644,80 +639,3 @@ def test_reach_built_without_a_roughness_is_not_silently_frictionless(builder: s
     frictionless = bool(np.all(net.to_case().cells["manning"] == 0.0))
     warned = len(net.inspect(duration=3600.0)) > 0
     assert warned or not frictionless, "reach is frictionless by omission and inspect() is silent"
-
-
-# --- MCP server ------------------------------------------------------------------------------------------------------
-
-
-def _mcp_solve_with_sql(sql: str) -> dict[str, Any]:
-    """Run a one-minute solve through the MCP `venant_solve` tool and return its decoded reply."""
-    pytest.importorskip("duckdb")
-    pytest.importorskip("pyarrow")
-    cells = 8
-    reply = handle_mcp_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "venant_solve",
-                "arguments": {
-                    "tables": {
-                        "cells": {
-                            "reach": ["main"] * cells,
-                            "dx": [50.0] * cells,
-                            "bed": [0.2] * cells,
-                            "width": [10.0] * cells,
-                            "manning": [0.03] * cells,
-                            "initial_stage": [2.2] * cells,
-                        },
-                        "boundaries": {
-                            "reach": ["main", "main"],
-                            "end": ["left", "right"],
-                            "kind": ["discharge", "stage"],
-                            "base": [6.0, 2.2],
-                        },
-                        "gauges": {"name": ["mid"], "reach": ["main"], "distance_m": [200.0]},
-                    },
-                    "duration": 60.0,
-                    "sample_interval": 60.0,
-                    "backend": "cpu",
-                    "sql": sql,
-                },
-            },
-        }
-    )
-    assert reply is not None
-    return json.loads(reply["result"]["content"][0]["text"])
-
-
-def test_mcp_solve_sql_answers_queries_over_the_result() -> None:
-    """Control for the two tests below: the `sql` argument exists to summarize the solve it rides on."""
-    payload = _mcp_solve_with_sql("SELECT COUNT(*) AS samples FROM res")
-
-    assert payload["query_rows"] == [{"samples": 2}]
-
-
-@known_defect("MCP venant_solve: the sql argument reads any local file the server can")
-def test_mcp_solve_sql_cannot_read_local_files(tmp_path: Path) -> None:
-    """An MCP client is steered by whatever text its model has read, so the tool must not hand it the filesystem.
-
-    At 2489a71 `sql` goes to a default `duckdb.connect()` after a type check, and the reply carries the file's
-    contents. `glob()` lists directories the same way.
-    """
-    secret = tmp_path / "secret.txt"
-    secret.write_text("canary-7f3a")
-
-    payload = _mcp_solve_with_sql(f"SELECT content FROM read_text('{secret}')")
-
-    assert "canary-7f3a" not in json.dumps(payload)
-
-
-@known_defect("MCP venant_solve: the sql argument writes files anywhere the server can")
-def test_mcp_solve_sql_cannot_write_local_files(tmp_path: Path) -> None:
-    """Same boundary as the read test. At 2489a71 `COPY ... TO` creates the file and reports one row written."""
-    target = tmp_path / "written.csv"
-
-    _mcp_solve_with_sql(f"COPY (SELECT 42 AS answer) TO '{target}'")
-
-    assert not target.exists()
