@@ -61,10 +61,13 @@ res = net.solve(duration=86400.0, sample_interval=900.0, backend="auto", scheme=
 # Forward backends: "auto", "cpu", "cpu-fp32", "metal" (Apple Silicon), "cuda" (FP32+Kahan), "cuda-fp64".
 # Adjoint backends: "auto", "cpu", "metal", "cuda", "cuda-fp64" ("cpu-fp32" is rejected for vjp/value_and_grad).
 
-# Zero-copy SQL query directly over Result via Arrow PyCapsule:
+# Zero-copy SQL query directly over Result or whole-network Profile via Arrow PyCapsule:
 con = duckdb.connect()
 con.sql("SELECT gauge, MAX(stage_m) AS crest_m, MAX(froude) AS max_fr FROM res GROUP BY gauge").show()
+prof = res.final_profile(net)  # Whole-network cell-center profile (stage, depth, velocity, froude; DuckDB/Arrow/Pandas/Polars)
+net.set_state_from_result(res)  # Hot-start continuation for sequential runs (reaches + storage cells)
 ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
+# Backend / environment diagnostics: venant.backends(), venant.doctor(), net.summary()
 ```
 
 ### 2. Tabular & Hydrography Input (`Network.from_tables` / `Network.from_hydrography`)
@@ -123,12 +126,16 @@ from venant.autodiff import jax_solve, torch_solve
 
 ```sh
 # Machine-readable JSON CLI:
+uv run python -m venant doctor
 uv run python -m venant schema
 uv run python -m venant inspect path/to/bundle --duration 86400
 uv run python -m venant warm-start path/to/bundle
 uv run python -m venant solve path/to/bundle --duration 86400 --sample-interval 900 \
   --backend auto --scheme second --output out.parquet \
   --sql "SELECT gauge, MAX(stage_m) AS peak_stage_m FROM res GROUP BY gauge"
+uv run python -m venant sweep path/to/bundle params.csv --duration 86400 --sample-interval 900 \
+  --backend auto --scheme second --output ens.parquet \
+  --sql "SELECT run_id, gauge, MAX(stage_m) AS peak_stage_m FROM ens GROUP BY run_id, gauge"
 
 # Zero-dependency stdio MCP server (exposes venant_schema, venant_inspect,
 # venant_warm_start, venant_solve, venant_fit_transect):
