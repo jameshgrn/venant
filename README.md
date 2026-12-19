@@ -65,7 +65,7 @@ See the runnable scripts in [examples/](examples/):
 ## Capabilities
 
 - **Network geometry & structures**: Parametric trapezoidal sections (with quadratic off-channel dead storage) and surveyed 3-zone compound cross-sections (`CrossSection.from_transect`, active overbank conveyance with Boussinesq $\beta(H)$); `Network.from_tables` and `Network.from_hydrography` (with sliver coalescing and gauge snapping); normal-depth and rating-curve boundaries; inline hydraulic structures (`weir`, `gate`, `tide_gate`, `culvert`, `bridge`, `pump`, parallel compound groups, and on-device sensor-driven RTC); quasi-2D hypsometric floodplain storage cells (`StorageCurve.from_dem`, levee/breach/orifice links, inter-basin links); native C++ steady backwater `warm_start()` and pre-flight `inspect()`; Parquet + JSON bundle I/O (`save` / `load`).
-- **Single-dispatch GPU ensembles**: `sweep_ensemble` and `solve_ensemble` pack tens to hundreds of realizations into one Metal or CUDA dispatch (automatically sharding `M >= 4` across dual CUDA GPUs), paired with ensemble Kalman and SWOT swath inversion helpers (`decompose_macro_edges`, `project_swath_observations`, `morozov_inflation`, `eki_update`).
+- **Single-dispatch GPU ensembles**: `sweep_ensemble` and `solve_ensemble` pack tens to hundreds of realizations into one Metal or CUDA dispatch (automatically sharding `M >= 4` across dual CUDA GPUs), alongside native multi-threaded CPU ensembles (`cpu_threads`).
 - **Checkpointed discrete adjoints & autodiff**: `net.vjp()`, `value_and_grad()`, and batched `ensemble_vjp()` differentiate through geometry, 3-zone roughness, initial state, boundaries, structures, RTC sensors, lateral sources, and quasi-2D storage cells on `cpu`, `metal`, `cuda`, and `cuda-fp64`, with lazy PyTorch (`torch_solve`) and JAX (`jax_solve`) bridges in `venant.autodiff`.
 - **Zero-copy tabular export, CLI, & MCP**: `Result` and `EnsembleResult` implement the Arrow PyCapsule stream protocol (`__arrow_c_stream__`) for direct DuckDB SQL queries and export to PyArrow, Polars, Pandas, and xarray. Includes a JSON CLI (`venant {schema,inspect,warm-start,solve}`) and stdio MCP server (`venant-mcp`).
 
@@ -98,9 +98,10 @@ Native CLI benchmark binaries (`./build/venant run`, `./build/venant benchmark`,
 - **Human-facing Earth-science overview (9 pp.)**: [paper/overview/venant_overview.pdf](paper/overview/venant_overview.pdf) ([TeX source](paper/overview/venant_overview.tex))
 - **Full technical manuscript & JOSS summary (22 pp., Paper 1 pure 1D GPU solver)**: [paper/arxiv/venant_arxiv.pdf](paper/arxiv/venant_arxiv.pdf) ([TeX source](paper/arxiv/venant_arxiv.tex)) and [paper/joss/paper.md](paper/joss/paper.md). The pre-v0.2 Paper-1 solver snapshot is preserved on branch `feat/venant-baseline` (commit `bb95cff`).
 - **Benchmark suites**:
+  - Head-to-head solver comparisons (`openTELEMAC MASCARET v9.1.1`, `EPA SWMM 5.2.4`, L40S CUDA & Apple M3 Max Metal): [benchmarks/competitors/README.md](benchmarks/competitors/README.md)
   - Multi-platform scaling, roofline, and competitor comparisons (`LISFLOOD-FP 8.3`, `SPRNT 1.3.7`): [benchmarks/scaling/README.md](benchmarks/scaling/README.md)
   - Accuracy race & order convergence: [benchmarks/accuracy/README.md](benchmarks/accuracy/README.md)
-  - Observed and satellite river tests: [1985 Mississippi–Ohio](benchmarks/observed/README.md), [coastal backwater](benchmarks/backwater/README.md), [Lower Mississippi & SWOT](benchmarks/lower_mississippi/README.md), [2025 Willamette Basin](benchmarks/willamette/README.md), [2025 Sacramento–San Joaquin Delta](benchmarks/sacramento_delta/README.md)
+  - Observed river replays: [1985 Mississippi–Ohio](benchmarks/observed/README.md), [coastal backwater](benchmarks/backwater/README.md), [Lower Mississippi](benchmarks/lower_mississippi/README.md), [2025 Willamette Basin](benchmarks/willamette/README.md)
 
 ## Citation, contributing, and license
 

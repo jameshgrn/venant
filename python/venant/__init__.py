@@ -77,7 +77,7 @@ from ._hydraulics import (
     transect_properties,
     warm_start_network,
 )
-from ._inversion import decompose_macro_edges, eki_update, morozov_inflation, project_swath_observations
+from ._hydrography import decompose_macro_edges
 from ._time import coerce_duration_seconds, coerce_series_times, parse_epoch
 
 if TYPE_CHECKING:
@@ -152,12 +152,9 @@ __all__ = [
     "Network",
     "Result",
     "decompose_macro_edges",
-    "eki_update",
     "fit_transect",
     "inspect_network",
     "load_network",
-    "morozov_inflation",
-    "project_swath_observations",
     "resolve_backend",
     "sample_times",
     "save_network",

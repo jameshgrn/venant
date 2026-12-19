@@ -80,6 +80,7 @@ Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relati
 - `sources` (optional): `reach`, `base`, optional `name`, `distance_m` (point) or `start_m`/`end_m` (interval), `per_meter`, `amplitude`, `start`, `duration`.
 - `source_series` (optional): `reach`, `time_s` (or `timestamp`), `value`, optional `name`, `distance_m`, `start_m`, `end_m`, `per_meter`.
 - `gauges`: `name` (or `gauge`), `reach`, `distance_m` (or `Point` `geometry` / `x`, `y` in `from_hydrography`).
+- `venant.decompose_macro_edges(reaches_df)`: collapse maximal degree-2 reach chains between junctions/ports.
 
 Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `venant.Network.load("case_dir")`.
 
@@ -116,22 +117,6 @@ vjps_batch = venant.ensemble_vjp(event_nets, duration=86400.0, sample_interval=9
 
 # Optional zero-hard-dependency PyTorch (torch.autograd.Function) & JAX (jax.custom_vjp) bridges:
 from venant.autodiff import jax_solve, torch_solve
-```
-
-### 5. Ensemble Kalman & SWOT Swath Inversion (`eki_update` / `project_swath_observations`)
-
-Assimilate gauge or satellite water-surface elevation (`WSE`) observations across batched `solve_ensemble` runs:
-
-```python
-macro_edges = venant.decompose_macro_edges(reaches_df)  # Maximal degree-2 chains between junctions/ports
-
-# Project single-pass SWOT WSE into (bias, xtrk_roll) nuisance modes + roll-free orthogonal WSE:
-g_proj, y_proj, sig_proj, orth_slice = venant.project_swath_observations(
-    g_pass, y_pass, sigma_orth=0.05, xtrk_m=xtrk_dist_m, sigma_bias=0.16, sigma_roll_per_10km=0.14
-)
-alpha = venant.morozov_inflation(g_proj, y_proj, sig_proj, target_rmse=0.06, eval_mask=orth_slice)
-if alpha is not None:
-    u_ens = venant.eki_update(u_ens, g_proj, y_proj, sig_proj, alpha=alpha, svd_tol=0.0, rng=42)
 ```
 
 ## JSON CLI & MCP Server
