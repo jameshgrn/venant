@@ -425,3 +425,70 @@ def test_cuda_shard_order_and_mass() -> None:
         )
         np.testing.assert_allclose(runs.stage[k], solo.stage[0], rtol=1e-10)
         np.testing.assert_allclose(runs.results[k].final_discharge, solo.results[0].final_discharge, rtol=1e-10)
+
+
+def test_cpu_ensemble_parallel_workers_match_solo_and_fp32() -> None:
+    net = _make_junction_network()
+    net.add_storage_cell("polder", elevations=[0.0, 6.0], volumes=[0.0, 60_000.0], initial_volume=500.0, rainfall=0.5)
+    net.add_levee_link("c", "polder", crest=2.1, length=60.0, start_m=200.0, end_m=450.0, name="lev")
+    scales = np.linspace(0.8, 1.25, 6)
+    params = {"run_id": [f"m{i}" for i in range(6)], "manning_scale": scales}
+
+    ens_fp64 = sweep_ensemble(
+        net, params, duration=600.0, sample_interval=120.0, backend="cpu", scheme="second", cpu_threads=4
+    )
+    assert "workers" in ens_fp64.device
+    assert ens_fp64.total_volume_residual < 1e-11
+    for k, scale in enumerate(scales):
+        solo = sweep_ensemble(
+            net,
+            {"manning_scale": [float(scale)]},
+            duration=600.0,
+            sample_interval=120.0,
+            backend="cpu",
+            scheme="second",
+            cpu_threads=1,
+        )
+        assert np.array_equal(ens_fp64.results[k].stage, solo.results[0].stage)
+        assert np.array_equal(ens_fp64.results[k].discharge, solo.results[0].discharge)
+        assert np.array_equal(ens_fp64.results[k].storage_volume, solo.results[0].storage_volume)
+
+    ens_fp32 = sweep_ensemble(
+        net, params, duration=600.0, sample_interval=120.0, backend="cpu-fp32", scheme="second", cpu_threads=4
+    )
+    assert "workers" in ens_fp32.device
+    np.testing.assert_allclose(ens_fp32.stage, ens_fp64.stage, atol=2e-3, rtol=2e-3)
+    for r32, r64 in zip(ens_fp32.results, ens_fp64.results, strict=True):
+        np.testing.assert_allclose(r32.storage_volume, r64.storage_volume, atol=5.0, rtol=2e-3)
+
+
+@pytest.mark.metal
+def test_metal_storage_ensemble_parallel_parity() -> None:
+    net = venant.Network()
+    net.add_reach("main", dx=50.0, bed=np.linspace(1.0, 0.0, 20), width=12.0, manning=0.03, initial_stage=2.6)
+    net.add_pulse_boundary("main", "left", "discharge", base=25.0, amplitude=35.0, start=30.0, duration=240.0)
+    net.add_pulse_boundary("main", "right", "stage", base=2.0)
+    net.add_gauge("mid", "main", distance_m=500.0)
+    net.add_storage_cell("fp1", elevations=[0.2, 5.0], volumes=[0.0, 48_000.0], initial_volume=400.0, rainfall=0.8)
+    net.add_storage_cell("fp2", elevations=[0.0, 5.0], volumes=[0.0, 40_000.0], initial_volume=100.0, rainfall=0.2)
+    net.add_levee_link("main", "fp1", crest=2.0, length=80.0, start_m=300.0, end_m=500.0, name="lev")
+    net.add_storage_link("fp1", "fp2", crest=1.2, width=8.0, kind="orifice", opening=0.6, name="orif")
+
+    # 48 members => 96 storage cells and >200 storage links (exercises parallel 256-thread storage_step).
+    scales = np.linspace(0.8, 1.25, 48)
+    params = {"run_id": [f"m{i:02d}" for i in range(48)], "manning_scale": scales}
+    cpu_ens = sweep_ensemble(
+        net, params, duration=360.0, sample_interval=120.0, backend="cpu", scheme="second", cpu_threads=4
+    )
+    try:
+        metal_ens = sweep_ensemble(net, params, duration=360.0, sample_interval=120.0, backend="metal", scheme="second")
+    except RuntimeError as exc:
+        if "no Metal device available" in str(exc):
+            cast(Any, pytest.skip)("no Metal device available")
+        raise
+
+    assert metal_ens.total_volume_residual < 1e-3
+    np.testing.assert_allclose(metal_ens.stage, cpu_ens.stage, atol=2e-2, rtol=2e-2)
+    for rm, rc in zip(metal_ens.results, cpu_ens.results, strict=True):
+        np.testing.assert_allclose(rm.storage_stage, rc.storage_stage, atol=2e-2, rtol=2e-2)
+        np.testing.assert_allclose(rm.storage_volume, rc.storage_volume, atol=15.0, rtol=2e-2)
