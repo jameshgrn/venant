@@ -1224,6 +1224,7 @@ def run_exp1_flood_1d(
     smoke: bool,
     has_cuda: bool,
     workers: int,
+    metal_only: bool = False,
 ) -> dict[str, Any]:
     length = 40_000.0
     z0, z1 = 10.0, 2.0
@@ -1300,11 +1301,15 @@ def run_exp1_flood_1d(
         net.add_gauge("dn", "main", gauge_xs[1])
 
         # --- venant single runs ---
-        backends: list[tuple[venant.Backend, venant.Scheme]] = [("cpu", "second"), ("cpu", "first")]
-        if has_cuda:
-            backends = [("cuda", "second"), ("cuda", "first")] + backends
+        backends: list[tuple[venant.Backend, venant.Scheme]]
+        if metal_only:
+            backends = [("metal", "second"), ("metal", "first")]
+        else:
+            backends = [("cpu", "second"), ("cpu", "first")]
+            if has_cuda:
+                backends = [("cuda", "second"), ("cuda", "first")] + backends
         for bk, sch in backends:
-            if bk == "cuda":
+            if bk in ("cuda", "metal"):
                 _ = net.solve(duration=duration, sample_interval=sample_interval, backend=bk, scheme=sch)
             times_r = []
             res = None
@@ -1332,6 +1337,9 @@ def run_exp1_flood_1d(
                     "mid_peak_q_m3s": float(np.max(res.discharge[:, 0])),
                 }
             )
+
+        if metal_only:
+            continue
 
         # --- MASCARET v9.1.1 (TelApy in-memory) single runs: REZO dt=60/10 & Transcritical CFL=0.8 ---
         masc_configs = [
@@ -1457,19 +1465,20 @@ def run_exp1_flood_1d(
         params = {"run_id": [f"m{i:02d}" for i in range(ens_members)], "manning_scale": manning_scales}
 
         # venant GPU packed
-        if has_cuda:
+        gpu_bk: venant.Backend | None = "metal" if metal_only else ("cuda" if has_cuda else None)
+        if gpu_bk is not None:
             for sch in ("second", "first"):
                 _ = venant.sweep_ensemble(
-                    net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme=sch
+                    net, params, duration=duration, sample_interval=sample_interval, backend=gpu_bk, scheme=sch
                 )
                 t0 = time.perf_counter()
                 ens = venant.sweep_ensemble(
-                    net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme=sch
+                    net, params, duration=duration, sample_interval=sample_interval, backend=gpu_bk, scheme=sch
                 )
                 wall_s = time.perf_counter() - t0
                 ens_rows.append(
                     {
-                        "solver": f"venant_cuda_{sch}_packed",
+                        "solver": f"venant_{gpu_bk}_{sch}_packed",
                         "cells": n_cells,
                         "members": ens_members,
                         "wall_s": wall_s,
@@ -1477,6 +1486,8 @@ def run_exp1_flood_1d(
                         "ms_per_run": wall_s * 1e3 / ens_members,
                     }
                 )
+        if metal_only:
+            continue
 
         # venant CPU native multi-worker ensemble
         mp_ctx = multiprocessing.get_context("spawn")
@@ -1615,6 +1626,7 @@ def run_exp2_ritter(
     work_root: Path,
     smoke: bool,
     has_cuda: bool,
+    metal_only: bool = False,
 ) -> dict[str, Any]:
     length = 1000.0
     x0 = 500.0
@@ -1636,11 +1648,15 @@ def run_exp2_ritter(
         net.add_wall("r", "right")
         net.add_gauge("mid", "r", 500.0)
 
-        backends: list[tuple[venant.Backend, venant.Scheme]] = [("cpu", "first"), ("cpu", "second")]
-        if has_cuda:
-            backends = [("cuda", "first"), ("cuda", "second")] + backends
+        backends: list[tuple[venant.Backend, venant.Scheme]]
+        if metal_only:
+            backends = [("metal", "first"), ("metal", "second")]
+        else:
+            backends = [("cpu", "first"), ("cpu", "second")]
+            if has_cuda:
+                backends = [("cuda", "first"), ("cuda", "second")] + backends
         for bk, sch in backends:
-            if bk == "cuda":
+            if bk in ("cuda", "metal"):
                 _ = net.solve(duration=t_end, sample_interval=t_end, backend=bk, scheme=sch)
             ts = []
             res = None
@@ -1665,6 +1681,8 @@ def run_exp2_ritter(
                     "depth_rmse_m": _rmse(res.final_area, h_exact),
                 }
             )
+        if metal_only:
+            continue
 
         # MASCARET Transcritical finite-volume (code=3, frictionless K_s=1e6, h_R=0.005 m min depth)
         cdir = work_root / f"exp2_n{n_cells}_mascaret_trans"
@@ -1847,6 +1865,7 @@ def run_exp3_weir_storage(
     smoke: bool,
     has_cuda: bool,
     workers: int,
+    metal_only: bool = False,
 ) -> dict[str, Any]:
     length = 10_000.0
     n_cells = 100
@@ -1915,9 +1934,9 @@ def run_exp3_weir_storage(
 
     single_rows: list[dict[str, Any]] = []
     ens_rows: list[dict[str, Any]] = []
-    exp3_backends: list[venant.Backend] = ["cuda", "cpu"] if has_cuda else ["cpu"]
+    exp3_backends: list[venant.Backend] = ["metal"] if metal_only else (["cuda", "cpu"] if has_cuda else ["cpu"])
     for bk in exp3_backends:
-        if bk == "cuda":
+        if bk in ("cuda", "metal"):
             _ = net.solve(duration=duration, sample_interval=sample_interval, backend=bk, scheme="second")
         t0 = time.perf_counter()
         res = net.solve(
@@ -1939,24 +1958,31 @@ def run_exp3_weir_storage(
             }
         )
 
-    if has_cuda:
+    gpu_bk3: venant.Backend | None = "metal" if metal_only else ("cuda" if has_cuda else None)
+    if gpu_bk3 is not None:
         _ = venant.sweep_ensemble(
-            net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme="second"
+            net, params, duration=duration, sample_interval=sample_interval, backend=gpu_bk3, scheme="second"
         )
         t0 = time.perf_counter()
         ens = venant.sweep_ensemble(
-            net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme="second"
+            net, params, duration=duration, sample_interval=sample_interval, backend=gpu_bk3, scheme="second"
         )
         wall_s = time.perf_counter() - t0
         ens_rows.append(
             {
-                "solver": "venant_cuda_second_packed",
+                "solver": f"venant_{gpu_bk3}_second_packed",
                 "members": ens_members,
                 "wall_s": wall_s,
                 "gpu_s": ens.gpu_seconds,
                 "ms_per_run": wall_s * 1e3 / ens_members,
             }
         )
+    if metal_only:
+        return {
+            "venant_polder_peak_vol_m3": float(np.max(v_polder_vol)),
+            "single_runs": single_rows,
+            "ensembles": ens_rows,
+        }
 
     mp_ctx = multiprocessing.get_context("spawn")
     t0 = time.perf_counter()
@@ -2179,6 +2205,7 @@ def run_exp4_confluence(
     smoke: bool,
     has_cuda: bool,
     workers: int,
+    metal_only: bool = False,
 ) -> dict[str, Any]:
     l_up, l_trib, l_dn = 10_000.0, 10_000.0, 15_000.0
     dx = 100.0
@@ -2268,9 +2295,9 @@ def run_exp4_confluence(
     single_rows: list[dict[str, Any]] = []
     ens_rows: list[dict[str, Any]] = []
 
-    exp4_backends: list[venant.Backend] = ["cuda", "cpu"] if has_cuda else ["cpu"]
+    exp4_backends: list[venant.Backend] = ["metal"] if metal_only else (["cuda", "cpu"] if has_cuda else ["cpu"])
     for bk in exp4_backends:
-        if bk == "cuda":
+        if bk in ("cuda", "metal"):
             _ = net.solve(duration=duration, sample_interval=sample_interval, backend=bk, scheme="second")
         ts = []
         res = None
@@ -2299,18 +2326,19 @@ def run_exp4_confluence(
             }
         )
 
-    if has_cuda:
+    gpu_bk4: venant.Backend | None = "metal" if metal_only else ("cuda" if has_cuda else None)
+    if gpu_bk4 is not None:
         _ = venant.sweep_ensemble(
-            net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme="second"
+            net, params, duration=duration, sample_interval=sample_interval, backend=gpu_bk4, scheme="second"
         )
         t0 = time.perf_counter()
         ens_cu = venant.sweep_ensemble(
-            net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme="second"
+            net, params, duration=duration, sample_interval=sample_interval, backend=gpu_bk4, scheme="second"
         )
         wall_s = time.perf_counter() - t0
         ens_rows.append(
             {
-                "solver": "venant_cuda_second_packed",
+                "solver": f"venant_{gpu_bk4}_second_packed",
                 "cells": n_up + n_trib + n_dn,
                 "members": ens_members,
                 "wall_s": wall_s,
@@ -2318,6 +2346,13 @@ def run_exp4_confluence(
                 "ms_per_run": wall_s * 1e3 / ens_members,
             }
         )
+    if metal_only:
+        return {
+            "ref_dn_peak_stage_m": float(np.max(ref_dn_z)),
+            "ref_dn_peak_q_m3s": float(np.max(ref_dn_q)),
+            "single_runs": single_rows,
+            "ensembles": ens_rows,
+        }
 
     t0 = time.perf_counter()
     ens_cpu = venant.sweep_ensemble(
@@ -2469,23 +2504,36 @@ def main() -> int:
     parser.add_argument("--swmm-bin", type=Path, default=Path(os.environ.get("VENANT_SWMM_BIN", "")))
     parser.add_argument("--workers", type=int, default=32)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--metal-only", action="store_true", help="Run venant Metal-only pass (Exps 1-4) on Apple Silicon."
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    if not args.swmm_bin.is_file():
+    if not args.metal_only and not args.swmm_bin.is_file():
         raise FileNotFoundError(f"SWMM binary not found: {args.swmm_bin}")
 
     has_cuda = False
-    try:
-        has_cuda = venant.resolve_backend("cuda", cell_count=1000) == "cuda"
+    metal_device = ""
+    if args.metal_only:
         tnet = venant.Network()
         tnet.add_reach("t", cells=4, dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0)
         tnet.add_wall("t", "left")
         tnet.add_wall("t", "right")
         tnet.add_gauge("g", "t", 50.0)
-        tnet.solve(duration=10.0, sample_interval=10.0, backend="cuda", scheme="first")
-    except Exception:
-        has_cuda = False
+        tres = tnet.solve(duration=10.0, sample_interval=10.0, backend="metal", scheme="first")
+        metal_device = tres.device
+    else:
+        try:
+            has_cuda = venant.resolve_backend("cuda", cell_count=1000) == "cuda"
+            tnet = venant.Network()
+            tnet.add_reach("t", cells=4, dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0)
+            tnet.add_wall("t", "left")
+            tnet.add_wall("t", "right")
+            tnet.add_gauge("g", "t", 50.0)
+            tnet.solve(duration=10.0, sample_interval=10.0, backend="cuda", scheme="first")
+        except Exception:
+            has_cuda = False
 
     work_root = Path(tempfile.mkdtemp(prefix="venant_comp_bench_"))
     try:
@@ -2493,6 +2541,8 @@ def main() -> int:
             "smoke": args.smoke,
             "workers": args.workers,
             "has_cuda": has_cuda,
+            "metal_only": args.metal_only,
+            "metal_device": metal_device,
             "venant_version": venant.__version__,
             "mascaret_data_dir": str(args.mascaret_data_dir),
             "swmm_bin": str(args.swmm_bin),
@@ -2505,6 +2555,7 @@ def main() -> int:
             smoke=args.smoke,
             has_cuda=has_cuda,
             workers=args.workers,
+            metal_only=args.metal_only,
         )
         print("=== Exp 2: Ritter dam break (MASCARET transcritical vs venant) ===", flush=True)
         out["exp2_ritter"] = run_exp2_ritter(
@@ -2512,6 +2563,7 @@ def main() -> int:
             work_root=work_root,
             smoke=args.smoke,
             has_cuda=has_cuda,
+            metal_only=args.metal_only,
         )
         print(
             "=== Exp 3: Lateral weir + 0D floodplain storage (venant v0.3 vs MASCARET CASIER vs SWMM 5.2) ===",
@@ -2524,6 +2576,7 @@ def main() -> int:
             smoke=args.smoke,
             has_cuda=has_cuda,
             workers=args.workers,
+            metal_only=args.metal_only,
         )
         print("=== Exp 4: 3-branch confluence (venant vs SWMM 5.2) ===", flush=True)
         out["exp4_confluence"] = run_exp4_confluence(
@@ -2532,6 +2585,7 @@ def main() -> int:
             smoke=args.smoke,
             has_cuda=has_cuda,
             workers=args.workers,
+            metal_only=args.metal_only,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         tmp_out = args.output.with_suffix(".tmp")
