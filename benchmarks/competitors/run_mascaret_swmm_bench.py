@@ -7,7 +7,8 @@ environment variables (`VENANT_MASCARET_DATA_DIR`, `VENANT_SWMM_BIN`).
 Experiments:
   1. flood_1d:        40 km trapezoidal flood wave (grid scaling N=100..1600 + 64-member Manning ensemble)
   2. ritter_dambreak: 1000 m frictionless Ritter dam break (MASCARET transcritical vs venant, N=200..4000)
-  3. weir_storage:    10 km reach + lateral overflow weir into 0D floodplain storage (venant v0.3 vs SWMM 5.2)
+  3. weir_storage:    10 km reach + lateral overflow weir into 0D floodplain storage (venant v0.3 vs MASCARET CASIER vs SWMM 5.2)
+  4. confluence:      3-branch Y-junction (venant junctions vs SWMM 5.2, single + 64-member ensemble)
 """
 
 from __future__ import annotations
@@ -390,14 +391,14 @@ def _run_telapy_flood_one(
             ["xcas", "geo", "loi", "loi"],
         )
         if masc.error != 0:
-            return {"ok": False, "error": f"import_model error {masc.error}: {masc.error_message()}"}
+            return {"ok": False, "error": f"import_model error {masc.error}"}
         n_sect = int(masc.get_var_size("Model.X")[0])
         xs = np.array([masc.get("Model.X", i) for i in range(n_sect)], dtype=np.float64)
         z_init = np.interp(xs, [xs[0], xs[-1]], [z0 + h0, z1 + h0])
         q_init = np.full(n_sect, q0, dtype=np.float64)
         masc.init_hydro(z_init, q_init)
         if masc.error != 0:
-            return {"ok": False, "error": f"init_hydro error {masc.error}: {masc.error_message()}"}
+            return {"ok": False, "error": f"init_hydro error {masc.error}"}
 
         gauge_idx = [int(np.argmin(np.abs(xs - gx))) for gx in gauge_xs]
         n_samples = int(round(duration / sample_interval)) + 1
@@ -414,7 +415,7 @@ def _run_telapy_flood_one(
             t_next = float(times_out[s_idx])
             masc.compute(t_cur, t_next, dt)
             if masc.error != 0:
-                return {"ok": False, "error": f"compute error {masc.error}: {masc.error_message()}"}
+                return {"ok": False, "error": f"compute error {masc.error}"}
             t_cur = t_next
             for j, gi in enumerate(gauge_idx):
                 z_out[s_idx, j] = float(masc.get("State.Z", gi))
@@ -457,19 +458,19 @@ def _run_telapy_ritter_one(args: tuple[str, float, float, float, float]) -> dict
             ["xcas", "geo", "loi", "loi"],
         )
         if masc.error != 0:
-            return {"ok": False, "error": f"import_model error {masc.error}: {masc.error_message()}"}
+            return {"ok": False, "error": f"import_model error {masc.error}"}
         n_sect = int(masc.get_var_size("Model.X")[0])
         xs = np.array([masc.get("Model.X", i) for i in range(n_sect)], dtype=np.float64)
         z_init = np.where(xs <= x0, h_l, 0.005)
         q_init = np.zeros(n_sect, dtype=np.float64)
         masc.init_hydro(z_init, q_init)
         if masc.error != 0:
-            return {"ok": False, "error": f"init_hydro error {masc.error}: {masc.error_message()}"}
+            return {"ok": False, "error": f"init_hydro error {masc.error}"}
 
         t_comp_0 = time.perf_counter()
         masc.compute(0.0, t_end, dt)
         if masc.error != 0:
-            return {"ok": False, "error": f"compute error {masc.error}: {masc.error_message()}"}
+            return {"ok": False, "error": f"compute error {masc.error}"}
         compute_s = time.perf_counter() - t_comp_0
         total_s = time.perf_counter() - t_total_0
         z_end = np.array([masc.get("State.Z", i) for i in range(n_sect)], dtype=np.float64)
@@ -694,85 +695,520 @@ def _noop(_: int) -> int:
     return 0
 
 
-def _run_venant_exp1_cpu_one(args: tuple[dict[str, Any], float, float, venant.Scheme]) -> float:
-    spec, duration, sample_interval, scheme = args
-    n = spec["cells"]
-    dx = spec["length"] / n
-    bed = spec["z0"] + (spec["z1"] - spec["z0"]) * ((np.arange(n) + 0.5) * dx / spec["length"])
-    net = venant.Network()
-    net.add_reach(
-        "main",
-        dx=dx,
-        bed=bed,
-        width=spec["b0"],
-        side_slope=spec["m"],
-        manning=spec["manning"],
-        initial_stage=bed + spec["h0"],
-        initial_discharge=spec["q0"],
-    )
-    net.add_pulse_boundary(
-        "main",
-        "left",
-        "discharge",
-        base=spec["q0"],
-        amplitude=spec["q_amp"],
-        start=spec["q_start"],
-        duration=spec["q_dur"],
-    )
-    net.add_pulse_boundary("main", "right", "stage", base=spec["z1"] + spec["h0"])
-    for gname, gx in spec["gauges"]:
-        net.add_gauge(gname, "main", gx)
-    t0 = time.perf_counter()
-    net.solve(duration=duration, sample_interval=sample_interval, backend="cpu", scheme=scheme, cpu_threads=1)
-    return time.perf_counter() - t0
+# ---------------------------------------------------------------------------
+# MASCARET CASIER (0D floodplain storage) and 3-branch confluence helpers
+# ---------------------------------------------------------------------------
 
 
-def _run_venant_exp3_cpu_one(args: tuple[dict[str, Any], float, float]) -> float:
-    spec, duration, sample_interval = args
-    n = spec["cells"]
-    dx = spec["length"] / n
-    bed = spec["z0"] + (spec["z1"] - spec["z0"]) * ((np.arange(n) + 0.5) * dx / spec["length"])
-    curve = venant.StorageCurve(
-        elevations=np.array([spec["storage_bed_z"], spec["storage_bed_z"] + 15.0]),
-        volumes=np.array([0.0, spec["storage_area"] * 15.0]),
+def _write_mascaret_casier_file(
+    path: Path,
+    *,
+    storage_bed_z: float,
+    storage_area: float,
+    height_m: float = 15.0,
+) -> None:
+    """Write a prismatic 1-casier elevation/area/volume table matching venant StorageCurve."""
+    lines = ["CASIER Casier1"]
+    for k in range(int(height_m) + 1):
+        z = storage_bed_z + float(k)
+        vol = storage_area * float(k)
+        lines.append(f"{z:.4f} {storage_area:.2f} {vol:.2f}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_mascaret_xcas_casier(
+    case_dir: Path,
+    *,
+    length: float,
+    dx: float,
+    dt: float,
+    t_max: float,
+    ks: float,
+    storage_bed_z: float,
+    weir_crest_z: float,
+    weir_len: float,
+    weir_mu: float,
+    weir_x: float,
+    z_top_planim: float = 15.0,
+    mascaret_data_dir: Path | None = None,
+) -> None:
+    """Write MASCARET REZO (code=2) case.xcas with 1 CASIER storage basin and 1 lateral weir link."""
+    if mascaret_data_dir is not None:
+        for helper_name in ("mascaret-1.0.dtd", "Abaques.txt", "Controle.txt"):
+            src = mascaret_data_dir / helper_name
+            dst = case_dir / helper_name
+            if src.is_file() and not dst.exists():
+                if helper_name == "Controle.txt":
+                    shutil.copy2(src, dst)
+                else:
+                    os.symlink(src, dst)
+
+    planim_step = max(0.05, z_top_planim / 100.0)
+    planim_nb = int(math.ceil(z_top_planim / planim_step)) + 2
+    vflags_str = (
+        "true false false false false true true true false false true false false false "
+        "false false false false false true false false true false false false false false "
+        "false false false false false false false false false false false false false false"
     )
-    net = venant.Network()
-    net.add_reach(
-        "main",
-        dx=dx,
-        bed=bed,
-        width=spec["b0"],
-        side_slope=spec["m"],
-        manning=spec["manning"],
-        initial_stage=bed + spec["h0"],
-        initial_discharge=spec["q0"],
-    )
-    net.add_pulse_boundary(
-        "main",
-        "left",
-        "discharge",
-        base=spec["q0"],
-        amplitude=spec["q_amp"],
-        start=spec["q_start"],
-        duration=spec["q_dur"],
-    )
-    net.add_pulse_boundary("main", "right", "stage", base=spec["z1"] + spec["h0"])
-    net.add_storage_cell("polder", curve=curve, initial_volume=0.0)
-    net.add_levee_link(
-        "main",
-        "polder",
-        crest=spec["weir_crest_z"],
-        length=spec["weir_len"],
-        distance_m=spec["weir_x"],
-        kind="weir",
-        discharge_coeff=spec["weir_cd_venant"],
-        name="levee",
-    )
-    net.add_gauge("at_levee", "main", spec["weir_x"])
-    net.add_gauge("outlet", "main", spec["length"] - dx)
-    t0 = time.perf_counter()
-    net.solve(duration=duration, sample_interval=sample_interval, backend="cpu", scheme="second", cpu_threads=1)
-    return time.perf_counter() - t0
+
+    xcas = f"""<!DOCTYPE fichierCas SYSTEM "mascaret-1.0.dtd">
+<fichierCas>
+  <parametresCas>
+    <parametresGeneraux>
+      <versionCode>3</versionCode>
+      <code>2</code>
+      <fichMotsCles>case.xcas</fichMotsCles>
+      <dictionaire>dico.txt</dictionaire>
+      <progPrincipal>princi.f</progPrincipal>
+      <sauveModele>false</sauveModele>
+      <fichSauvModele>case.tmp</fichSauvModele>
+      <validationCode>false</validationCode>
+      <typeValidation>1</typeValidation>
+      <presenceCasiers>true</presenceCasiers>
+      <bibliotheques>
+        <bibliotheque>mascaretV5P1.a damoV3P0.a</bibliotheque>
+      </bibliotheques>
+    </parametresGeneraux>
+    <parametresModelePhysique>
+      <perteChargeConf>false</perteChargeConf>
+      <compositionLits>1</compositionLits>
+      <conservFrotVertical>false</conservFrotVertical>
+      <elevCoteArrivFront>0.05</elevCoteArrivFront>
+      <interpolLinStrickler>true</interpolLinStrickler>
+      <debordement>
+        <litMajeur>false</litMajeur>
+        <zoneStock>false</zoneStock>
+      </debordement>
+    </parametresModelePhysique>
+    <parametresNumeriques>
+      <calcOndeSubmersion>false</calcOndeSubmersion>
+      <froudeLimCondLim>1000.0</froudeLimCondLim>
+      <traitImplicitFrot>false</traitImplicitFrot>
+      <hauteurEauMini>0.005</hauteurEauMini>
+      <implicitNoyauTrans>false</implicitNoyauTrans>
+      <optimisNoyauTrans>false</optimisNoyauTrans>
+      <perteChargeAutoElargissement>false</perteChargeAutoElargissement>
+      <termesNonHydrostatiques>false</termesNonHydrostatiques>
+      <apportDebit>0</apportDebit>
+      <attenuationConvection>false</attenuationConvection>
+    </parametresNumeriques>
+    <parametresTemporels>
+      <pasTemps>{dt:.6f}</pasTemps>
+      <tempsInit>0.0</tempsInit>
+      <critereArret>1</critereArret>
+      <nbPasTemps>1000000</nbPasTemps>
+      <tempsMax>{t_max:.6f}</tempsMax>
+      <pasTempsVar>false</pasTempsVar>
+      <nbCourant>0.8000</nbCourant>
+      <coteMax>0.0</coteMax>
+      <abscisseControle>0.0</abscisseControle>
+      <biefControle>1</biefControle>
+    </parametresTemporels>
+    <parametresGeometrieReseau>
+      <geometrie>
+        <fichier>case.geo</fichier>
+        <format>2</format>
+        <profilsAbscAbsolu>true</profilsAbscAbsolu>
+      </geometrie>
+      <listeBranches>
+        <nb>1</nb>
+        <numeros>1</numeros>
+        <abscDebut>0.0</abscDebut>
+        <abscFin>{length:.6f}</abscFin>
+        <numExtremDebut>1</numExtremDebut>
+        <numExtremFin>2</numExtremFin>
+      </listeBranches>
+      <listeNoeuds>
+        <nb>0</nb>
+        <noeuds/>
+      </listeNoeuds>
+      <extrLibres>
+        <nb>2</nb>
+        <num>1 2</num>
+        <numExtrem>1 2</numExtrem>
+        <noms>
+          <string>limite1</string>
+          <string>limite2</string>
+        </noms>
+        <typeCond>1 2</typeCond>
+        <numLoi>1 2</numLoi>
+      </extrLibres>
+    </parametresGeometrieReseau>
+    <parametresConfluents>
+      <nbConfluents>0</nbConfluents>
+      <confluents/>
+    </parametresConfluents>
+    <parametresPlanimetrageMaillage>
+      <methodeMaillage>5</methodeMaillage>
+      <planim>
+        <nbPas>{planim_nb}</nbPas>
+        <nbZones>1</nbZones>
+        <valeursPas>{planim_step:.4f}</valeursPas>
+        <num1erProf>1</num1erProf>
+        <numDerProf>2</numDerProf>
+      </planim>
+      <maillage>
+        <modeSaisie>2</modeSaisie>
+        <sauvMaillage>false</sauvMaillage>
+        <maillageClavier>
+          <nbSections>0</nbSections>
+          <nbPlages>1</nbPlages>
+          <num1erProfPlage>1</num1erProfPlage>
+          <numDerProfPlage>2</numDerProfPlage>
+          <pasEspacePlage>{dx:.6f}</pasEspacePlage>
+          <nbZones>0</nbZones>
+        </maillageClavier>
+      </maillage>
+    </parametresPlanimetrageMaillage>
+    <parametresSingularite>
+      <nbSeuils>0</nbSeuils>
+    </parametresSingularite>
+    <parametresCasier>
+      <nbCasiers>1</nbCasiers>
+      <optionPlanimetrage>1</optionPlanimetrage>
+      <optionCalcul>1</optionCalcul>
+      <fichierGeomCasiers>casier</fichierGeomCasiers>
+      <cotesInitiale>{storage_bed_z:.6f}</cotesInitiale>
+      <liaisons>
+        <nbLiaisons>1</nbLiaisons>
+        <types>1</types>
+        <nature>1</nature>
+        <cote>{weir_crest_z:.6f}</cote>
+        <largeur>{weir_len:.6f}</largeur>
+        <longueur>-1.0</longueur>
+        <rugosite>-1.0</rugosite>
+        <section>-1.0</section>
+        <coefPerteCharge>-1.0</coefPerteCharge>
+        <coefDebitSeuil>{weir_mu:.6f}</coefDebitSeuil>
+        <coefActivation>0.2</coefActivation>
+        <coefDebitOrifice>-1.0</coefDebitOrifice>
+        <typeOrifice>-1</typeOrifice>
+        <numCasierOrigine>1</numCasierOrigine>
+        <numCasierFin>-1</numCasierFin>
+        <numBiefAssocie>1</numBiefAssocie>
+        <abscBief>{weir_x:.6f}</abscBief>
+      </liaisons>
+    </parametresCasier>
+    <parametresApportDeversoirs/>
+    <parametresCalage>
+      <frottement>
+        <loi>1</loi>
+        <nbZone>1</nbZone>
+        <numBranche>1</numBranche>
+        <absDebZone>0.0</absDebZone>
+        <absFinZone>{length:.6f}</absFinZone>
+        <coefLitMin>{ks:.6f}</coefLitMin>
+        <coefLitMaj>{ks:.6f}</coefLitMaj>
+      </frottement>
+      <zoneStockage>
+        <nbProfils>0</nbProfils>
+        <numProfil>[0]</numProfil>
+        <limGauchLitMaj>[0]</limGauchLitMaj>
+        <limDroitLitMaj>[0]</limDroitLitMaj>
+      </zoneStockage>
+    </parametresCalage>
+    <parametresLoisHydrauliques>
+      <nb>2</nb>
+      <lois>
+        <structureParametresLoi>
+          <nom>loi_1_hydrogramme</nom>
+          <type>1</type>
+          <donnees>
+            <modeEntree>1</modeEntree>
+            <fichier>upstream.loi</fichier>
+            <uniteTps>-0</uniteTps>
+            <nbPoints>-0</nbPoints>
+            <nbDebitsDifferents>-0</nbDebitsDifferents>
+          </donnees>
+        </structureParametresLoi>
+        <structureParametresLoi>
+          <nom>loi_2_limnigramme</nom>
+          <type>2</type>
+          <donnees>
+            <modeEntree>1</modeEntree>
+            <fichier>downstream.loi</fichier>
+            <uniteTps>-0</uniteTps>
+            <nbPoints>-0</nbPoints>
+            <nbDebitsDifferents>-0</nbDebitsDifferents>
+          </donnees>
+        </structureParametresLoi>
+      </lois>
+    </parametresLoisHydrauliques>
+    <parametresConditionsInitiales>
+      <repriseEtude>
+        <repriseCalcul>false</repriseCalcul>
+      </repriseEtude>
+      <ligneEau>
+        <LigEauInit>false</LigEauInit>
+        <modeEntree>2</modeEntree>
+        <formatFichLig>1</formatFichLig>
+        <nbPts>0</nbPts>
+        <branche>[0]</branche>
+        <abscisse>[0]</abscisse>
+        <cote>[0]</cote>
+        <debit>[0]</debit>
+      </ligneEau>
+    </parametresConditionsInitiales>
+    <parametresImpressionResultats>
+      <titreCalcul>venant_casier_benchmark</titreCalcul>
+      <impression>
+        <impressionGeometrie>false</impressionGeometrie>
+        <impressionPlanimetrage>false</impressionPlanimetrage>
+        <impressionReseau>false</impressionReseau>
+        <impressionLoiHydraulique>false</impressionLoiHydraulique>
+        <impressionligneEauInitiale>false</impressionligneEauInitiale>
+        <impressionCalcul>false</impressionCalcul>
+      </impression>
+      <pasStockage>
+        <premPasTpsStock>1000000</premPasTpsStock>
+        <pasStock>1000000</pasStock>
+        <pasImpression>1000000</pasImpression>
+      </pasStockage>
+      <resultats>
+        <fichResultat>case.opt</fichResultat>
+        <postProcesseur>2</postProcesseur>
+      </resultats>
+      <listing>
+        <fichListing>case.lis</fichListing>
+      </listing>
+      <fichReprise>
+        <fichRepriseEcr>case.rep</fichRepriseEcr>
+      </fichReprise>
+      <rubens>
+        <ecartInterBranch>1.0</ecartInterBranch>
+      </rubens>
+      <stockage>
+        <option>1</option>
+        <nbSite>0</nbSite>
+      </stockage>
+      <casier>
+        <resultatCasier>case.cas_opt</resultatCasier>
+        <listingCasier>case.cas_lis</listingCasier>
+        <resultatLiaison>case.liai_opt</resultatLiaison>
+        <listingLiaison>case.liai_lis</listingLiaison>
+      </casier>
+    </parametresImpressionResultats>
+    <parametresVariablesCalculees>
+      <variablesCalculees>false false false false false false false false false false false false false false false</variablesCalculees>
+    </parametresVariablesCalculees>
+    <parametresVariablesStockees>
+      <variablesStockees>{vflags_str}</variablesStockees>
+    </parametresVariablesStockees>
+  </parametresCas>
+</fichierCas>
+"""
+    (case_dir / "case.xcas").write_text(xcas, encoding="utf-8")
+
+
+def _run_telapy_casier_one(
+    args: tuple[str, float, float, float, float, float, float, float, float],
+) -> dict[str, Any]:
+    """Run one MASCARET REZO + CASIER storage simulation via TelApy."""
+    work_dir, z0, z1, h0, q0, dt, duration, sample_interval, weir_x = args
+    logging.disable(logging.CRITICAL)
+    masc_cls = importlib.import_module("telapy.api.masc").Mascaret
+
+    prev_cwd = os.getcwd()
+    os.chdir(work_dir)
+    t_total_0 = time.perf_counter()
+    masc = masc_cls()
+    try:
+        masc.create_mascaret(iprint=0)
+        masc.import_model(
+            ["case.xcas", "case.geo", "upstream.loi", "downstream.loi", "casier"],
+            ["xcas", "geo", "loi", "loi", "casier"],
+        )
+        if masc.error != 0:
+            return {"ok": False, "error": f"import_model error {masc.error}"}
+        n_sect = int(masc.get_var_size("Model.X")[0])
+        xs = np.array([masc.get("Model.X", i) for i in range(n_sect)], dtype=np.float64)
+        z_init = np.interp(xs, [xs[0], xs[-1]], [z0 + h0, z1 + h0])
+        q_init = np.full(n_sect, q0, dtype=np.float64)
+        masc.init_hydro(z_init, q_init)
+        if masc.error != 0:
+            return {"ok": False, "error": f"init_hydro error {masc.error}"}
+
+        weir_idx = int(np.argmin(np.abs(xs - weir_x)))
+        n_samples = int(round(duration / sample_interval)) + 1
+        times_out = np.linspace(0.0, duration, n_samples)
+        river_z = np.empty(n_samples, dtype=np.float64)
+        polder_z = np.empty(n_samples, dtype=np.float64)
+        polder_v = np.empty(n_samples, dtype=np.float64)
+        river_z[0] = float(masc.get("State.Z", weir_idx))
+        polder_z[0] = float(masc.get("State.StoArea.Level", 0))
+        polder_v[0] = float(masc.get("State.StoArea.Volume", 0))
+
+        t_comp_0 = time.perf_counter()
+        t_cur = 0.0
+        for s_idx in range(1, n_samples):
+            t_next = float(times_out[s_idx])
+            masc.compute(t_cur, t_next, dt)
+            if masc.error != 0:
+                return {"ok": False, "error": f"compute error {masc.error}"}
+            t_cur = t_next
+            river_z[s_idx] = float(masc.get("State.Z", weir_idx))
+            polder_z[s_idx] = float(masc.get("State.StoArea.Level", 0))
+            polder_v[s_idx] = float(masc.get("State.StoArea.Volume", 0))
+        compute_s = time.perf_counter() - t_comp_0
+        total_s = time.perf_counter() - t_total_0
+        return {
+            "ok": True,
+            "n_sect": n_sect,
+            "compute_s": compute_s,
+            "total_s": total_s,
+            "times": times_out,
+            "river_z": river_z,
+            "polder_z": polder_z,
+            "polder_v": polder_v,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            masc.delete_mascaret()
+        except Exception:
+            pass
+        os.chdir(prev_cwd)
+
+
+def _write_swmm_confluence_inp(
+    inp_path: Path,
+    *,
+    n_up: int,
+    n_trib: int,
+    n_dn: int,
+    l_up: float,
+    l_trib: float,
+    l_dn: float,
+    z_up0: float,
+    z_trib0: float,
+    z_junc: float,
+    z_dn1: float,
+    b_up: float,
+    b_trib: float,
+    b_dn: float,
+    m: float,
+    manning: float,
+    h0: float,
+    q_up0: float,
+    q_trib0: float,
+    inflow_times: np.ndarray,
+    q_up_vals: np.ndarray,
+    q_trib_vals: np.ndarray,
+    duration_s: float,
+    routing_step_s: int,
+    report_step_s: int,
+    report_nodes: list[str],
+    report_links: list[str],
+) -> None:
+    """Write a 3-branch Y-confluence SWMM 5.2 dynamic-wave input file."""
+    dx_up = l_up / n_up
+    dx_trib = l_trib / n_trib
+    dx_dn = l_dn / n_dn
+    end_days, end_rem = divmod(int(round(duration_s)), 86400)
+    end_date = f"01/{1 + end_days:02d}/2025"
+    end_time = _fmt_hhmmss(end_rem)
+    max_depth = 15.0
+
+    junc_lines: list[str] = []
+    cond_lines: list[str] = []
+    xsec_lines: list[str] = []
+
+    for i in range(n_up):
+        zb = z_up0 + (z_junc - z_up0) * ((i * dx_up) / l_up)
+        junc_lines.append(f"U{i:<9d} {zb:10.5f} {max_depth:8.3f} {h0:8.5f} 0 0")
+    for i in range(n_trib):
+        zb = z_trib0 + (z_junc - z_trib0) * ((i * dx_trib) / l_trib)
+        junc_lines.append(f"T{i:<9d} {zb:10.5f} {max_depth:8.3f} {h0:8.5f} 0 0")
+    junc_lines.append(f"JUNC       {z_junc:10.5f} {max_depth:8.3f} {h0:8.5f} 0 0")
+    for i in range(1, n_dn):
+        zb = z_junc + (z_dn1 - z_junc) * ((i * dx_dn) / l_dn)
+        junc_lines.append(f"D{i:<9d} {zb:10.5f} {max_depth:8.3f} {h0:8.5f} 0 0")
+
+    for i in range(n_up):
+        fn = f"U{i}"
+        tn = f"U{i + 1}" if i + 1 < n_up else "JUNC"
+        cid = f"CU{i}"
+        cond_lines.append(f"{cid:<10s} {fn:<10s} {tn:<10s} {dx_up:10.4f} {manning:8.5f} 0 0 {q_up0:8.4f} 0")
+        xsec_lines.append(f"{cid:<10s} TRAPEZOIDAL {max_depth:8.3f} {b_up:8.3f} {m:6.3f} {m:6.3f} 1")
+    for i in range(n_trib):
+        fn = f"T{i}"
+        tn = f"T{i + 1}" if i + 1 < n_trib else "JUNC"
+        cid = f"CT{i}"
+        cond_lines.append(f"{cid:<10s} {fn:<10s} {tn:<10s} {dx_trib:10.4f} {manning:8.5f} 0 0 {q_trib0:8.4f} 0")
+        xsec_lines.append(f"{cid:<10s} TRAPEZOIDAL {max_depth:8.3f} {b_trib:8.3f} {m:6.3f} {m:6.3f} 1")
+    q_dn0 = q_up0 + q_trib0
+    for i in range(n_dn):
+        fn = "JUNC" if i == 0 else f"D{i}"
+        tn = f"D{i + 1}" if i + 1 < n_dn else "OUT"
+        cid = f"CD{i}"
+        cond_lines.append(f"{cid:<10s} {fn:<10s} {tn:<10s} {dx_dn:10.4f} {manning:8.5f} 0 0 {q_dn0:8.4f} 0")
+        xsec_lines.append(f"{cid:<10s} TRAPEZOIDAL {max_depth:8.3f} {b_dn:8.3f} {m:6.3f} {m:6.3f} 1")
+
+    ts_lines: list[str] = []
+    for t, q in zip(inflow_times, q_up_vals, strict=True):
+        d_i, rem_i = divmod(int(round(float(t))), 86400)
+        ts_lines.append(f"IN_UP      01/{1 + d_i:02d}/2025 {_fmt_hhmmss(rem_i)} {float(q):.6f}")
+    for t, q in zip(inflow_times, q_trib_vals, strict=True):
+        d_i, rem_i = divmod(int(round(float(t))), 86400)
+        ts_lines.append(f"IN_TRIB    01/{1 + d_i:02d}/2025 {_fmt_hhmmss(rem_i)} {float(q):.6f}")
+
+    inp = f"""[TITLE]
+venant vs MASCARET vs SWMM 5.2 3-branch confluence
+
+[OPTIONS]
+FLOW_UNITS           CMS
+INFILTRATION         HORTON
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+MIN_SLOPE            0
+ALLOW_PONDING        NO
+SKIP_STEADY_STATE    NO
+START_DATE           01/01/2025
+START_TIME           00:00:00
+REPORT_START_DATE    01/01/2025
+REPORT_START_TIME    00:00:00
+END_DATE             {end_date}
+END_TIME             {end_time}
+REPORT_STEP          {_fmt_hhmmss(report_step_s)}
+ROUTING_STEP         {_fmt_hhmmss(routing_step_s)}
+INERTIAL_DAMPING     NONE
+NORMAL_FLOW_LIMITED  BOTH
+FORCE_MAIN_EQUATION  H-W
+VARIABLE_STEP        0.00
+LENGTHENING_STEP     0
+MIN_SURFAREA         0
+MAX_TRIALS           8
+HEAD_TOLERANCE       0.0005
+THREADS              1
+
+[JUNCTIONS]
+{chr(10).join(junc_lines)}
+
+[OUTFALLS]
+OUT        {z_dn1:10.5f} FIXED      {z_dn1 + h0:10.5f} NO
+
+[CONDUITS]
+{chr(10).join(cond_lines)}
+
+[XSECTIONS]
+{chr(10).join(xsec_lines)}
+
+[INFLOWS]
+U0         FLOW         IN_UP    FLOW 1.0   1.0 0.0
+T0         FLOW         IN_TRIB  FLOW 1.0   1.0 0.0
+
+[TIMESERIES]
+{chr(10).join(ts_lines)}
+
+[REPORT]
+INPUT      NO
+CONTROLS   NO
+SUBCATCHMENTS NONE
+NODES      {" ".join(report_nodes) if report_nodes else "NONE"}
+LINKS      {" ".join(report_links) if report_links else "NONE"}
+"""
+    inp_path.write_text(inp, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1042,43 +1478,27 @@ def run_exp1_flood_1d(
                     }
                 )
 
-        # venant CPU 32-process independent (same pre-warmed spawn pool as MASCARET & SWMM)
+        # venant CPU native multi-worker ensemble
         mp_ctx = multiprocessing.get_context("spawn")
-        cpu_jobs: list[tuple[dict[str, Any], float, float, venant.Scheme]] = [
-            (
-                {
-                    "cells": n_cells,
-                    "length": length,
-                    "z0": z0,
-                    "z1": z1,
-                    "b0": b0,
-                    "m": m_slope,
-                    "manning": float(n_base * sc),
-                    "h0": h0,
-                    "q0": q0,
-                    "q_amp": q_amp,
-                    "q_start": q_start,
-                    "q_dur": q_dur,
-                    "gauges": [("mid", gauge_xs[0]), ("dn", gauge_xs[1])],
-                },
-                duration,
-                sample_interval,
-                "second",
-            )
-            for sc in manning_scales
-        ]
-        with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as ex:
-            list(ex.map(_noop, range(workers)))
-            t0 = time.perf_counter()
-            list(ex.map(_run_venant_exp1_cpu_one, cpu_jobs))
-            wall_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        ens_cpu = venant.sweep_ensemble(
+            net,
+            params,
+            duration=duration,
+            sample_interval=sample_interval,
+            backend="cpu",
+            scheme="second",
+            cpu_threads=workers,
+        )
+        wall_s = time.perf_counter() - t0
         ens_rows.append(
             {
-                "solver": f"venant_cpu_{workers}p_second",
+                "solver": f"venant_cpu_{workers}w_second",
                 "cells": n_cells,
                 "members": ens_members,
                 "wall_s": wall_s,
                 "ms_per_run": wall_s * 1e3 / ens_members,
+                "device": ens_cpu.device,
             }
         )
 
@@ -1421,6 +1841,7 @@ LINKS      {" ".join(report_links) if report_links else "NONE"}
 
 def run_exp3_weir_storage(
     *,
+    mascaret_data_dir: Path | None,
     swmm_bin: Path,
     work_root: Path,
     smoke: bool,
@@ -1538,49 +1959,112 @@ def run_exp3_weir_storage(
         )
 
     mp_ctx = multiprocessing.get_context("spawn")
-    v3_jobs = [
-        (
-            {
-                "cells": n_cells,
-                "length": length,
-                "z0": z0,
-                "z1": z1,
-                "b0": b0,
-                "m": m_slope,
-                "manning": float(n_base * sc),
-                "h0": h0,
-                "q0": q0,
-                "q_amp": q_amp,
-                "q_start": q_start,
-                "q_dur": q_dur,
-                "storage_bed_z": storage_bed_z,
-                "storage_area": storage_area,
-                "weir_crest_z": weir_crest_z,
-                "weir_len": weir_len,
-                "weir_x": weir_x,
-                "weir_cd_venant": weir_cd_venant,
-            },
-            duration,
-            sample_interval,
-        )
-        for sc in manning_scales
-    ]
-    with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as ex:
-        list(ex.map(_noop, range(workers)))
-        t0 = time.perf_counter()
-        list(ex.map(_run_venant_exp3_cpu_one, v3_jobs))
-        wall_s = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    ens_cpu3 = venant.sweep_ensemble(
+        net,
+        params,
+        duration=duration,
+        sample_interval=sample_interval,
+        backend="cpu",
+        scheme="second",
+        cpu_threads=workers,
+    )
+    wall_s = time.perf_counter() - t0
     ens_rows.append(
         {
-            "solver": f"venant_cpu_{workers}p_second",
+            "solver": f"venant_cpu_{workers}w_second",
             "members": ens_members,
             "wall_s": wall_s,
             "ms_per_run": wall_s * 1e3 / ens_members,
+            "device": ens_cpu3.device,
         }
     )
 
     inflow_t = np.linspace(0.0, duration, 361)
     inflow_q = _quartic_pulse(inflow_t, q0, q_amp, q_start, q_dur)
+    stage_t = np.array([0.0, duration])
+    stage_z = np.array([z1 + h0, z1 + h0])
+
+    # --- MASCARET v9.1.1 CASIER (REZO dt=10 s, matched weir mu = C_w / sqrt(2g)) ---
+    weir_mu_mascaret = weir_cw / math.sqrt(2.0 * G)
+    mcdir = work_root / "exp3_mascaret_casier_single"
+    mcdir.mkdir(parents=True, exist_ok=True)
+    _write_mascaret_geo_single(mcdir / "case.geo", length, z0, z1, b0, m_slope)
+    _write_mascaret_loi(mcdir / "upstream.loi", "loi_1_hydrogramme", inflow_t, inflow_q, "Debit")
+    _write_mascaret_loi(mcdir / "downstream.loi", "loi_2_limnigramme", stage_t, stage_z, "Cote")
+    _write_mascaret_casier_file(mcdir / "casier", storage_bed_z=storage_bed_z, storage_area=storage_area)
+    _write_mascaret_xcas_casier(
+        mcdir,
+        length=length,
+        dx=dx,
+        dt=10.0,
+        t_max=duration,
+        ks=1.0 / n_base,
+        storage_bed_z=storage_bed_z,
+        weir_crest_z=weir_crest_z,
+        weir_len=weir_len,
+        weir_mu=weir_mu_mascaret,
+        weir_x=weir_x,
+        mascaret_data_dir=mascaret_data_dir,
+    )
+    mc_out = _run_telapy_casier_one((str(mcdir), z0, z1, h0, q0, 10.0, duration, sample_interval, weir_x))
+    if mc_out.get("ok"):
+        mpz = np.asarray(mc_out["polder_z"])
+        mpv = np.asarray(mc_out["polder_v"])
+        mrz = np.asarray(mc_out["river_z"])
+        single_rows.append(
+            {
+                "solver": "mascaret_casier_dt10",
+                "wall_s": float(mc_out["total_s"]),
+                "compute_s": float(mc_out["compute_s"]),
+                "polder_peak_stage_m": float(np.max(mpz)),
+                "polder_peak_vol_m3": float(np.max(mpv)),
+                "levee_river_peak_stage_m": float(np.max(mrz)),
+                "polder_stage_rmse_vs_venant_m": _rmse(mpz, v_polder_stage),
+                "river_stage_rmse_vs_venant_m": _rmse(mrz, res_cpu.stage[:, 0]),
+            }
+        )
+    else:
+        single_rows.append({"solver": "mascaret_casier_dt10", "error": mc_out.get("error", "failed")})
+
+    mc_jobs = []
+    for idx, sc in enumerate(manning_scales):
+        edir = work_root / "exp3_mascaret_casier_ens" / f"m{idx:02d}"
+        edir.mkdir(parents=True, exist_ok=True)
+        _write_mascaret_geo_single(edir / "case.geo", length, z0, z1, b0, m_slope)
+        _write_mascaret_loi(edir / "upstream.loi", "loi_1_hydrogramme", inflow_t, inflow_q, "Debit")
+        _write_mascaret_loi(edir / "downstream.loi", "loi_2_limnigramme", stage_t, stage_z, "Cote")
+        _write_mascaret_casier_file(edir / "casier", storage_bed_z=storage_bed_z, storage_area=storage_area)
+        _write_mascaret_xcas_casier(
+            edir,
+            length=length,
+            dx=dx,
+            dt=10.0,
+            t_max=duration,
+            ks=1.0 / float(n_base * sc),
+            storage_bed_z=storage_bed_z,
+            weir_crest_z=weir_crest_z,
+            weir_len=weir_len,
+            weir_mu=weir_mu_mascaret,
+            weir_x=weir_x,
+            mascaret_data_dir=mascaret_data_dir,
+        )
+        mc_jobs.append((str(edir), z0, z1, h0, q0, 10.0, duration, sample_interval, weir_x))
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as ex:
+        list(ex.map(_noop, range(workers)))
+        t0 = time.perf_counter()
+        mc_outs = list(ex.map(_run_telapy_casier_one, mc_jobs))
+        wall_s = time.perf_counter() - t0
+    ens_rows.append(
+        {
+            "solver": f"mascaret_casier_dt10_{workers}p_telapy",
+            "members": ens_members,
+            "wall_s": wall_s,
+            "ms_per_run": wall_s * 1e3 / ens_members,
+            "sum_compute_core_s": sum(float(o.get("compute_s", 0.0)) for o in mc_outs if o.get("ok")),
+            "failures": sum(1 for o in mc_outs if not o.get("ok")),
+        }
+    )
     cdir = work_root / "exp3_swmm_single"
     cdir.mkdir(parents=True, exist_ok=True)
     inp_p, rpt_p, out_p = cdir / "case.inp", cdir / "case.rpt", cdir / "case.out"
@@ -1683,6 +2167,302 @@ def run_exp3_weir_storage(
     }
 
 
+# ---------------------------------------------------------------------------
+# Experiment 4: 3-Branch River Confluence (Y-Junction: venant vs SWMM 5.2)
+# ---------------------------------------------------------------------------
+
+
+def run_exp4_confluence(
+    *,
+    swmm_bin: Path,
+    work_root: Path,
+    smoke: bool,
+    has_cuda: bool,
+    workers: int,
+) -> dict[str, Any]:
+    l_up, l_trib, l_dn = 10_000.0, 10_000.0, 15_000.0
+    dx = 100.0
+    n_up, n_trib, n_dn = int(l_up / dx), int(l_trib / dx), int(l_dn / dx)
+    z_up0, z_trib0, z_junc, z_dn1 = 6.0, 6.0, 4.0, 1.0
+    s0 = 2.0e-4
+    b_up, b_trib, b_dn = 40.0, 20.0, 60.0
+    m_slope = 2.0
+    n_base = 0.030
+
+    q_up0, q_up_amp, q_up_start, q_up_dur = 120.0, 300.0, 1200.0, 10_800.0
+    q_trib0, q_trib_amp, q_trib_start, q_trib_dur = 60.0, 220.0, 3600.0, 10_800.0
+    q_dn0 = q_up0 + q_trib0
+    duration = 36_000.0
+    sample_interval = 600.0
+    h0 = _normal_depth_trapezoid(q_dn0, b_dn, m_slope, s0, n_base)
+
+    def _build_net(scale_n: int) -> venant.Network:
+        dxi = dx / scale_n
+        nu, nt, nd = n_up * scale_n, n_trib * scale_n, n_dn * scale_n
+        bed_up = z_up0 + (z_junc - z_up0) * ((np.arange(nu) + 0.5) * dxi / l_up)
+        bed_tr = z_trib0 + (z_junc - z_trib0) * ((np.arange(nt) + 0.5) * dxi / l_trib)
+        bed_dn = z_junc + (z_dn1 - z_junc) * ((np.arange(nd) + 0.5) * dxi / l_dn)
+        net_i = venant.Network()
+        net_i.add_reach(
+            "main_up",
+            dx=dxi,
+            bed=bed_up,
+            width=b_up,
+            side_slope=m_slope,
+            manning=n_base,
+            initial_stage=bed_up + h0,
+            initial_discharge=q_up0,
+        )
+        net_i.add_reach(
+            "trib",
+            dx=dxi,
+            bed=bed_tr,
+            width=b_trib,
+            side_slope=m_slope,
+            manning=n_base,
+            initial_stage=bed_tr + h0,
+            initial_discharge=q_trib0,
+        )
+        net_i.add_reach(
+            "main_dn",
+            dx=dxi,
+            bed=bed_dn,
+            width=b_dn,
+            side_slope=m_slope,
+            manning=n_base,
+            initial_stage=bed_dn + h0,
+            initial_discharge=q_dn0,
+        )
+        net_i.add_junction("main_up", "right", "trib", "right", "main_dn", "left")
+        net_i.add_pulse_boundary(
+            "main_up", "left", "discharge", base=q_up0, amplitude=q_up_amp, start=q_up_start, duration=q_up_dur
+        )
+        net_i.add_pulse_boundary(
+            "trib", "left", "discharge", base=q_trib0, amplitude=q_trib_amp, start=q_trib_start, duration=q_trib_dur
+        )
+        net_i.add_pulse_boundary("main_dn", "right", "stage", base=z_dn1 + h0)
+        net_i.add_gauge("up_8km", "main_up", 8000.0)
+        net_i.add_gauge("trib_8km", "trib", 8000.0)
+        net_i.add_gauge("dn_5km", "main_dn", 5000.0)
+        return net_i
+
+    # Fine-grid 4x reference (1400 cells) on CUDA-FP64 (or 2x CPU in smoke)
+    ref_net = _build_net(2 if smoke else 4)
+    ref_res = ref_net.solve(
+        duration=duration,
+        sample_interval=sample_interval,
+        backend="cuda-fp64" if has_cuda else "cpu",
+        scheme="second",
+    )
+    ref_times = ref_res.times
+    ref_dn_z = ref_res.stage[:, 2]
+    ref_dn_q = ref_res.discharge[:, 2]
+
+    net = _build_net(1)
+    repeats = 1 if smoke else 3
+    ens_members = 4 if smoke else 64
+    rng = np.random.default_rng(2026)
+    manning_scales = rng.uniform(0.80, 1.25, size=ens_members)
+    params = {"run_id": [f"m{i:02d}" for i in range(ens_members)], "manning_scale": manning_scales}
+
+    single_rows: list[dict[str, Any]] = []
+    ens_rows: list[dict[str, Any]] = []
+
+    exp4_backends: list[venant.Backend] = ["cuda", "cpu"] if has_cuda else ["cpu"]
+    for bk in exp4_backends:
+        if bk == "cuda":
+            _ = net.solve(duration=duration, sample_interval=sample_interval, backend=bk, scheme="second")
+        ts = []
+        res = None
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            res = net.solve(
+                duration=duration,
+                sample_interval=sample_interval,
+                backend=bk,
+                scheme="second",
+                cpu_threads=1 if bk == "cpu" else 0,
+            )
+            ts.append(time.perf_counter() - t0)
+        assert res is not None
+        single_rows.append(
+            {
+                "solver": f"venant_{bk}_second",
+                "cells": n_up + n_trib + n_dn,
+                "wall_median_s": statistics.median(ts),
+                "gpu_s": res.gpu_seconds,
+                "steps": res.steps,
+                "dn_stage_rmse_m": _rmse(res.stage[:, 2], ref_dn_z),
+                "dn_q_rmse_m3s": _rmse(res.discharge[:, 2], ref_dn_q),
+                "dn_peak_stage_m": float(np.max(res.stage[:, 2])),
+                "dn_peak_q_m3s": float(np.max(res.discharge[:, 2])),
+            }
+        )
+
+    if has_cuda:
+        _ = venant.sweep_ensemble(
+            net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme="second"
+        )
+        t0 = time.perf_counter()
+        ens_cu = venant.sweep_ensemble(
+            net, params, duration=duration, sample_interval=sample_interval, backend="cuda", scheme="second"
+        )
+        wall_s = time.perf_counter() - t0
+        ens_rows.append(
+            {
+                "solver": "venant_cuda_second_packed",
+                "cells": n_up + n_trib + n_dn,
+                "members": ens_members,
+                "wall_s": wall_s,
+                "gpu_s": ens_cu.gpu_seconds,
+                "ms_per_run": wall_s * 1e3 / ens_members,
+            }
+        )
+
+    t0 = time.perf_counter()
+    ens_cpu = venant.sweep_ensemble(
+        net,
+        params,
+        duration=duration,
+        sample_interval=sample_interval,
+        backend="cpu",
+        scheme="second",
+        cpu_threads=workers,
+    )
+    wall_s = time.perf_counter() - t0
+    ens_rows.append(
+        {
+            "solver": f"venant_cpu_{workers}w_second",
+            "cells": n_up + n_trib + n_dn,
+            "members": ens_members,
+            "wall_s": wall_s,
+            "ms_per_run": wall_s * 1e3 / ens_members,
+            "device": ens_cpu.device,
+        }
+    )
+
+    # --- SWMM 5.2 3-branch confluence (dt=15 s & dt=5 s) ---
+    inflow_t = np.linspace(0.0, duration, 601)
+    q_up_vals = _quartic_pulse(inflow_t, q_up0, q_up_amp, q_up_start, q_up_dur)
+    q_trib_vals = _quartic_pulse(inflow_t, q_trib0, q_trib_amp, q_trib_start, q_trib_dur)
+    mp_ctx = multiprocessing.get_context("spawn")
+    dn_node, dn_link = "D50", "CD50"
+    for label, r_step in (("swmm52_dt15", 15), ("swmm52_dt5", 5)):
+        cdir = work_root / f"exp4_{label}"
+        cdir.mkdir(parents=True, exist_ok=True)
+        inp_p, rpt_p, out_p = cdir / "case.inp", cdir / "case.rpt", cdir / "case.out"
+        _write_swmm_confluence_inp(
+            inp_p,
+            n_up=n_up,
+            n_trib=n_trib,
+            n_dn=n_dn,
+            l_up=l_up,
+            l_trib=l_trib,
+            l_dn=l_dn,
+            z_up0=z_up0,
+            z_trib0=z_trib0,
+            z_junc=z_junc,
+            z_dn1=z_dn1,
+            b_up=b_up,
+            b_trib=b_trib,
+            b_dn=b_dn,
+            m=m_slope,
+            manning=n_base,
+            h0=h0,
+            q_up0=q_up0,
+            q_trib0=q_trib0,
+            inflow_times=inflow_t,
+            q_up_vals=q_up_vals,
+            q_trib_vals=q_trib_vals,
+            duration_s=duration,
+            routing_step_s=r_step,
+            report_step_s=int(sample_interval),
+            report_nodes=["U80", "T80", dn_node],
+            report_links=[dn_link],
+        )
+        ts = []
+        rc, out_txt = 0, ""
+        for _ in range(repeats):
+            rc, dt_w, out_txt = _run_swmm_one((str(swmm_bin), str(inp_p), str(rpt_p), str(out_p)))
+            ts.append(dt_w)
+        if rc != 0 or not out_p.is_file():
+            single_rows.append({"solver": label, "cells": n_up + n_trib + n_dn, "error": f"rc={rc}: {out_txt}"})
+        else:
+            st_t, node_heads, _, link_flows = _read_swmm_out(out_p, [dn_node], [dn_link])
+            interp_z = np.interp(ref_times, st_t, node_heads[dn_node])
+            interp_q = np.interp(ref_times, st_t, link_flows[dn_link])
+            single_rows.append(
+                {
+                    "solver": label,
+                    "cells": n_up + n_trib + n_dn,
+                    "wall_median_s": statistics.median(ts),
+                    "dn_stage_rmse_m": _rmse(interp_z, ref_dn_z),
+                    "dn_q_rmse_m3s": _rmse(interp_q, ref_dn_q),
+                    "dn_peak_stage_m": float(np.max(interp_z)),
+                    "dn_peak_q_m3s": float(np.max(interp_q)),
+                }
+            )
+
+        if r_step == 15:
+            s_jobs = []
+            for idx, sc in enumerate(manning_scales):
+                edir = work_root / f"exp4_ens_{label}" / f"m{idx:02d}"
+                edir.mkdir(parents=True, exist_ok=True)
+                ip, rp, op = edir / "case.inp", edir / "case.rpt", edir / "case.out"
+                _write_swmm_confluence_inp(
+                    ip,
+                    n_up=n_up,
+                    n_trib=n_trib,
+                    n_dn=n_dn,
+                    l_up=l_up,
+                    l_trib=l_trib,
+                    l_dn=l_dn,
+                    z_up0=z_up0,
+                    z_trib0=z_trib0,
+                    z_junc=z_junc,
+                    z_dn1=z_dn1,
+                    b_up=b_up,
+                    b_trib=b_trib,
+                    b_dn=b_dn,
+                    m=m_slope,
+                    manning=float(n_base * sc),
+                    h0=h0,
+                    q_up0=q_up0,
+                    q_trib0=q_trib0,
+                    inflow_times=inflow_t,
+                    q_up_vals=q_up_vals,
+                    q_trib_vals=q_trib_vals,
+                    duration_s=duration,
+                    routing_step_s=r_step,
+                    report_step_s=int(sample_interval),
+                    report_nodes=["U80", "T80", dn_node],
+                    report_links=[dn_link],
+                )
+                s_jobs.append((str(swmm_bin), str(ip), str(rp), str(op)))
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as ex:
+                list(ex.map(_noop, range(workers)))
+                t0 = time.perf_counter()
+                s_outs = list(ex.map(_run_swmm_one, s_jobs))
+                wall_s = time.perf_counter() - t0
+            ens_rows.append(
+                {
+                    "solver": f"{label}_{workers}p",
+                    "cells": n_up + n_trib + n_dn,
+                    "members": ens_members,
+                    "wall_s": wall_s,
+                    "ms_per_run": wall_s * 1e3 / ens_members,
+                    "failures": sum(1 for r, _, _ in s_outs if r != 0),
+                }
+            )
+
+    return {
+        "ref_dn_peak_stage_m": float(np.max(ref_dn_z)),
+        "ref_dn_peak_q_m3s": float(np.max(ref_dn_q)),
+        "single_runs": single_rows,
+        "ensembles": ens_rows,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run matched venant vs MASCARET (TelApy) vs SWMM 5.2 benchmarks.")
     parser.add_argument("--mascaret-data-dir", type=Path, default=Path(os.environ.get("VENANT_MASCARET_DATA_DIR", "")))
@@ -1733,8 +2513,20 @@ def main() -> int:
             smoke=args.smoke,
             has_cuda=has_cuda,
         )
-        print("=== Exp 3: Lateral weir + 0D floodplain storage (venant v0.3 vs SWMM 5.2) ===", flush=True)
+        print(
+            "=== Exp 3: Lateral weir + 0D floodplain storage (venant v0.3 vs MASCARET CASIER vs SWMM 5.2) ===",
+            flush=True,
+        )
         out["exp3_weir_storage"] = run_exp3_weir_storage(
+            mascaret_data_dir=args.mascaret_data_dir if args.mascaret_data_dir.is_dir() else None,
+            swmm_bin=args.swmm_bin,
+            work_root=work_root,
+            smoke=args.smoke,
+            has_cuda=has_cuda,
+            workers=args.workers,
+        )
+        print("=== Exp 4: 3-branch confluence (venant vs SWMM 5.2) ===", flush=True)
+        out["exp4_confluence"] = run_exp4_confluence(
             swmm_bin=args.swmm_bin,
             work_root=work_root,
             smoke=args.smoke,
