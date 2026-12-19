@@ -473,3 +473,41 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
             },
             boundaries=bounds,
         )
+
+
+def test_from_tables_storage_cells_curves_and_links() -> None:
+    cells = 6
+    net = venant.Network.from_tables(
+        {
+            "reach": ["main"] * cells,
+            "dx": [50.0] * cells,
+            "bed": [0.0] * cells,
+            "width": [10.0] * cells,
+            "manning": [0.025] * cells,
+            "initial_stage": [2.8] * cells,
+        },
+        boundaries={
+            "reach": ["main", "main"],
+            "end": ["left", "right"],
+            "kind": ["discharge", "stage"],
+            "base": [20.0, 2.4],
+        },
+        gauges={"name": ["mid"], "reach": ["main"], "distance_m": [150.0]},
+        storage_cells={"name": ["basin_a"], "initial_volume_m3": [0.0], "rainfall_m3_s": [1.5]},
+        storage_curves={"name": ["basin_a", "basin_a"], "elevation_m": [1.0, 4.0], "volume_m3": [0.0, 15000.0]},
+        storage_links={
+            "name": ["lev"],
+            "mode": ["river"],
+            "kind": ["weir"],
+            "reach": ["main"],
+            "distance_m": [150.0],
+            "target_storage": ["basin_a"],
+            "crest": [2.2],
+            "width": [25.0],
+        },
+    )
+
+    res = net.solve(duration=120.0, sample_interval=60.0, backend="cpu")
+
+    assert res.storage_names == ("basin_a",)
+    assert float(res.storage_volume.max()) > 150.0

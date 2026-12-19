@@ -122,7 +122,7 @@ vjps_batch = venant.ensemble_vjp(event_nets, duration=86400.0, sample_interval=9
 from venant.autodiff import jax_solve, torch_solve
 ```
 
-## JSON CLI & MCP Server
+## JSON CLI
 
 ```sh
 # Machine-readable JSON CLI:
@@ -136,8 +136,4 @@ uv run python -m venant solve path/to/bundle --duration 86400 --sample-interval 
 uv run python -m venant sweep path/to/bundle params.csv --duration 86400 --sample-interval 900 \
   --backend auto --scheme second --output ens.parquet \
   --sql "SELECT run_id, gauge, MAX(stage_m) AS peak_stage_m FROM ens GROUP BY run_id, gauge"
-
-# Zero-dependency stdio MCP server (exposes venant_schema, venant_inspect,
-# venant_warm_start, venant_solve, venant_fit_transect):
-uv run python -m venant.mcp
 ```

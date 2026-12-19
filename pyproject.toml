@@ -78,7 +78,6 @@ benchmarks = [
 
 [project.scripts]
 venant = "venant.cli:main"
-venant-mcp = "venant.mcp:serve_stdio"
 
 [dependency-groups]
 dev = [
