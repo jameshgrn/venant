@@ -174,14 +174,16 @@ def _outlet_slope_pulse_network() -> venant.Network:
 
 
 def _lateral_inflow_network() -> venant.Network:
+    """A lateral series spread over three cells, which share one span of samples, and a point pulse."""
     net = _steady_reach()
     net.add_lateral_series(
         "main",
         times=np.array([0.0, 600.0, 1200.0, 1800.0]),
         values=np.array([0.0, 0.0, 200.0, 50.0]),
-        distance_m=1100.0,
+        start_m=800.0,
+        end_m=1400.0,
     )
-    net.add_lateral_pulse("main", base=5.0, amplitude=100.0, start=600.0, duration=900.0, start_m=1400.0, end_m=2000.0)
+    net.add_lateral_pulse("main", base=5.0, amplitude=100.0, start=600.0, duration=900.0, distance_m=1700.0)
     return net
 
 
@@ -231,6 +233,39 @@ def _growing_breach_network() -> venant.Network:
     return net
 
 
+def _curves_beside_a_pulse_network() -> venant.Network:
+    """A discharge pulse on a network whose other tables hold coordinates that are not times.
+
+    The rating curve, the pump head curve, the gate's sensor control curve and the storage curve all live in the
+    sample table that time series use, and a culvert link keeps its roughness in the field a breach uses for its
+    start time. A hot start has to move the pulse and leave every one of them alone.
+    """
+    net = venant.Network()
+    _add_sloping_reach(net, "up", 5.0, 4.5, 10)
+    _add_sloping_reach(net, "dn", 4.5, 4.0, 10)
+    net.add_pulse_boundary("up", "left", "discharge", base=150.0, amplitude=300.0, start=450.0, duration=1800.0)
+    net.add_rating_boundary(
+        "dn", "right", stages=np.array([4.0, 5.0, 6.0, 8.0]), discharges=np.array([0.0, 40.0, 150.0, 600.0])
+    )
+    net.add_pump(
+        "up", "dn", intake_elevation=4.6, heads=np.array([0.0, 1.0, 3.0]), discharges=np.array([120.0, 90.0, 20.0])
+    )
+    net.add_gate(
+        "up",
+        "dn",
+        crest=4.5,
+        width=20.0,
+        sensor=("up", 1500.0),
+        control_stages=np.array([6.0, 7.5]),
+        control_values=np.array([0.3, 1.6]),
+    )
+    curve = venant.StorageCurve(elevations=np.array([3.0, 12.0]), volumes=np.array([0.0, 4.0e6]))
+    net.add_storage_cell("polder", curve=curve, initial_volume=1000.0)
+    net.add_levee_link("up", "polder", crest=5.6, width=3.0, distance_m=900.0, kind="culvert", opening=1.2)
+    net.add_gauge("mid", "up", distance_m=1500.0)
+    return net
+
+
 def _solve(net: venant.Network, duration: float) -> venant.Result:
     return net.solve(duration=duration, sample_interval=SAMPLE_S, backend="cpu", scheme="second")
 
@@ -246,6 +281,7 @@ def _solve(net: venant.Network, duration: float) -> venant.Result:
         _gate_pulse_network,
         _pump_speed_pulse_network,
         _growing_breach_network,
+        _curves_beside_a_pulse_network,
     ],
     ids=[
         "discharge_pulse",
@@ -256,6 +292,7 @@ def _solve(net: venant.Network, duration: float) -> venant.Result:
         "gate_opening_pulse",
         "pump_speed_pulse",
         "breach_growth",
+        "curves_beside_a_pulse",
     ],
 )
 def test_hot_start_continues_every_time_dependent_input(build: Callable[[], venant.Network]) -> None:
