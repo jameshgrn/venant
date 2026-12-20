@@ -355,17 +355,15 @@ def test_gate_never_passes_more_than_the_same_weir_ungated(discharge: float) -> 
     assert gated >= ungated - 1.0e-3
 
 
-# --- Ensembles and continuation --------------------------------------------------------------------------------------
+# --- Ensembles -------------------------------------------------------------------------------------------------------
 
 
-def _flood_reach(*, manning: float = 0.030, pulse_amplitude: float = 0.0) -> venant.Network:
-    """20 km trapezoidal reach at 150 m^3/s base flow, warm-started, with an optional flood pulse from 1 h to 5 h."""
+def _flood_reach(*, manning: float = 0.030) -> venant.Network:
+    """20 km trapezoidal reach at a constant 150 m^3/s, warm-started."""
     bed = np.linspace(5.0, 0.0, 100)
     net = venant.Network()
     net.add_reach("main", dx=200.0, bed=bed, width=50.0, side_slope=2.0, manning=manning, initial_stage=bed + 2.0)
-    net.add_pulse_boundary(
-        "main", "left", "discharge", base=150.0, amplitude=pulse_amplitude, start=3600.0, duration=14400.0
-    )
+    net.add_pulse_boundary("main", "left", "discharge", base=150.0)
     net.add_normal_boundary("main", "right", slope=2.5e-4)
     net.add_gauge("mid", "main", distance_m=10000.0)
     net.warm_start()
@@ -402,33 +400,6 @@ def test_sweep_member_matches_the_same_network_solved_alone(member: int, manning
 
     stage_gap = float(np.max(np.abs(ensemble.results[member].stage[:, 0] - alone.stage[:, 0])))
     assert stage_gap < 0.01
-
-
-@pytest.mark.parametrize("pulse_amplitude", [0.0, 500.0])
-def test_hot_start_continues_the_forcing_where_the_first_run_stopped(pulse_amplitude: float) -> None:
-    """Two hours, `set_state_from_result`, two more hours must equal four continuous hours.
-
-    With constant inflow it always did. With a 500 m^3/s pulse that starts at 1 h, the second leg at 2489a71
-    restarted the forcing clock at zero and replayed the first two hours of the hydrograph: mid-reach stage ran up
-    to 2.16 m and discharge up to 350 m^3/s below the continuous run. `set_state_from_result` now records the end
-    of the first leg as the network's `start_time`, and the second leg evaluates the pulse from there.
-    """
-
-    def run(net: venant.Network, hours: float) -> venant.Result:
-        return net.solve(duration=hours * 3600.0, sample_interval=600.0, backend="cpu", scheme="second")
-
-    continuous = run(_flood_reach(pulse_amplitude=pulse_amplitude), 4.0)
-
-    net = _flood_reach(pulse_amplitude=pulse_amplitude)
-    first_leg = run(net, 2.0)
-    net.set_state_from_result(first_leg)
-    second_leg = run(net, 2.0)
-
-    second_half = slice(len(first_leg.stage) - 1, None)
-    stage_gap = float(np.max(np.abs(second_leg.stage[:, 0] - continuous.stage[second_half, 0])))
-    discharge_gap = float(np.max(np.abs(second_leg.discharge[:, 0] - continuous.discharge[second_half, 0])))
-    assert stage_gap < 0.01
-    assert discharge_gap < 1.0
 
 
 # --- Adjoint ---------------------------------------------------------------------------------------------------------

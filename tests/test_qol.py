@@ -270,6 +270,43 @@ def _solve(net: venant.Network, duration: float) -> venant.Result:
     return net.solve(duration=duration, sample_interval=SAMPLE_S, backend="cpu", scheme="second")
 
 
+def _warm_started_flood_reach() -> venant.Network:
+    """20 km trapezoidal reach, warm-started at 150 m^3/s, with a 500 m^3/s flood pulse from 1 h to 5 h."""
+    bed = np.linspace(5.0, 0.0, 100)
+    net = venant.Network()
+    net.add_reach("main", dx=200.0, bed=bed, width=50.0, side_slope=2.0, manning=0.030, initial_stage=bed + 2.0)
+    net.add_pulse_boundary("main", "left", "discharge", base=150.0, amplitude=500.0, start=3600.0, duration=14400.0)
+    net.add_normal_boundary("main", "right", slope=2.5e-4)
+    net.add_gauge("mid", "main", distance_m=10000.0)
+    net.warm_start()
+    return net
+
+
+def test_hot_start_continues_the_forcing_where_the_first_run_stopped() -> None:
+    """Two hours, `set_state_from_result`, two more hours must equal four continuous hours.
+
+    The pulse starts at 1 h, so the hand-over at 2 h falls on its rising limb. At 2489a71 the second leg restarted
+    the forcing clock at zero and replayed the first two hours of the hydrograph: mid-reach stage ran up to 2.16 m
+    and discharge up to 350 m^3/s below the continuous run.
+    """
+
+    def run(net: venant.Network, hours: float) -> venant.Result:
+        return net.solve(duration=hours * 3600.0, sample_interval=600.0, backend="cpu", scheme="second")
+
+    continuous = run(_warm_started_flood_reach(), 4.0)
+
+    net = _warm_started_flood_reach()
+    first_leg = run(net, 2.0)
+    net.set_state_from_result(first_leg)
+    second_leg = run(net, 2.0)
+
+    second_half = slice(len(first_leg.stage) - 1, None)
+    stage_gap = float(np.max(np.abs(second_leg.stage[:, 0] - continuous.stage[second_half, 0])))
+    discharge_gap = float(np.max(np.abs(second_leg.discharge[:, 0] - continuous.discharge[second_half, 0])))
+    assert stage_gap < 1e-9
+    assert discharge_gap < 1e-7
+
+
 @pytest.mark.parametrize(
     "build",
     [
