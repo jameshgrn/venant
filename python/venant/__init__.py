@@ -81,7 +81,7 @@ from ._hydraulics import (
     warm_start_network,
 )
 from ._hydrography import decompose_macro_edges
-from ._time import coerce_duration_seconds, coerce_series_times, parse_epoch
+from ._time import coerce_duration_seconds, coerce_series_times, coerce_t0_seconds, parse_epoch
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -280,6 +280,42 @@ def _lerp_scalar(left_val: float, right_val: float, weight: float) -> float:
     return right_val if weight == 1.0 else left_val + weight * (right_val - left_val)
 
 
+def _epochs_match(first: np.datetime64 | None, second: np.datetime64 | None) -> bool:
+    if first is None or second is None:
+        return first is None and second is None
+    return bool(first == second)
+
+
+def _shift_time_origin(
+    boundaries: np.ndarray,
+    boundary_samples: np.ndarray,
+    sources: np.ndarray,
+    structures: np.ndarray,
+    storage_links: np.ndarray,
+    origin: float,
+) -> None:
+    """Rewrite every time coordinate of freshly assembled case tables relative to `origin`, in place.
+
+    Pulse starts, series sample times, and breach start times move; sample values and their order do not, so
+    gradients with respect to series values keep their indexing. Rating, pump head, sensor control, and storage
+    curves share the sample table but hold no times and stay as they are.
+    """
+    boundaries["start"] -= origin
+    sources["start"] -= origin
+    structures["start"] -= origin
+    storage_links["aux2"][storage_links["law"] == STORAGE_LAW_BREACH] -= origin
+
+    boundary_series = (boundaries["sample_count"] > 0) & (boundaries["kind"] != RATING_BOUNDARY)
+    source_series = sources["sample_count"] > 0
+    opening_series = (structures["sample_count"] > 0) & (structures["kind"] != PUMP_STRUCTURE)
+    # A lateral source spread over several cells has one row per cell, all pointing at one span.
+    series_spans: set[tuple[int, int]] = set()
+    for rows, is_series in ((boundaries, boundary_series), (sources, source_series), (structures, opening_series)):
+        series_spans.update(zip(rows["first_sample"][is_series].tolist(), rows["sample_count"][is_series].tolist()))
+    for first, count in series_spans:
+        boundary_samples["time"][first : first + count] -= origin
+
+
 def _lerp_gauge_series(
     values: np.ndarray,
     left_idx: np.ndarray,
@@ -445,6 +481,15 @@ class Network:
         self._storage_links: list[_StorageLinkSpec] = []
         self._storage_link_names: set[str] = set()
         self._cell_count = 0
+        self._start_time = 0.0
+
+    @property
+    def start_time(self) -> float:
+        """Model time in seconds at which the initial state applies and the next solve begins.
+
+        It is 0 for a newly built network. Only `set_state_from_result` moves it.
+        """
+        return self._start_time
 
     def _register_section(self, sec: CrossSection) -> int:
         key = id(sec)
@@ -2054,8 +2099,21 @@ class Network:
         """Compute steady 1D gradually varied flow initial conditions in place."""
         warm_start_network(self, t0=t0)
 
-    def set_state_from_result(self, result: Result) -> None:
-        """Overwrite initial reach areas/discharges (and storage volumes) from a prior `Result`."""
+    def set_state_from_result(self, result: Result, *, start_time: Any = None) -> None:
+        """Take the initial state from a prior `Result` and continue the clock where that run stopped.
+
+        Reach areas and discharges and storage volumes become the result's final state, and `start_time` becomes
+        the result's last sample time. Every later `solve`, `vjp`, ensemble, or sweep of this network then
+        evaluates its time-dependent inputs from that time on and reports `times` from it.
+
+        Pass `start_time` (seconds on this network's time axis, or a timestamp when the network has an epoch)
+        to place the state at another time. `start_time=0.0` restarts the clock, so the forcing replays from
+        its beginning. A result whose epoch differs from the network's needs an explicit `start_time`.
+
+        A run split this way matches the continuous run to the backend's roundoff when the hand-over time is one
+        of the continuous run's sample times. Otherwise the continuous run steps across that time and the two
+        differ by truncation error.
+        """
         area = np.asarray(result.final_area, dtype=np.float64)
         discharge = np.asarray(result.final_discharge, dtype=np.float64)
         if area.ndim != 1 or discharge.ndim != 1 or len(area) != self._cell_count or len(discharge) != self._cell_count:
@@ -2067,6 +2125,7 @@ class Network:
             raise ValueError("Result final_area and final_discharge must contain finite values")
         if np.any(area < 0.0):
             raise ValueError(f"Result final_area contains negative values (min={float(np.min(area)):.3e})")
+        resolved_start = self._hot_start_time(result, start_time)
 
         n_storage = len(self._storage_cells)
         if n_storage > 0:
@@ -2092,6 +2151,24 @@ class Network:
             q_r = np.where(a_r > 0.0, discharge[sl], 0.0)
             self._initial[r_idx]["area"] = a_r
             self._initial[r_idx]["discharge"] = q_r
+        self._start_time = resolved_start
+
+    def _hot_start_time(self, result: Result, start_time: Any) -> float:
+        if start_time is not None:
+            resolved = coerce_t0_seconds(start_time, self.epoch, name="start_time")
+            if not np.isfinite(resolved):
+                raise ValueError(f"start_time must be finite, got {start_time!r}")
+            return resolved
+        if not _epochs_match(result.epoch, self.epoch):
+            raise ValueError(
+                f"Result epoch ({result.epoch!s}) differs from network epoch ({self.epoch!s}), so the result's end "
+                "time cannot be placed on this network's time axis; pass start_time=... as seconds on this "
+                "network's axis or as a timestamp"
+            )
+        times = np.asarray(result.times, dtype=np.float64)
+        if times.ndim != 1 or len(times) == 0 or not np.isfinite(times[-1]):
+            raise ValueError("Result times must end in a finite sample time; pass start_time=... to set the clock")
+        return float(times[-1])
 
     def summary(self) -> dict[str, Any]:
         """Return structured network size, discretization, and component counts."""
@@ -2146,7 +2223,10 @@ class Network:
         return load_network(directory)
 
     def to_case(self) -> Case:
-        """Assemble contiguous structured array tables and compute CFL neighbor lengths."""
+        """Assemble contiguous structured array tables and compute CFL neighbor lengths.
+
+        A `Case` clock starts at zero, so every time coordinate is written relative to `start_time`.
+        """
         self._validate_ports_assigned()
 
         cells = np.concatenate(self._cells)
@@ -2353,6 +2433,9 @@ class Network:
         else:
             storage_links = np.empty(0, dtype=STORAGE_LINK_DTYPE)
 
+        if self._start_time != 0.0:
+            _shift_time_origin(boundaries, boundary_samples, sources, structures, storage_links, self._start_time)
+
         case = Case(
             cells=cells,
             initial=initial,
@@ -2419,6 +2502,7 @@ class Network:
         stage, discharge = _interpolate_gauge_outputs(self._gauges, raw.stage, raw.discharge)
         return replace(
             raw,
+            times=raw.times + self._start_time,
             stage=stage,
             discharge=discharge,
             stations=stations,

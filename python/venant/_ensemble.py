@@ -607,6 +607,7 @@ def _unpack_member_result(
     )
     return replace(
         raw,
+        times=raw.times + net.start_time,
         stage=stage,
         discharge=discharge,
         final_area=np.ascontiguousarray(final_area, dtype=np.float64),
@@ -640,11 +641,17 @@ def solve_ensemble(
         raise ValueError("networks must not be empty")
 
     first_epoch = networks_list[0].epoch
+    first_start = networks_list[0].start_time
     for idx, net_item in enumerate(networks_list[1:], start=1):
         if net_item.epoch != first_epoch:
             raise ValueError(
                 f"all networks in solve_ensemble must share the same epoch; "
                 f"networks[0].epoch={first_epoch!r} != networks[{idx}].epoch={net_item.epoch!r}"
+            )
+        if net_item.start_time != first_start:
+            raise ValueError(
+                f"all networks in solve_ensemble must share the same start_time; "
+                f"networks[0].start_time={first_start!r} != networks[{idx}].start_time={net_item.start_time!r}"
             )
 
     dur_s = coerce_duration_seconds(duration, name="duration")

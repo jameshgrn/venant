@@ -404,20 +404,14 @@ def test_sweep_member_matches_the_same_network_solved_alone(member: int, manning
     assert stage_gap < 0.01
 
 
-@pytest.mark.parametrize(
-    "pulse_amplitude",
-    [
-        0.0,
-        pytest.param(500.0, marks=known_defect("hot start replays forcing from t = 0: 2.16 m and 350 m^3/s low")),
-    ],
-)
+@pytest.mark.parametrize("pulse_amplitude", [0.0, 500.0])
 def test_hot_start_continues_the_forcing_where_the_first_run_stopped(pulse_amplitude: float) -> None:
     """Two hours, `set_state_from_result`, two more hours must equal four continuous hours.
 
-    With constant inflow it does. With a 500 m^3/s pulse that starts at 1 h, the second leg at 2489a71 restarts
-    the forcing clock at zero and replays the first two hours of the hydrograph: mid-reach stage runs up to 2.16 m
-    and discharge up to 350 m^3/s below the continuous run. `solve()` has no start time to say otherwise. Shifting
-    the pulse start back by two hours by hand closes both gaps to 1e-12, so the state hand-off itself is exact.
+    With constant inflow it always did. With a 500 m^3/s pulse that starts at 1 h, the second leg at 2489a71
+    restarted the forcing clock at zero and replayed the first two hours of the hydrograph: mid-reach stage ran up
+    to 2.16 m and discharge up to 350 m^3/s below the continuous run. `set_state_from_result` now records the end
+    of the first leg as the network's `start_time`, and the second leg evaluates the pulse from there.
     """
 
     def run(net: venant.Network, hours: float) -> venant.Result:
