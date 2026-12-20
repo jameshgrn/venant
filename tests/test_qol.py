@@ -431,6 +431,71 @@ def test_inspect_checks_series_coverage_from_the_start_time() -> None:
         _solve(net, 1200.0)
 
 
+def test_hot_start_clock_survives_table_and_bundle_round_trips(tmp_path: Path) -> None:
+    net = _growing_breach_network()
+    net.set_state_from_result(_solve(net, HANDOFF_S))
+    expected = _solve(net, HANDOFF_S)
+
+    from_tables = venant.Network.from_tables(**net.to_tables())
+    bundle_dir = net.save(tmp_path / "second_leg")
+    from_bundle = venant.Network.load(bundle_dir)
+
+    manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["start_time_s"] == HANDOFF_S
+    for rebuilt in (from_tables, from_bundle):
+        assert rebuilt.start_time == HANDOFF_S
+        result = _solve(rebuilt, HANDOFF_S)
+        np.testing.assert_array_equal(result.times, expected.times)
+        np.testing.assert_allclose(result.stage, expected.stage, rtol=0.0, atol=1e-9)
+        np.testing.assert_allclose(result.storage_volume, expected.storage_volume, rtol=0.0, atol=1e-6)
+
+
+def test_cli_solve_continues_a_hot_started_bundle(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """`venant solve` on a bundle saved after a hand-over runs the second leg, not the first one again."""
+    net = _discharge_pulse_network()
+    net.set_state_from_result(_solve(net, HANDOFF_S))
+    expected = _solve(net, HANDOFF_S)
+    bundle_dir = net.save(tmp_path / "second_leg")
+
+    exit_code = cli.main(
+        [
+            "solve",
+            str(bundle_dir),
+            "--duration",
+            str(HANDOFF_S),
+            "--sample-interval",
+            str(SAMPLE_S),
+            "--backend",
+            "cpu",
+            "--sql",
+            "SELECT MIN(time_s) AS first_s, MAX(time_s) AS last_s, MAX(stage_m) AS peak_stage FROM res",
+        ]
+    )
+    assert exit_code == 0
+    row = json.loads(capsys.readouterr().out)["query_rows"][0]
+    assert (row["first_s"], row["last_s"]) == (HANDOFF_S, 2.0 * HANDOFF_S)
+    assert row["peak_stage"] == pytest.approx(float(np.max(expected.stage)), abs=1e-9)
+
+
+def test_bundle_start_time_is_optional_and_validated(tmp_path: Path) -> None:
+    """A network that was never hot-started writes no `start_time_s`, and a manifest without it starts at zero."""
+    bundle_dir = _discharge_pulse_network().save(tmp_path / "cold")
+    manifest_path = bundle_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "start_time_s" not in manifest
+    assert venant.Network.load(bundle_dir).start_time == 0.0
+
+    manifest["start_time_s"] = 450
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert venant.Network.load(bundle_dir).start_time == 450.0
+
+    for bad_value in ("soon", True, float("nan")):
+        manifest["start_time_s"] = bad_value
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="start_time_s"):
+            venant.Network.load(bundle_dir)
+
+
 def test_hot_start_clock_and_epochs() -> None:
     """Timestamps continue across a hand-over, and a result on another epoch needs an explicit start time."""
     net = _discharge_pulse_network(EPOCH)

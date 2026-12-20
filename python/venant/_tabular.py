@@ -838,6 +838,21 @@ def _resolve_table_epoch(
     return None
 
 
+def _table_start_time(primary_table: Any) -> float:
+    """Read the start time that `network_to_tables` stores in the `cells` schema metadata of a hot-started network."""
+    meta = getattr(getattr(primary_table, "schema", None), "metadata", None)
+    if not meta or b"start_time_s" not in meta:
+        return 0.0
+    raw = meta[b"start_time_s"].decode("utf-8")
+    try:
+        start_time = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"cells metadata 'start_time_s' must be a number of seconds, got {raw!r}") from exc
+    if not np.isfinite(start_time):
+        raise ValueError(f"cells metadata 'start_time_s' must be finite, got {raw!r}")
+    return start_time
+
+
 def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> None:
     boundary_rows: dict[tuple[str, ReachEnd], tuple[str, float | None, float, float, float]] = {}
     if boundaries is not None:
@@ -1704,6 +1719,7 @@ def network_from_tables(
             reach_rows[r].append(i)
 
     net = cls(epoch=resolved_epoch)
+    net._start_time = _table_start_time(cells)
     for r, idxs in reach_rows.items():
         sl = np.asarray(idxs, dtype=np.intp)
         reach_sec = None
@@ -1850,8 +1866,13 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
         cells_dict["n_main"] = pa.array(np.concatenate(sec_nm), type=pa.float64())
         cells_dict["n_right"] = pa.array(np.concatenate(sec_nr), type=pa.float64())
     cells_table = pa.table(cells_dict)
+    cells_metadata: dict[str, str] = {}
     if network.epoch is not None:
-        cells_table = cells_table.replace_schema_metadata({"epoch": format_epoch_iso(network.epoch)})
+        cells_metadata["epoch"] = format_epoch_iso(network.epoch)
+    if network.start_time != 0.0:
+        cells_metadata["start_time_s"] = repr(network.start_time)
+    if cells_metadata:
+        cells_table = cells_table.replace_schema_metadata(cells_metadata)
 
     j_r1, j_e1, j_r2, j_e2, j_r3, j_e3 = [], [], [], [], [], []
     for p1, p2, p3 in network._junctions:
