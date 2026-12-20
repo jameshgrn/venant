@@ -8,7 +8,7 @@ Apple-silicon Metal + NVIDIA CUDA (single- & multi-GPU sharded) + multicore CPU 
 - **32-byte GPU cell ABI**: `sizeof(venant::Cell<float>) == 32` bytes (`sizeof(venant::Cell<double>) == sizeof(VenantCell) == 64` bytes). Never bloat `Cell<T>`.
 - **Reach orientation**: each reach runs from `"left"` (index `0`, `distance_m = 0`) to `"right"` (index `count - 1`, `distance_m = length`). `discharge` is signed along the reach (**positive toward `"right"`**, negative on flow reversal).
 - **All-regime ports, junctions, structures, & wet/dry interiors**: interior cells, `"wall"`/`stage`/`discharge`/`normal`/`rating` boundaries, 3-way `junctions`, inline structures (`weir`, `gate`, `tide_gate`, `culvert`, `bridge`, `pump`, parallel compound groups, sensor-RTC), and quasi-2D storage cells/links handle dry (`depth = 0`, perched tributaries, draining mudflats) and transcritical/supercritical (`Fr >= 1`) states without `NaN` crashes while conserving mass (`net.inspect(...)` flags dry/supercritical open ports as warnings).
-- **Workflow rule for real rivers**: always run `net.warm_start()` (native C++ 1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known.
+- **Workflow rule for real rivers**: always run `net.warm_start()` (native C++ 1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known. For a parameter sweep pass `sweep_ensemble(..., warm_start=True)`: members otherwise share the base network's initial state, so after `net.warm_start()` every member whose parameters change the steady flow starts with spin-up.
 
 ## Build & Selective Testing
 
@@ -97,7 +97,11 @@ Pack hundreds of parameter realizations into a single native C++/GPU dispatch (a
 
 ```python
 params = {"run_id": ["low_n", "base", "high_n"], "manning_scale": [0.85, 1.0, 1.15]}
-ens = venant.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0, backend="metal")
+ens = venant.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0, warm_start=True, backend="metal")
+# warm_start=True: each member's reach state is the steady GVF of its own parameters, forcing at net.start_time, as
+# net.warm_start() computes it (one Python steady solve per member before the dispatch, ~0.1-12 ms each). The default,
+# warm_start=False, shares net's initial state, holding depth under bed_offset / width_scale: right for a hot-started
+# or observed state. venant sweep --warm-start does the same from the CLI.
 # Query all runs at once in DuckDB:
 con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").show()
 ```
@@ -138,6 +142,6 @@ uv run python -m venant solve path/to/bundle --duration 86400 --sample-interval 
   --backend auto --scheme second --output out.parquet \
   --sql "SELECT gauge, MAX(stage_m) AS peak_stage_m FROM res GROUP BY gauge"
 uv run python -m venant sweep path/to/bundle params.csv --duration 86400 --sample-interval 900 \
-  --backend auto --scheme second --output ens.parquet \
+  --warm-start --backend auto --scheme second --output ens.parquet \
   --sql "SELECT run_id, gauge, MAX(stage_m) AS peak_stage_m FROM ens GROUP BY run_id, gauge"
 ```

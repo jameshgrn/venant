@@ -55,17 +55,23 @@ assert not [d for d in diags if d.severity == "error"], diags
 
 res = net.solve(duration=21600.0, sample_interval=600.0, backend="auto", scheme="second")
 print(res.device, f"outlet crest = {res.stage[:, 1].max():.2f} m", f"mass residual = {res.volume_residual:.2e} m^3")
+
+# Roughness sweep in one dispatch; warm_start=True starts each member from the steady state of its own roughness
+ens = venant.sweep_ensemble(
+    net, {"manning_scale": [0.8, 1.0, 1.25]}, duration=21600.0, sample_interval=600.0, warm_start=True
+)
+print([f"{member.stage[:, 1].max():.2f} m" for member in ens.results])
 ```
 
 See the runnable scripts in [examples/](examples/):
 - [examples/01_river_flood.py](examples/01_river_flood.py) — two-tributary confluence flood wave (`warm_start`, `inspect`, `solve`).
-- [examples/02_gpu_ensemble.py](examples/02_gpu_ensemble.py) — 64-member Manning/inflow ensemble in a single dispatch (`sweep_ensemble`).
+- [examples/02_gpu_ensemble.py](examples/02_gpu_ensemble.py) — 64-member Manning/inflow ensemble in a single dispatch, each member started from its own steady state (`sweep_ensemble(..., warm_start=True)`).
 - [examples/03_adjoint_inversion.py](examples/03_adjoint_inversion.py) — recovering Manning's $n$ from stage observations via L-BFGS-B and discrete adjoints (`value_and_grad`).
 
 ## Capabilities
 
 - **Network geometry & structures**: Parametric trapezoidal sections (with quadratic off-channel dead storage) and surveyed 3-zone compound cross-sections (`CrossSection.from_transect`, active overbank conveyance with Boussinesq $\beta(H)$); `Network.from_tables` and `Network.from_hydrography` (with sliver coalescing and gauge snapping); normal-depth and rating-curve boundaries; inline hydraulic structures (`weir`, `gate`, `tide_gate`, `culvert`, `bridge`, `pump`, parallel compound groups, and on-device sensor-driven RTC); quasi-2D hypsometric floodplain storage cells (`StorageCurve.from_dem`, levee/breach/orifice links, inter-basin links); native C++ steady backwater `warm_start()` and pre-flight `inspect()`; Parquet + JSON bundle I/O (`save` / `load`).
-- **Single-dispatch GPU ensembles**: `sweep_ensemble` and `solve_ensemble` pack tens to hundreds of realizations into one Metal or CUDA dispatch (automatically sharding `M >= 4` across dual CUDA GPUs), alongside native multi-threaded CPU ensembles (`cpu_threads`).
+- **Single-dispatch GPU ensembles**: `sweep_ensemble` and `solve_ensemble` pack tens to hundreds of realizations into one Metal or CUDA dispatch (automatically sharding `M >= 4` across dual CUDA GPUs), alongside native multi-threaded CPU ensembles (`cpu_threads`). Sweep members share the base network's initial state, as a hot-started or observed state should be shared, unless `warm_start=True` starts each from the steady state of its own parameters.
 - **Checkpointed discrete adjoints & autodiff**: `net.vjp()`, `value_and_grad()`, and batched `ensemble_vjp()` differentiate through geometry, 3-zone roughness, initial state, boundaries, structures, RTC sensors, lateral sources, and quasi-2D storage cells on `cpu`, `metal`, `cuda`, and `cuda-fp64`, with lazy PyTorch (`torch_solve`) and JAX (`jax_solve`) bridges in `venant.autodiff`.
 - **Zero-copy tabular export & CLI**: `Result`, `EnsembleResult`, and whole-network `res.final_profile(net)` implement the Arrow PyCapsule stream protocol (`__arrow_c_stream__`) for direct DuckDB SQL queries and export to PyArrow, Polars, Pandas, and xarray; `net.set_state_from_result(res)` hot-starts the next run from a result's end state and end time (`net.start_time`), so boundary, lateral, structure, and breach forcing continue where that run stopped (`start_time=0.0` restarts the clock); `venant.backends()` / `venant.doctor()` report compiled GPU backends. Includes a JSON CLI (`venant {doctor,schema,inspect,warm-start,solve,sweep}`).
 
