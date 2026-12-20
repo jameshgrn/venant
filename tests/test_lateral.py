@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import venant
-from venant.mcp import handle_mcp_message
+from venant.cli import main as cli_main
 
 
 def test_point_and_distributed_lateral_conservation_and_refinement() -> None:
@@ -180,7 +180,7 @@ def test_lateral_validation_and_diagnostics() -> None:
     assert "lateral_excess_withdrawal" in warn_codes
 
 
-def test_lateral_tabular_bundle_and_mcp_roundtrip(tmp_path: Path) -> None:
+def test_lateral_tabular_bundle_and_cli_roundtrip(tmp_path: Path) -> None:
     net = venant.Network()
     net.add_reach("main", dx=40.0, bed=np.linspace(1.0, 0.0, 20), width=15.0, manning=0.028, initial_stage=3.0)
     net.add_pulse_boundary("main", "left", "discharge", base=25.0)
@@ -217,25 +217,8 @@ def test_lateral_tabular_bundle_and_mcp_roundtrip(tmp_path: Path) -> None:
     assert np.array_equal(r_orig.stage, r_bun.stage)
     assert np.array_equal(r_orig.discharge, r_bun.discharge)
 
-    mcp_resp = handle_mcp_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "venant_solve",
-                "arguments": {
-                    "bundle_dir": str(bundle_dir),
-                    "duration": 360.0,
-                    "sample_interval": 60.0,
-                    "backend": "cpu",
-                    "sql": "SELECT ROUND(MAX(discharge_m3_s), 3) AS q_max FROM res",
-                },
-            },
-        }
-    )
-    assert mcp_resp is not None
-    assert mcp_resp["result"]["isError"] is False
+    cli_args = ["solve", str(bundle_dir), "--duration", "360", "--sample-interval", "60", "--backend", "cpu"]
+    assert cli_main([*cli_args, "--sql", "SELECT ROUND(MAX(discharge_m3_s), 3) AS q_max FROM res"]) == 0
 
 
 @pytest.mark.metal
