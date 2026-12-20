@@ -415,6 +415,22 @@ def test_ensembles_follow_the_hot_start_clock() -> None:
         )
 
 
+def test_inspect_checks_series_coverage_from_the_start_time() -> None:
+    """After a hand-over at 900 s, a series that ends at 1800 s covers a 900 s run and not a 1200 s one."""
+    net = _series_inflow_network(SERIES_INFLOW)
+    net.set_state_from_result(_solve(net, HANDOFF_S))
+
+    def coverage_errors(duration: float) -> list[venant.Diagnostic]:
+        return [d for d in net.inspect(duration=duration) if d.code == "boundary_series_coverage"]
+
+    assert coverage_errors(900.0) == []
+    too_long = coverage_errors(1200.0)
+    assert len(too_long) == 1
+    assert "does not span [900, 2100] s" in too_long[0].message
+    with pytest.raises(ValueError, match="must cover the simulation time"):
+        _solve(net, 1200.0)
+
+
 def test_hot_start_clock_and_epochs() -> None:
     """Timestamps continue across a hand-over, and a result on another epoch needs an explicit start time."""
     net = _discharge_pulse_network(EPOCH)

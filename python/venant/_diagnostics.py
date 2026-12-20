@@ -143,6 +143,8 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
         duration_f = coerce_duration_seconds(duration, name="duration")
         if not np.isfinite(duration_f) or duration_f <= 0.0:
             raise ValueError(f"duration must be finite and positive, got {duration!r}")
+    run_start = network.start_time
+    run_end = run_start + duration_f if duration_f is not None else None
 
     network._validate_ports_assigned()
 
@@ -222,7 +224,9 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
         if kind == DISCHARGE_BOUNDARY:
             port_flux_t0[port_id] = (
                 DISCHARGE_BOUNDARY,
-                _evaluate_forcing_at(base, amplitude, b_start, b_dur, first_sample, sample_count, all_samples, 0.0),
+                _evaluate_forcing_at(
+                    base, amplitude, b_start, b_dur, first_sample, sample_count, all_samples, run_start
+                ),
             )
         cell_idx = int(network._ports[port_id][0])
         reach_name, end_name, dist_m = port_meta[port_id]
@@ -286,11 +290,11 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                     )
                 )
 
-        if duration_f is not None and sample_count > 0 and kind != RATING_BOUNDARY:
+        if run_end is not None and sample_count > 0 and kind != RATING_BOUNDARY:
             span = all_samples[first_sample : first_sample + sample_count]
             t_start = float(span["time"][0])
             t_end = float(span["time"][-1])
-            if t_start > 0.0 or t_end < duration_f:
+            if t_start > run_start or t_end < run_end:
                 diagnostics.append(
                     Diagnostic(
                         severity="error",
@@ -301,9 +305,12 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                         message=(
                             f"Boundary {b_idx} series at reach {reach_name!r} ({end_name} end) "
                             f"covers [{t_start:g}, {t_end:g}] s, which does not span "
-                            f"[0, {duration_f:g}] s"
+                            f"[{run_start:g}, {run_end:g}] s"
                         ),
-                        hint=(f"Extend the boundary time series so times[0] <= 0.0 and times[-1] >= {duration_f:g}."),
+                        hint=(
+                            f"Extend the boundary time series so times[0] <= {run_start:g} "
+                            f"and times[-1] >= {run_end:g}."
+                        ),
                     )
                 )
 
@@ -311,11 +318,11 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
     if lateral_sources:
         cell_q_lat_t0 = np.zeros(len(cells), dtype=np.float64)
         for spec in lateral_sources:
-            if duration_f is not None and spec.sample_count > 0:
+            if run_end is not None and spec.sample_count > 0:
                 span = all_samples[spec.first_sample : spec.first_sample + spec.sample_count]
                 t_start = float(span["time"][0])
                 t_end = float(span["time"][-1])
-                if t_start > 0.0 or t_end < duration_f:
+                if t_start > run_start or t_end < run_end:
                     diagnostics.append(
                         Diagnostic(
                             severity="error",
@@ -326,10 +333,11 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                             message=(
                                 f"Lateral source {spec.name!r} on reach {spec.reach!r} "
                                 f"covers [{t_start:g}, {t_end:g}] s, which does not span "
-                                f"[0, {duration_f:g}] s"
+                                f"[{run_start:g}, {run_end:g}] s"
                             ),
                             hint=(
-                                f"Extend the lateral time series so times[0] <= 0.0 and times[-1] >= {duration_f:g}."
+                                f"Extend the lateral time series so times[0] <= {run_start:g} "
+                                f"and times[-1] >= {run_end:g}."
                             ),
                         )
                     )
@@ -341,7 +349,7 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                 spec.first_sample,
                 spec.sample_count,
                 all_samples,
-                0.0,
+                run_start,
             )
             for c_idx, scale in zip(spec.cells, spec.scales):
                 cell_q_lat_t0[c_idx] += scale * raw_t0
@@ -534,11 +542,11 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
             )
 
     for st in getattr(network, "_structures", ()):
-        if duration_f is not None and st.sample_count > 0 and st.kind != PUMP_STRUCTURE:
+        if run_end is not None and st.sample_count > 0 and st.kind != PUMP_STRUCTURE:
             span = all_samples[st.first_sample : st.first_sample + st.sample_count]
             t_start = float(span["time"][0])
             t_end = float(span["time"][-1])
-            if t_start > 0.0 or t_end < duration_f:
+            if t_start > run_start or t_end < run_end:
                 reach_a, _, dist_a = port_meta[st.port_a]
                 diagnostics.append(
                     Diagnostic(
@@ -549,10 +557,11 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
                         distance_m=dist_a,
                         message=(
                             f"Structure {st.name!r} opening series covers [{t_start:g}, {t_end:g}] s, "
-                            f"which does not span [0, {duration_f:g}] s"
+                            f"which does not span [{run_start:g}, {run_end:g}] s"
                         ),
                         hint=(
-                            f"Extend the structure opening series so times[0] <= 0.0 and times[-1] >= {duration_f:g}."
+                            f"Extend the structure opening series so times[0] <= {run_start:g} "
+                            f"and times[-1] >= {run_end:g}."
                         ),
                     )
                 )
