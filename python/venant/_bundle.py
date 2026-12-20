@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -66,6 +67,8 @@ def save_network(network: Network, directory: str | Path) -> Path:
     }
     if network.epoch is not None:
         manifest["epoch"] = format_epoch_iso(network.epoch)
+    if network.start_time != 0.0:
+        manifest["start_time_s"] = network.start_time
     (bundle_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return bundle_dir.resolve()
 
@@ -117,7 +120,7 @@ def load_network(directory: str | Path) -> Network:
     storage_cells_path = bundle_dir / "storage_cells.parquet"
     storage_curves_path = bundle_dir / "storage_curves.parquet"
     storage_links_path = bundle_dir / "storage_links.parquet"
-    return Network.from_tables(
+    net = Network.from_tables(
         tables["cells"],
         junctions=tables["junctions"],
         links=pq.read_table(links_path) if links_path.is_file() else None,
@@ -135,6 +138,15 @@ def load_network(directory: str | Path) -> Network:
         storage_links=pq.read_table(storage_links_path) if storage_links_path.is_file() else None,
         epoch=manifest.get("epoch"),
     )
+    if "start_time_s" in manifest:
+        start_time = manifest["start_time_s"]
+        if isinstance(start_time, bool) or not isinstance(start_time, (int, float)) or not math.isfinite(start_time):
+            raise ValueError(
+                f"'start_time_s' in bundle manifest {manifest_path} must be a finite number of seconds, "
+                f"got {start_time!r}"
+            )
+        net._start_time = float(start_time)
+    return net
 
 
 def schema_spec() -> dict[str, Any]:
@@ -177,6 +189,13 @@ def schema_spec() -> dict[str, Any]:
             "topology": (
                 "Every reach 'left' and 'right' endpoint must be assigned to a boundary, "
                 "a serial reach link, a three-way junction, or an inline hydraulic structure."
+            ),
+            "time_axis": (
+                "Series times, pulse and breach start times, and output 'time_s' are seconds on one network time "
+                "axis, measured from 'epoch' when the network has one. The initial state applies at the network "
+                "start time, and a solve covers [start, start + duration]. The start time is 0 unless "
+                "Network.set_state_from_result moved it. manifest.json stores a non-zero start time as "
+                "'start_time_s' (float64, s); a manifest without that key starts at 0."
             ),
         },
         "input_tables": {

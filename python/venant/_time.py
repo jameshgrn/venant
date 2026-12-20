@@ -181,14 +181,14 @@ def coerce_series_times(values: Any, epoch: np.datetime64 | None, *, label: str 
     return np.asarray(values, dtype=np.float64)
 
 
-def coerce_t0_seconds(t0: Any, epoch: np.datetime64 | None) -> float:
-    """Convert scalar `t0` (seconds or timestamp relative to `epoch`) to float seconds."""
+def coerce_t0_seconds(t0: Any, epoch: np.datetime64 | None, *, name: str = "t0") -> float:
+    """Convert a scalar instant (seconds or timestamp relative to `epoch`) to float seconds."""
     if is_datetime_like_scalar(t0):
         if epoch is None:
-            raise ValueError("t0 is a timestamp, but network has no epoch; pass epoch=... to Network(epoch=...)")
-        ts = parse_epoch(t0, name="t0")
+            raise ValueError(f"{name} is a timestamp, but network has no epoch; pass epoch=... to Network(epoch=...)")
+        ts = parse_epoch(t0, name=name)
         delta_ns = int((ts - epoch.astype("datetime64[ns]")).astype("timedelta64[ns]").astype(np.int64))
         return float(delta_ns) * 1e-9
     if isinstance(t0, (bool, np.bool_)):
-        raise TypeError("t0 must be numeric seconds or a timestamp, not bool")
+        raise TypeError(f"{name} must be numeric seconds or a timestamp, not bool")
     return float(t0)

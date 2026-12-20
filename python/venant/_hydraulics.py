@@ -1549,9 +1549,12 @@ def _solve_discharge_and_stages(
     return q_opt, stages
 
 
-def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
-    """Compute steady GVF stage and discharge and update `network` initial states in place."""
-    t0_val = coerce_t0_seconds(t0, getattr(network, "epoch", None))
+def warm_start_network(network: Network, *, t0: Any = None) -> None:
+    """Compute steady GVF stage and discharge for the forcing at `t0` and update `network` initial states in place.
+
+    `t0` defaults to the network's `start_time`, so the steady state belongs to the time the next solve begins at.
+    """
+    t0_val = network.start_time if t0 is None else coerce_t0_seconds(t0, getattr(network, "epoch", None))
     if not np.isfinite(t0_val):
         raise ValueError(f"t0 must be finite, got {t0}")
 
