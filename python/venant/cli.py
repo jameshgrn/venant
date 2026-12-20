@@ -199,6 +199,7 @@ def _sweep_payload(
     max_step: float = 180.0,
     cfl: float = 0.45,
     cpu_threads: int = 0,
+    warm_start: bool = False,
     output: str | Path | None = None,
     sql: str | None = None,
 ) -> dict[str, Any]:
@@ -211,6 +212,7 @@ def _sweep_payload(
         params,
         duration=duration,
         sample_interval=sample_interval,
+        warm_start=warm_start,
         max_step=max_step,
         cfl=cfl,
         backend=backend,
@@ -321,6 +323,12 @@ def _build_parser() -> _JsonArgumentParser:
     sweep_p.add_argument("--max-step", type=float, default=180.0, help="Maximum time step in seconds.")
     sweep_p.add_argument("--cfl", type=float, default=0.45, help="CFL safety number.")
     sweep_p.add_argument("--cpu-threads", type=int, default=0, help="CPU worker threads (0 = auto).")
+    sweep_p.add_argument(
+        "--warm-start",
+        action="store_true",
+        help="Start each member from its own steady state, solved after its parameters are applied, "
+        "instead of the bundle's initial state.",
+    )
     sweep_p.add_argument("--output", default=None, help="Optional Parquet output path for ensemble hydrographs.")
     sweep_p.add_argument("--sql", default=None, help="Optional DuckDB SQL query over tables `ens` and `storage`.")
 
@@ -375,6 +383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_step=args.max_step,
                 cfl=args.cfl,
                 cpu_threads=args.cpu_threads,
+                warm_start=args.warm_start,
                 output=args.output,
                 sql=args.sql,
             )
