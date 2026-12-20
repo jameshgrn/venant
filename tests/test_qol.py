@@ -821,3 +821,31 @@ def test_cli_doctor_and_sweep(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     rc_bad = cli.main(["sweep", str(bundle_dir), str(bad_ext), "--duration", "60", "--sample-interval", "60"])
     assert rc_bad == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_cli_sweep_warm_start_matches_the_python_keyword(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """`venant sweep --warm-start` runs `sweep_ensemble(..., warm_start=True)`; without it members share the state."""
+    bundle_dir = _make_two_reach_storage_network(constant_q=260.0).save(tmp_path / "bundle")
+    csv_path = tmp_path / "params.csv"
+    csv_path.write_text("run_id,manning_scale\nlow_n,0.85\nhigh_n,1.15\n", encoding="utf-8")
+    params = {"run_id": ["low_n", "high_n"], "manning_scale": [0.85, 1.15]}
+
+    stages: dict[bool, np.ndarray] = {}
+    for warm_start in (False, True):
+        out_pq = tmp_path / f"ens_{warm_start}.parquet"
+        argv = ["sweep", str(bundle_dir), str(csv_path), "--duration", "1200", "--sample-interval", "600"]
+        argv += ["--backend", "cpu", "--output", str(out_pq), *(["--warm-start"] if warm_start else [])]
+        assert cli.main(argv) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+        expected = venant.sweep_ensemble(
+            venant.Network.load(bundle_dir),
+            params,
+            duration=1200.0,
+            sample_interval=600.0,
+            warm_start=warm_start,
+            backend="cpu",
+        )
+        stages[warm_start] = pq.read_table(out_pq)["stage_m"].to_numpy()
+        np.testing.assert_array_equal(stages[warm_start], expected.to_arrow()["stage_m"].to_numpy())
+
+    assert float(np.max(np.abs(stages[True] - stages[False]))) > 0.01

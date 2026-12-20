@@ -1,7 +1,9 @@
 """Run a 64-member parameter ensemble in a single packed GPU/CPU dispatch.
 
 Sweeps Manning roughness and inflow multipliers across a 25 km reach and
-reports crest-stage quantiles alongside single-dispatch throughput.
+reports crest-stage quantiles alongside single-dispatch throughput. Each
+member starts from the steady backwater profile of its own roughness and
+inflow (`warm_start=True`), so the spread is sensitivity, not spin-up.
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ def main() -> None:
     net.add_normal_boundary("main", "right", slope=2.0e-4)
     net.add_gauge("mid", "main", distance_m=12500.0)
     net.add_gauge("downstream", "main", distance_m=22500.0)
-    net.warm_start()
 
     rng = np.random.default_rng(42)
     members = 64
@@ -32,7 +33,10 @@ def main() -> None:
     }
 
     t0 = time.perf_counter()
-    ens = venant.sweep_ensemble(net, params, duration=21600.0, sample_interval=600.0, backend="auto", scheme="second")
+    # warm_start=True solves each member's steady state after its parameters are applied, before the dispatch.
+    ens = venant.sweep_ensemble(
+        net, params, duration=21600.0, sample_interval=600.0, warm_start=True, backend="auto", scheme="second"
+    )
     wall_ms = (time.perf_counter() - t0) * 1e3
 
     crest_dn = np.array([float(np.max(r.stage[:, 1])) for r in ens.results])

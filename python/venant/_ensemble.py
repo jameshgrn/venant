@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ from ._core import (
     depth_from_total_area,
     solve,
 )
+from ._hydraulics import warm_start_network
 from ._tabular import _as_float64_array, _as_str_list, _extract_columns, _row_count
 from ._time import coerce_duration_seconds, format_epoch_iso
 
@@ -731,12 +733,63 @@ def _validated_param_array(arr: np.ndarray, col: str, kind: str) -> np.ndarray:
     return vals
 
 
+def _member_steady_state(
+    base_network: Network,
+    run_id: str,
+    cells: np.ndarray,
+    initial: np.ndarray,
+    cell_sections: np.ndarray | None,
+    boundaries: np.ndarray,
+    boundary_samples: np.ndarray,
+    sources: np.ndarray,
+) -> np.ndarray:
+    """Return one sweep member's steady reach state, solved from the case rows that member runs with.
+
+    The member's parameters are already applied to its rows: `cells`, the zone roughness in `cell_sections`, the
+    boundary `base` and `amplitude`, the series values in `boundary_samples`, and the lateral `scale` of `sources`.
+    A shallow copy of the base network takes them over, so the steady solver sees what the unsteady solver runs.
+    Ports, times and everything a sweep cannot change come from the base network, whose clock the copy shares, so
+    the forcing is evaluated at its `start_time`.
+    """
+    reaches = list(base_network._reaches.values())
+    member = copy.copy(base_network)
+    member._cells = [cells[r.first : r.first + r.count] for r in reaches]
+    member._initial = [initial[r.first : r.first + r.count].copy() for r in reaches]
+    if cell_sections is not None:
+        member._cell_sections = [
+            None if own is None else cell_sections[r.first : r.first + r.count]
+            for r, own in zip(reaches, base_network._cell_sections)
+        ]
+    member._boundaries = [
+        (port, kind, float(row["base"]), float(row["amplitude"]), start, duration, first, count)
+        for (port, kind, _, _, start, duration, first, count), row in zip(base_network._boundaries, boundaries)
+    ]
+    if base_network._boundary_samples:
+        # Case sample times start at the network's start_time; the network keeps its own clock.
+        samples = np.concatenate(base_network._boundary_samples)
+        samples["value"] = boundary_samples["value"]
+        member._boundary_samples = [samples]
+    bounds = np.cumsum([0, *(len(spec.cells) for spec in base_network._lateral_sources)])
+    member._lateral_sources = [
+        replace(spec, scales=tuple(sources["scale"][lo:hi].tolist()))
+        for spec, lo, hi in zip(base_network._lateral_sources, bounds[:-1], bounds[1:])
+    ]
+    try:
+        warm_start_network(member)
+    except ValueError as exc:
+        raise ValueError(f"warm start of sweep member {run_id!r} failed: {exc}") from exc
+    except RuntimeError as exc:
+        raise RuntimeError(f"warm start of sweep member {run_id!r} failed: {exc}") from exc
+    return np.concatenate(member._initial)
+
+
 def sweep_ensemble(
     base_network: Network,
     parameters: Any,
     *,
     duration: Any,
     sample_interval: Any,
+    warm_start: bool = False,
     max_step: float = 180.0,
     cfl: float = 0.45,
     backend: Backend = "auto",
@@ -745,7 +798,25 @@ def sweep_ensemble(
     batch_steps: int = 0,
     metallib: str | Path | None = None,
 ) -> EnsembleResult:
-    """Run a table-driven parameter sweep over `base_network` in a single solver dispatch."""
+    """Run a table-driven parameter sweep over `base_network` in a single solver dispatch.
+
+    Each row of `parameters` is one member: the base network with that row's columns applied. Members keep the base
+    network's epoch and `start_time`.
+
+    By default every member starts from the base network's initial state, with `bed_offset` and `width_scale`
+    holding each cell's depth. That is the right start when the base state is a hot start or an observed state the
+    members share. It is not a steady state for a member whose parameters change the steady flow: after
+    `base_network.warm_start()`, a member with doubled roughness begins well below its own steady stage, and the
+    early ensemble spread is spin-up.
+
+    With `warm_start=True`, each member's reach state is instead its own steady gradually varied flow, solved after
+    its parameters are applied, with the forcing evaluated at `start_time`, as `Network.warm_start()` computes it.
+    That replaces the depth-holding start of `bed_offset` and `width_scale` and any hot-started reach state; storage
+    cells keep the base volumes. The sweep then equals `solve_ensemble` over the networks its rows describe, each
+    warm-started. The cost is one steady solve per member, run one after another in Python before the dispatch:
+    about 0.1 ms for a single 125-cell reach and 4 to 12 ms for the 11- to 143-reach networks timed, looped
+    networks being the slowest. A member whose steady state cannot be solved raises with its `run_id`.
+    """
     base_network._validate_ports_assigned()
     cols = _extract_columns(parameters, "parameters")
     n_runs = _row_count(cols)
@@ -922,6 +993,18 @@ def sweep_ensemble(
         if spec.name in source_scales:
             sources["scale"][:, cursor:end] *= source_scales[spec.name][:, None]
         cursor = end
+    if warm_start:
+        for k, run_id in enumerate(ids):
+            initial[k] = _member_steady_state(
+                base_network,
+                run_id,
+                cells[k],
+                initial[k],
+                cell_sections[k] if has_sections else None,
+                boundaries[k],
+                samples[k],
+                sources[k],
+            )
 
     packed = Case(
         cells=cells.ravel(),

@@ -355,53 +355,6 @@ def test_gate_never_passes_more_than_the_same_weir_ungated(discharge: float) -> 
     assert gated >= ungated - 1.0e-3
 
 
-# --- Ensembles -------------------------------------------------------------------------------------------------------
-
-
-def _flood_reach(*, manning: float = 0.030) -> venant.Network:
-    """20 km trapezoidal reach at a constant 150 m^3/s, warm-started."""
-    bed = np.linspace(5.0, 0.0, 100)
-    net = venant.Network()
-    net.add_reach("main", dx=200.0, bed=bed, width=50.0, side_slope=2.0, manning=manning, initial_stage=bed + 2.0)
-    net.add_pulse_boundary("main", "left", "discharge", base=150.0)
-    net.add_normal_boundary("main", "right", slope=2.5e-4)
-    net.add_gauge("mid", "main", distance_m=10000.0)
-    net.warm_start()
-    return net
-
-
-@pytest.mark.parametrize(
-    ("member", "manning_scale"),
-    [
-        (0, 1.0),
-        pytest.param(1, 2.0, marks=known_defect("sweep member starts 1.39 m below its own steady stage")),
-    ],
-)
-def test_sweep_member_matches_the_same_network_solved_alone(member: int, manning_scale: float) -> None:
-    """A sweep member with doubled roughness is the doubled-roughness river, not a transient toward it.
-
-    Inflow is constant, so a network built with n = 0.06 and warm-started sits at its steady stage for the whole
-    run. At 2489a71 the `manning_scale = 2` member inherits the base network's warm start instead: it begins
-    1.39 m below that stage and is still 0.29 m away after 6 h, so early ensemble spread is spin-up.
-    """
-    duration, sample_interval = 6 * 3600.0, 1800.0
-    ensemble = venant.sweep_ensemble(
-        _flood_reach(),
-        {"run_id": ["base", "rough"], "manning_scale": [1.0, 2.0]},
-        duration=duration,
-        sample_interval=sample_interval,
-        backend="cpu",
-        scheme="second",
-    )
-
-    alone = _flood_reach(manning=0.030 * manning_scale).solve(
-        duration=duration, sample_interval=sample_interval, backend="cpu", scheme="second"
-    )
-
-    stage_gap = float(np.max(np.abs(ensemble.results[member].stage[:, 0] - alone.stage[:, 0])))
-    assert stage_gap < 0.01
-
-
 # --- Adjoint ---------------------------------------------------------------------------------------------------------
 
 

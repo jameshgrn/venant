@@ -13,6 +13,9 @@ All notable changes to `venant` are documented in this file.
   - `inspect(duration=...)` checks series coverage over `[start_time, start_time + duration]`, and `solve_ensemble` rejects networks with different start times.
   - `warm_start()` and `venant warm-start` evaluate the forcing at `start_time` unless `t0` is given. For a network that starts at zero nothing changes.
   - `to_tables` / `from_tables` and bundles keep a non-zero start time as `start_time_s` (in the `cells` schema metadata and in `manifest.json`). A manifest without the key starts at 0.
+- Sweep members can start from their own steady state. `sweep_ensemble(..., warm_start=True)` and `venant sweep --warm-start` solve each member's steady gradually varied flow after its parameters are applied, with the forcing at the network's `start_time`, so the sweep equals `solve_ensemble` over the networks its rows describe, each warm-started. Until now every member started from the base network's initial state: after `warm_start()` on a 20 km reach at 150 m^3/s, the `manning_scale = 2` member began 1.39 m below its own steady stage and was still 0.29 m away after 6 h, so early ensemble spread was spin-up.
+  - The default stays `warm_start=False`, which keeps that shared start (with depth held under `bed_offset` and `width_scale`) for a hot-started or observed base state.
+  - The steady solves run in Python, one per member, before the dispatch: about 0.1 ms for a 125-cell reach and up to about 12 ms for the branched and looped networks timed. A member whose steady state cannot be solved raises with its `run_id`.
 
 ## [0.4.0b1] - 2026-12-18
 

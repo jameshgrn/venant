@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, cast
 
 import duckdb
@@ -492,3 +493,277 @@ def test_metal_storage_ensemble_parallel_parity() -> None:
     for rm, rc in zip(metal_ens.results, cpu_ens.results, strict=True):
         np.testing.assert_allclose(rm.storage_stage, rc.storage_stage, atol=2e-2, rtol=2e-2)
         np.testing.assert_allclose(rm.storage_volume, rc.storage_volume, atol=15.0, rtol=2e-2)
+
+
+def _flood_reach(*, manning: float = 0.030) -> venant.Network:
+    """20 km trapezoidal reach at a constant 150 m^3/s, warm-started."""
+    bed = np.linspace(5.0, 0.0, 100)
+    net = venant.Network()
+    net.add_reach("main", dx=200.0, bed=bed, width=50.0, side_slope=2.0, manning=manning, initial_stage=bed + 2.0)
+    net.add_pulse_boundary("main", "left", "discharge", base=150.0)
+    net.add_normal_boundary("main", "right", slope=2.5e-4)
+    net.add_gauge("mid", "main", distance_m=10000.0)
+    net.warm_start()
+    return net
+
+
+@pytest.mark.parametrize(("member", "manning_scale"), [(0, 1.0), (1, 2.0)])
+def test_sweep_member_matches_the_same_network_solved_alone(member: int, manning_scale: float) -> None:
+    """With `warm_start=True`, a sweep member with doubled roughness is the doubled-roughness river.
+
+    Inflow is constant, so a network built with n = 0.06 and warm-started sits at its steady stage for the whole
+    run, and so does the member. Left on the base network's warm start, the `manning_scale = 2` member begins
+    1.39 m below that stage and is still 0.29 m away after 6 h, so early ensemble spread is spin-up.
+    """
+    duration, sample_interval = 6 * 3600.0, 1800.0
+    ensemble = sweep_ensemble(
+        _flood_reach(),
+        {"run_id": ["base", "rough"], "manning_scale": [1.0, 2.0]},
+        duration=duration,
+        sample_interval=sample_interval,
+        warm_start=True,
+        backend="cpu",
+        scheme="second",
+    )
+
+    alone = _flood_reach(manning=0.030 * manning_scale).solve(
+        duration=duration, sample_interval=sample_interval, backend="cpu", scheme="second"
+    )
+
+    stage_gap = float(np.max(np.abs(ensemble.results[member].stage[:, 0] - alone.stage[:, 0])))
+    assert stage_gap < 0.01
+
+
+def test_sweep_members_start_from_the_base_state_by_default() -> None:
+    """Without `warm_start`, every member starts from the base network's initial state.
+
+    That shared start suits a hot-started or observed base state. After `warm_start()` on the base it leaves the
+    doubled-roughness member 1.39 m below its own steady stage at the first sample.
+    """
+    ensemble = sweep_ensemble(
+        _flood_reach(), {"manning_scale": [1.0, 2.0]}, duration=1800.0, sample_interval=1800.0, backend="cpu"
+    )
+    own_steady = _flood_reach(manning=0.060).solve(duration=1800.0, sample_interval=1800.0, backend="cpu")
+
+    base_start, rough_start = (float(result.stage[0, 0]) for result in ensemble.results)
+    assert rough_start == base_start
+    assert float(own_steady.stage[0, 0]) - rough_start > 1.0
+
+
+def _two_reach_network(
+    *,
+    tabulated: bool = False,
+    n_up: float = 0.030,
+    n_dn: float = 0.035,
+    zones: tuple[float, float, float] = (0.06, 0.03, 0.08),
+    offset_up: float = 0.0,
+    offset_dn: float = 0.0,
+    width_up: float = 40.0,
+    width_dn: float = 50.0,
+    inflow_scale: float = 1.0,
+    outlet_scale: float = 1.0,
+    runoff_scale: float = 1.0,
+    spring_scale: float = 1.0,
+) -> venant.Network:
+    """Linked reaches `up` and `dn`, started 2 m deep and so far from their steady state.
+
+    Series inflow, a fixed-stage outlet, a series runoff spread over `up`, and a pulse spring at a point on `dn`,
+    which is a compound three-zone section when `tabulated`. The defaults are a sweep's base network. Each keyword
+    is the quantity one sweep column changes, so the keywords build the network that a parameter row describes.
+    """
+    bed_up = np.linspace(6.0, 5.0, 20) + offset_up
+    bed_dn = np.linspace(5.0, 4.0, 20) + offset_dn
+    net = venant.Network()
+    net.add_reach("up", dx=200.0, bed=bed_up, width=width_up, side_slope=2.0, manning=n_up, initial_stage=bed_up + 2.0)
+    if tabulated:
+        section = venant.CrossSection.from_transect(
+            [0.0, 20.0, 80.0, 85.0, 105.0, 110.0, 190.0, 210.0],
+            [6.0, 3.2, 3.0, 0.0, 0.0, 3.0, 3.3, 7.0],
+            manning=(0.06, 0.03, 0.08),
+            banks=(80.0, 110.0),
+            max_depth=8.0,
+            bins=40,
+        )
+        n_left, n_main, n_right = zones
+        net.add_reach(
+            "dn",
+            dx=200.0,
+            bed=bed_dn,
+            section=section,
+            n_left=n_left,
+            n_main=n_main,
+            n_right=n_right,
+            initial_stage=bed_dn + 2.0,
+        )
+    else:
+        net.add_reach(
+            "dn", dx=200.0, bed=bed_dn, width=width_dn, side_slope=2.0, manning=n_dn, initial_stage=bed_dn + 2.0
+        )
+    net.add_link("up", "dn")
+    net.add_series_boundary(
+        "up", "left", "discharge", times=[0.0, 3600.0], values=[80.0 * inflow_scale, 140.0 * inflow_scale]
+    )
+    net.add_pulse_boundary("dn", "right", "stage", base=8.0 * outlet_scale)
+    net.add_lateral_series(
+        "up",
+        times=[0.0, 3600.0],
+        values=[10.0 * runoff_scale, 20.0 * runoff_scale],
+        start_m=1000.0,
+        end_m=3000.0,
+        name="runoff",
+    )
+    net.add_lateral_pulse("dn", base=5.0 * spring_scale, distance_m=1500.0, name="spring")
+    net.add_gauge("g_up", "up", distance_m=2000.0)
+    net.add_gauge("g_dn", "dn", distance_m=2000.0)
+    return net
+
+
+@pytest.mark.parametrize(
+    ("tabulated", "column", "values", "rows"),
+    [
+        pytest.param(
+            False, "manning_scale", (1.0, 1.3), ({}, {"n_up": 0.030 * 1.3, "n_dn": 0.035 * 1.3}), id="manning_scale"
+        ),
+        pytest.param(
+            False,
+            "manning",
+            (0.03, 0.045),
+            ({"n_up": 0.03, "n_dn": 0.03}, {"n_up": 0.045, "n_dn": 0.045}),
+            id="manning",
+        ),
+        pytest.param(False, "manning:dn", (0.035, 0.05), ({}, {"n_dn": 0.05}), id="manning:dn"),
+        pytest.param(False, "bed_offset", (0.0, 0.4), ({}, {"offset_up": 0.4, "offset_dn": 0.4}), id="bed_offset"),
+        pytest.param(False, "bed_offset:up", (0.0, 0.4), ({}, {"offset_up": 0.4}), id="bed_offset:up"),
+        pytest.param(False, "width_scale", (1.0, 1.25), ({}, {"width_up": 50.0, "width_dn": 62.5}), id="width_scale"),
+        pytest.param(False, "width_scale:up", (1.0, 1.25), ({}, {"width_up": 50.0}), id="width_scale:up"),
+        pytest.param(False, "inflow_scale", (1.0, 1.4), ({}, {"inflow_scale": 1.4}), id="inflow_scale"),
+        pytest.param(
+            False, "boundary_scale:dn:right", (1.0, 1.05), ({}, {"outlet_scale": 1.05}), id="boundary_scale:dn:right"
+        ),
+        pytest.param(
+            False,
+            "lateral_scale",
+            (1.0, 1.5),
+            ({}, {"runoff_scale": 1.5, "spring_scale": 1.5}),
+            id="lateral_scale",
+        ),
+        pytest.param(False, "source_scale:runoff", (1.0, 0.5), ({}, {"runoff_scale": 0.5}), id="source_scale:runoff"),
+        pytest.param(
+            True,
+            "manning_scale",
+            (1.0, 1.3),
+            ({}, {"n_up": 0.030 * 1.3, "zones": (0.06 * 1.3, 0.03 * 1.3, 0.08 * 1.3)}),
+            id="tabulated-manning_scale",
+        ),
+        pytest.param(
+            True,
+            "manning",
+            (0.03, 0.045),
+            ({"n_up": 0.03, "zones": (0.03, 0.03, 0.03)}, {"n_up": 0.045, "zones": (0.045, 0.045, 0.045)}),
+            id="tabulated-manning",
+        ),
+        pytest.param(
+            True,
+            "manning:dn",
+            (0.03, 0.05),
+            ({"zones": (0.03, 0.03, 0.03)}, {"zones": (0.05, 0.05, 0.05)}),
+            id="tabulated-manning:dn",
+        ),
+        pytest.param(True, "n_left", (0.06, 0.09), ({}, {"zones": (0.09, 0.03, 0.08)}), id="n_left"),
+        pytest.param(True, "n_main", (0.03, 0.04), ({}, {"zones": (0.06, 0.04, 0.08)}), id="n_main"),
+        pytest.param(True, "n_right", (0.08, 0.12), ({}, {"zones": (0.06, 0.03, 0.12)}), id="n_right"),
+        pytest.param(True, "n_left_scale", (1.0, 1.5), ({}, {"zones": (0.06 * 1.5, 0.03, 0.08)}), id="n_left_scale"),
+        pytest.param(True, "n_main_scale", (1.0, 0.8), ({}, {"zones": (0.06, 0.03 * 0.8, 0.08)}), id="n_main_scale"),
+        pytest.param(True, "n_right_scale", (1.0, 1.2), ({}, {"zones": (0.06, 0.03, 0.08 * 1.2)}), id="n_right_scale"),
+        pytest.param(True, "n_left:dn", (0.06, 0.09), ({}, {"zones": (0.09, 0.03, 0.08)}), id="n_left:dn"),
+        pytest.param(True, "n_main:dn", (0.03, 0.04), ({}, {"zones": (0.06, 0.04, 0.08)}), id="n_main:dn"),
+        pytest.param(True, "n_right:dn", (0.08, 0.12), ({}, {"zones": (0.06, 0.03, 0.12)}), id="n_right:dn"),
+    ],
+)
+def test_warm_started_sweep_member_is_its_own_network_warm_started(
+    tabulated: bool, column: str, values: tuple[float, float], rows: tuple[dict[str, Any], dict[str, Any]]
+) -> None:
+    """With `warm_start=True`, each member is the network its parameter row describes, warm-started on its own.
+
+    One case per supported column. The base starts 2 m deep, far from steady, so a member left on the base state
+    misses its network by 1.2-2 m. The two rows of each case put the steady stage at a gauge 6 mm to 0.4 m apart,
+    so a member warm-started for parameters it does not run with misses by at least that. Sweep and
+    `solve_ensemble` pack the same solve and agree bit for bit, except by 3e-13 where `lateral_scale` multiplies
+    the source scale instead of the series values. The base network is left as it was.
+    """
+    base = _two_reach_network(tabulated=tabulated)
+    base_case = base.to_case()
+
+    sweep = sweep_ensemble(
+        base,
+        {column: list(values)},
+        duration=600.0,
+        sample_interval=300.0,
+        warm_start=True,
+        backend="cpu",
+        scheme="second",
+    )
+
+    networks = [_two_reach_network(tabulated=tabulated, **row) for row in rows]
+    for net in networks:
+        net.warm_start()
+    reference = solve_ensemble(networks, duration=600.0, sample_interval=300.0, backend="cpu", scheme="second")
+
+    for member, alone in zip(sweep.results, reference.results, strict=True):
+        for name in ("stage", "discharge", "final_area", "final_discharge"):
+            np.testing.assert_allclose(getattr(member, name), getattr(alone, name), rtol=0.0, atol=1.0e-9)
+    steady_shift = float(np.max(np.abs(sweep.results[1].stage[0] - sweep.results[0].stage[0])))
+    assert steady_shift > 1.0e-3
+    after = base.to_case()
+    for table in dataclasses.fields(venant.Case):
+        assert np.array_equal(getattr(after, table.name), getattr(base_case, table.name)), table.name
+
+
+def _ramp_reach(scale: float = 1.0) -> venant.Network:
+    """10 km trapezoidal reach whose inflow rises by 200 m^3/s an hour from 100 m^3/s, times `scale`."""
+    bed = np.linspace(5.0, 0.0, 50)
+    net = venant.Network()
+    net.add_reach("main", dx=200.0, bed=bed, width=50.0, side_slope=2.0, manning=0.030, initial_stage=bed + 2.0)
+    net.add_series_boundary(
+        "main", "left", "discharge", times=[0.0, 3600.0, 7200.0], values=[100.0 * scale, 300.0 * scale, 500.0 * scale]
+    )
+    net.add_normal_boundary("main", "right", slope=5.0e-4)
+    net.add_gauge("mid", "main", distance_m=5000.0)
+    return net
+
+
+def test_warm_started_sweep_evaluates_the_forcing_at_the_start_time() -> None:
+    """A hot-started base keeps its clock, and each member's steady state uses the forcing at that time.
+
+    After a one-hour first leg the members start at t = 3600 s from their own steady states at 300 and 450 m^3/s,
+    not at the 100 and 150 m^3/s of t = 0 or the 500 and 750 m^3/s of t = 7200 s (the series read on the clock of
+    the case tables, which starts at 3600 s), and match the same networks hot-started and warm-started alone.
+    """
+    base = _ramp_reach()
+    base.warm_start()
+    first_leg = base.solve(duration=3600.0, sample_interval=1800.0, backend="cpu")
+    base.set_state_from_result(first_leg)
+
+    sweep = sweep_ensemble(
+        base, {"inflow_scale": [1.0, 1.5]}, duration=1800.0, sample_interval=900.0, warm_start=True, backend="cpu"
+    )
+
+    networks = [_ramp_reach(scale) for scale in (1.0, 1.5)]
+    for net in networks:
+        net.set_state_from_result(first_leg)
+        net.warm_start()
+    reference = solve_ensemble(networks, duration=1800.0, sample_interval=900.0, backend="cpu")
+
+    for scale, member, alone in zip((1.0, 1.5), sweep.results, reference.results, strict=True):
+        assert member.times[0] == 3600.0
+        assert float(member.discharge[0, 0]) == pytest.approx(300.0 * scale)
+        np.testing.assert_allclose(member.stage, alone.stage, rtol=0.0, atol=1.0e-9)
+        np.testing.assert_allclose(member.discharge, alone.discharge, rtol=0.0, atol=1.0e-9)
+
+
+def test_warm_started_sweep_names_the_member_whose_steady_state_fails() -> None:
+    """A member whose steady state cannot be solved stops the sweep before the dispatch, and the error names it."""
+    params = {"run_id": ["sloped", "flat"], "boundary_scale:main:right": [1.0, 0.0]}
+
+    with pytest.raises(ValueError, match=r"warm start of sweep member 'flat' failed: .*positive slope"):
+        sweep_ensemble(_flood_reach(), params, duration=60.0, sample_interval=60.0, warm_start=True, backend="cpu")
