@@ -244,7 +244,7 @@ def _warm_start_payload(
     bundle_dir: str | Path,
     *,
     out_dir: str | Path | None = None,
-    t0: float = 0.0,
+    t0: float | None = None,
 ) -> dict[str, Any]:
     from ._hydraulics import warm_start_network
 
@@ -273,7 +273,12 @@ def _build_parser() -> _JsonArgumentParser:
     warm_p = subparsers.add_parser("warm-start", help="Compute steady initial conditions for a network bundle.")
     warm_p.add_argument("bundle_dir", help="Path to the venant network bundle directory.")
     warm_p.add_argument("--out", dest="out_dir", default=None, help="Optional output bundle directory.")
-    warm_p.add_argument("--t0", type=float, default=0.0, help="Reference time in seconds for boundary evaluation.")
+    warm_p.add_argument(
+        "--t0",
+        type=float,
+        default=None,
+        help="Reference time in seconds for boundary evaluation (default: the bundle's start time).",
+    )
 
     solve_p = subparsers.add_parser("solve", help="Solve a network bundle and return structured JSON summary.")
     solve_p.add_argument("bundle_dir", help="Path to the venant network bundle directory.")

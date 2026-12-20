@@ -618,6 +618,38 @@ def test_start_time_argument_validation() -> None:
     np.testing.assert_array_equal(net.to_case().initial, state_before)
 
 
+def test_warm_start_defaults_to_the_start_time(tmp_path: Path) -> None:
+    """After a hand-over, `warm_start()` builds the steady state for the forcing at the clock, not at zero.
+
+    The pulse carries 375 m^3/s at the 900 s hand-over and 150 m^3/s at zero, so the steady discharge tells the two
+    apart. `venant warm-start` follows the bundle's start time in the same way, and neither moves the clock.
+    """
+    first_leg = _solve(_discharge_pulse_network(), HANDOFF_S)
+
+    def hot_started() -> venant.Network:
+        net = _discharge_pulse_network()
+        net.set_state_from_result(first_leg)
+        return net
+
+    by_default, at_the_clock, at_zero = hot_started(), hot_started(), hot_started()
+    by_default.warm_start()
+    at_the_clock.warm_start(t0=HANDOFF_S)
+    at_zero.warm_start(t0=0.0)
+
+    assert by_default.start_time == HANDOFF_S
+    np.testing.assert_array_equal(by_default.to_case().initial, at_the_clock.to_case().initial)
+    np.testing.assert_allclose(by_default.to_case().initial["discharge"], 375.0, rtol=1e-9)
+    np.testing.assert_allclose(at_zero.to_case().initial["discharge"], 150.0, rtol=1e-9)
+
+    bundle_dir = hot_started().save(tmp_path / "second_leg")
+    for label, time_args, steady_discharge in (("default", [], 375.0), ("zero", ["--t0", "0"], 150.0)):
+        warm_dir = tmp_path / f"warm_{label}"
+        assert cli.main(["warm-start", str(bundle_dir), "--out", str(warm_dir), *time_args]) == 0
+        warmed = venant.Network.load(warm_dir)
+        assert warmed.start_time == HANDOFF_S
+        np.testing.assert_allclose(warmed.to_case().initial["discharge"], steady_discharge, rtol=1e-9)
+
+
 def test_final_profile_parametric_and_tabulated_duckdb_exports() -> None:
     xs = venant.CrossSection.from_transect(
         np.array([0.0, 20.0, 30.0, 50.0, 60.0, 80.0]),

@@ -2095,8 +2095,12 @@ class Network:
         """Run pre-flight hydraulic and topology checks on this `Network`."""
         return inspect_network(self, duration=duration)
 
-    def warm_start(self, *, t0: Any = 0.0) -> None:
-        """Compute steady 1D gradually varied flow initial conditions in place."""
+    def warm_start(self, *, t0: Any = None) -> None:
+        """Compute steady 1D gradually varied flow initial conditions in place.
+
+        Forcing is evaluated at `t0`, in seconds or as a timestamp when the network has an epoch. It defaults to
+        `start_time`, the time at which the next solve begins. The clock itself does not move.
+        """
         warm_start_network(self, t0=t0)
 
     def set_state_from_result(self, result: Result, *, start_time: Any = None) -> None:

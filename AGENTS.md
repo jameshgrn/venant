@@ -53,7 +53,7 @@ net.add_lateral_series("main", times=[0.0, 86400.0], values=[-120.0, -350.0], di
 net.add_lateral_pulse("main", base=25.0, start_m=500.0, end_m=2500.0, name="runoff")
 net.add_gauge("mid", "main", distance_m=5000.0)
 
-net.warm_start()  # Native C++ steady GVF initial_area & initial_discharge in-place
+net.warm_start()  # Native C++ steady GVF initial_area & initial_discharge in-place (forcing at t0, default net.start_time)
 diags = net.inspect(duration=86400.0)
 assert not [d for d in diags if d.severity == "error"], diags
 
@@ -68,6 +68,7 @@ prof = res.final_profile(net)  # Whole-network cell-center profile (stage, depth
 net.set_state_from_result(res)  # Hot start: res's end state (reaches + storage cells) and end time (net.start_time)
 # The next solve / vjp / sweep / ensemble evaluates every time-dependent input from net.start_time and reports
 # times from it; inspect(duration=...) checks [start_time, start_time + duration]. start_time=0.0 restarts the clock.
+# warm_start() after a hand-over evaluates the forcing at net.start_time unless t0=... says otherwise.
 # A split run equals the continuous one to the backend's roundoff when the hand-off is one of the continuous run's sample times.
 ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
 # Backend / environment diagnostics: venant.backends(), venant.doctor(), net.summary()
