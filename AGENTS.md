@@ -65,7 +65,10 @@ res = net.solve(duration=86400.0, sample_interval=900.0, backend="auto", scheme=
 con = duckdb.connect()
 con.sql("SELECT gauge, MAX(stage_m) AS crest_m, MAX(froude) AS max_fr FROM res GROUP BY gauge").show()
 prof = res.final_profile(net)  # Whole-network cell-center profile (stage, depth, velocity, froude; DuckDB/Arrow/Pandas/Polars)
-net.set_state_from_result(res)  # Hot-start continuation for sequential runs (reaches + storage cells)
+net.set_state_from_result(res)  # Hot start: res's end state (reaches + storage cells) and end time (net.start_time)
+# The next solve / vjp / sweep / ensemble evaluates every time-dependent input from net.start_time and reports
+# times from it; inspect(duration=...) checks [start_time, start_time + duration]. start_time=0.0 restarts the clock.
+# A split run equals the continuous one to the backend's roundoff when the hand-off is one of the continuous run's sample times.
 ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
 # Backend / environment diagnostics: venant.backends(), venant.doctor(), net.summary()
 ```
@@ -85,7 +88,7 @@ Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relati
 - `gauges`: `name` (or `gauge`), `reach`, `distance_m` (or `Point` `geometry` / `x`, `y` in `from_hydrography`).
 - `venant.decompose_macro_edges(reaches_df)`: collapse maximal degree-2 reach chains between junctions/ports.
 
-Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `venant.Network.load("case_dir")`.
+Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `venant.Network.load("case_dir")`. A hot-started network keeps its clock: `manifest.json` stores a non-zero `net.start_time` as `start_time_s`.
 
 ### 3. Single- & Multi-GPU Ensembles (`sweep_ensemble` / `solve_ensemble`)
 

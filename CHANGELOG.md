@@ -7,6 +7,12 @@ All notable changes to `venant` are documented in this file.
 ### Removed
 - Stdio MCP server (`python -m venant.mcp`, the `venant-mcp` script, and its `venant_schema`, `venant_inspect`, `venant_warm_start`, `venant_solve`, and `venant_fit_transect` tools). The JSON CLI covers the same operations, and `venant.fit_transect` remains in the Python API.
 
+### Fixed
+- Hot start continues time-varying forcing. `Network.set_state_from_result(result)` records the result's end time as the read-only `Network.start_time`, and `solve`, `vjp` / `value_and_grad`, `ensemble_vjp`, `solve_ensemble`, and `sweep_ensemble` evaluate boundary, lateral, structure, and breach inputs from that time and report `times` from it. Until now the second leg of a split run evaluated every time-dependent input from t = 0 again: a 500 m^3/s pulse run as 2 h + 2 h ended up to 2.16 m and 350 m^3/s below the continuous 4 h run.
+  - `set_state_from_result(result, start_time=...)` places the state at another time; `start_time=0.0` restarts the clock. A result whose epoch differs from the network's needs an explicit `start_time`.
+  - `inspect(duration=...)` checks series coverage over `[start_time, start_time + duration]`, and `solve_ensemble` rejects networks with different start times.
+  - `to_tables` / `from_tables` and bundles keep a non-zero start time as `start_time_s` (in the `cells` schema metadata and in `manifest.json`). A manifest without the key starts at 0.
+
 ## [0.4.0b1] - 2026-12-18
 
 Public beta release preparing `venant` for standalone Python installation and open scientific use.
