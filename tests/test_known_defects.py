@@ -75,47 +75,6 @@ def _uniform_flow_reach(
 # --- Forward numerics ------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("scheme", ["first", "second"])
-@pytest.mark.parametrize(
-    "width_ratio",
-    [
-        2,
-        5,
-        pytest.param(10, marks=known_defect("still pool goes unstable beside a cell 10x narrower at the default CFL")),
-        pytest.param(20, marks=known_defect("still pool goes unstable beside a cell 20x narrower at the default CFL")),
-    ],
-)
-def test_still_pool_stays_still_beside_a_narrow_cell(width_ratio: int, scheme: venant.Scheme) -> None:
-    """A closed, flat-bottomed pool 5 m deep with a 1 mm hump can only slosh by millimeters.
-
-    One cell is `width_ratio` times narrower than the 50 m channel around it. The hump holds 15 m^3 of excess
-    water and its long wave carries about 0.35 m^3/s, so the bounds of 5 mm and 2 m^3/s are five times the whole
-    disturbance. At 2489a71 with the default CFL of 0.45, ratio 10 ends 0.84 m from rest with 109 m^3/s moving in
-    the pool (first order) and 4.36 m from rest (second order); ratio 20 aborts with "Invalid CPU state" or
-    "negative area". Mass is conserved throughout. CFL 0.20 is stable for every case except ratio 20 in first
-    order. `inspect()` reports nothing.
-    """
-    cells = 40
-    width = np.full(cells, 50.0)
-    width[20] = 50.0 / width_ratio
-    stage = np.full(cells, 5.0)
-    stage[8:11] += 1.0e-3
-    net = venant.Network()
-    net.add_reach("pool", dx=100.0, bed=np.zeros(cells), width=width, side_slope=0.0, manning=0.03, initial_stage=stage)
-    net.add_wall("pool", "left")
-    net.add_wall("pool", "right")
-
-    try:
-        res = net.solve(duration=7200.0, sample_interval=600.0, backend="cpu", scheme=scheme)
-    except RuntimeError as exc:
-        raise AssertionError(f"solver aborted on a still pool: {exc}") from exc
-
-    stage_error = float(np.max(np.abs(np.asarray(res.final_area) / width - 5.0)))
-    peak_discharge = float(np.max(np.abs(res.final_discharge)))
-    assert stage_error < 5.0e-3
-    assert peak_discharge < 2.0
-
-
 @pytest.mark.parametrize(
     "scheme",
     [

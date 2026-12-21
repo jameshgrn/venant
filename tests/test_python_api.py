@@ -80,6 +80,210 @@ def test_lake_at_rest_nonprismatic(scheme: Literal["first", "second"]) -> None:
     assert result.volume_residual < 1e-12
 
 
+def _bumped_stage(cells: int) -> np.ndarray:
+    """A pool 5 m deep with a 1 mm hump over three cells."""
+    stage = np.full(cells, 5.0)
+    stage[8:11] += 1.0e-3
+    return stage
+
+
+def _cell_20_differs(value: float, cell_20: float) -> np.ndarray:
+    values = np.full(40, value)
+    values[20] = cell_20
+    return values
+
+
+@pytest.mark.parametrize("scheme", ["first", "second"])
+@pytest.mark.parametrize("width_ratio", [2, 5, 10, 20, 50])
+def test_still_pool_stays_still_beside_a_narrow_cell(width_ratio: int, scheme: venant.Scheme) -> None:
+    """A closed, flat-bottomed pool 5 m deep with a 1 mm hump can only slosh by millimeters.
+
+    One cell is `width_ratio` times narrower than the 50 m channel around it. The hump holds 15 m^3 of excess
+    water and its long wave carries about 0.35 m^3/s, so the bounds of 5 mm and 2 m^3/s are five times the whole
+    disturbance. A face that exchanges water at the mean width of its two cells makes the narrow cell's stage react
+    (ratio + 1) / 2 times faster than the time step allows: at the default CFL of 0.45, ratio 10 then ends 0.84 m
+    from rest in first order and 4.36 m in second order, and ratio 20 aborts.
+    """
+    width = _cell_20_differs(50.0, 50.0 / width_ratio)
+    net = venant.Network()
+    net.add_reach(
+        "pool", dx=100.0, bed=np.zeros(40), width=width, side_slope=0.0, manning=0.03, initial_stage=_bumped_stage(40)
+    )
+    net.add_wall("pool", "left")
+    net.add_wall("pool", "right")
+
+    try:
+        res = net.solve(duration=7200.0, sample_interval=600.0, backend="cpu", scheme=scheme)
+    except RuntimeError as exc:
+        raise AssertionError(f"solver aborted on a still pool: {exc}") from exc
+
+    stage_error = float(np.max(np.abs(np.asarray(res.final_area) / width - 5.0)))
+    peak_discharge = float(np.max(np.abs(res.final_discharge)))
+    assert stage_error < 5.0e-3
+    assert peak_discharge < 2.0
+
+
+def _still_pool_layout(layout: str) -> venant.Network:
+    """Walled pools 5 m deep with a 1 mm hump, each with a different change of section at cell 20."""
+    net = venant.Network()
+    if layout == "tabulated narrow cell":
+        sections = [venant.CrossSection.from_trapezoid(50.0, 0.0, 0.03)] * 40
+        sections[20] = venant.CrossSection.from_trapezoid(2.5, 0.0, 0.03)
+        net.add_reach("pool", dx=100.0, bed=np.zeros(40), section=sections, initial_stage=_bumped_stage(40))
+    elif layout == "narrow reach between serial links":
+        net.add_reach("pool", dx=100.0, bed=np.zeros(20), width=50.0, manning=0.03, initial_stage=_bumped_stage(20))
+        net.add_reach("narrow", dx=100.0, bed=np.zeros(1), width=2.5, manning=0.03, initial_stage=np.full(1, 5.0))
+        net.add_reach("lower", dx=100.0, bed=np.zeros(19), width=50.0, manning=0.03, initial_stage=np.full(19, 5.0))
+        net.add_link("pool", "narrow")
+        net.add_link("narrow", "lower")
+        net.add_wall("pool", "left")
+        net.add_wall("lower", "right")
+        for reach in ("pool", "narrow", "lower"):
+            net.add_reach_gauges(reach)
+        return net
+    else:
+        geometry: dict[str, Any] = {
+            "narrow cell on a sill": {"bed": _cell_20_differs(0.0, 1.0), "width": _cell_20_differs(50.0, 2.5)},
+            "narrow cell in a slot": {"bed": _cell_20_differs(0.0, -3.0), "width": _cell_20_differs(50.0, 2.5)},
+            "rectangular cell between trapezoids": {
+                "width": _cell_20_differs(50.0, 2.5),
+                "side_slope": _cell_20_differs(2.0, 0.0),
+            },
+            "narrow leveed cell among storage cells": {
+                "width": _cell_20_differs(10.0, 2.0),
+                "storage_depth": 2.0,
+                "storage_slope": _cell_20_differs(50.0, 0.0),
+            },
+            "storage on alternate cells": {
+                "width": 10.0,
+                "storage_depth": 2.0,
+                "storage_slope": np.tile([150.0, 0.0], 20),
+            },
+        }[layout]
+        geometry.setdefault("bed", np.zeros(40))
+        geometry.setdefault("side_slope", 0.0)
+        net.add_reach("pool", dx=100.0, manning=0.03, initial_stage=_bumped_stage(40), **geometry)
+    net.add_wall("pool", "left")
+    net.add_wall("pool", "right")
+    net.add_reach_gauges("pool")
+    return net
+
+
+@pytest.mark.parametrize("scheme", ["first", "second"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "tabulated narrow cell",
+        "narrow cell on a sill",
+        "narrow cell in a slot",
+        "rectangular cell between trapezoids",
+        "narrow leveed cell among storage cells",
+        "storage on alternate cells",
+        "narrow reach between serial links",
+    ],
+)
+def test_still_pool_stays_still_across_a_change_of_section(layout: str, scheme: venant.Scheme) -> None:
+    """The narrow-cell pool for the other changes of section an interior face can carry, with the same bounds.
+
+    Every layout but one goes unstable at the default CFL when the face exchanges water at its cells' mean
+    impedance: tabulated sections, a 20:1 cell on a sill or in a slot, a rectangular cell between side-slope-2
+    trapezoids, a leveed cell five times narrower among storage cells, and a one-cell reach between serial links.
+    Storage on alternate cells is stable under that face and guards the other direction: a face that rescales the
+    exchange by top width alone counts a storage contrast twice and drifts 15 mm from rest in second order.
+    """
+    net = _still_pool_layout(layout)
+    try:
+        res = net.solve(duration=7200.0, sample_interval=300.0, backend="cpu", scheme=scheme)
+    except RuntimeError as exc:
+        raise AssertionError(f"solver aborted on a still pool: {exc}") from exc
+
+    excursion = float(np.max(np.abs(np.asarray(res.stage) - 5.0)))
+    peak_discharge = float(np.max(np.abs(res.final_discharge)))
+    assert excursion < 5.0e-3
+    assert peak_discharge < 2.0
+
+
+@pytest.mark.parametrize("jump", ["stage", "discharge"])
+@pytest.mark.parametrize("contrast", ["width", "side slope", "storage", "tabulated width"])
+def test_interior_face_solves_the_two_section_riemann_problem(contrast: str, jump: str) -> None:
+    """One inviscid first-order step across a change of section matches the face's exact linearized solution.
+
+    Discharge and head are continuous at the face, and each side's outgoing characteristic carries
+    dQ = -/+ (g A / c) dH with that side's impedance Y = g A / c. The face discharge is then
+    Q* = Q_L - Y_L (Y_R dH - dQ) / (Y_L + Y_R), and the momentum fluxes are Q_L u_L + (u_L - c_L)(Q* - Q_L) on the
+    left and Q_R u_R - (u_R + c_R)(Q_R - Q*) on the right. Every other face sits between equal states, so the two
+    cells next to the face recover all three. A 1 mm stage step tests the impedances; a 1 m^3/s discharge step
+    with flowing water tests how the face weights the two discharges and the wave speeds u -/+ c.
+    """
+    left = {"width": 50.0, "side_slope": 0.0, "storage_slope": 0.0}
+    right = dict(left)
+    if contrast in ("width", "tabulated width"):
+        right["width"] = 2.5
+    elif contrast == "side slope":
+        left["side_slope"] = 2.0
+        right["width"] = 2.5
+    else:
+        # The same 10 m channel on both sides; 300 m of overbank storage above 2 m on the left only.
+        left["width"] = right["width"] = 10.0
+        left["storage_slope"] = 50.0
+    d_eta, q_left = (1.0e-3, 0.0) if jump == "stage" else (0.0, 1.0)
+
+    def column(key: str) -> np.ndarray:
+        return np.array([left[key]] * 3 + [right[key]] * 3)
+
+    net = venant.Network()
+    stage = np.array([5.0 + d_eta] * 3 + [5.0] * 3)
+    discharge = np.array([q_left] * 3 + [0.0] * 3)
+    if contrast == "tabulated width":
+        sections = [venant.CrossSection.from_trapezoid(left["width"], 0.0, 0.0)] * 3
+        sections += [venant.CrossSection.from_trapezoid(right["width"], 0.0, 0.0)] * 3
+        net.add_reach(
+            "r", dx=100.0, bed=np.zeros(6), section=sections, initial_stage=stage, initial_discharge=discharge
+        )
+    else:
+        net.add_reach(
+            "r",
+            dx=100.0,
+            bed=np.zeros(6),
+            width=column("width"),
+            side_slope=column("side_slope"),
+            storage_depth=2.0,
+            storage_slope=column("storage_slope"),
+            manning=0.0,
+            initial_stage=stage,
+            initial_discharge=discharge,
+        )
+    net.add_wall("r", "left")
+    net.add_wall("r", "right")
+    area0 = net._initial[0]["area"].copy()
+    dt = 0.5
+    res = net.solve(duration=dt, sample_interval=dt, max_step=dt, backend="cpu", scheme="first")
+    assert res.steps == 1
+    area = np.asarray(res.final_area)
+    q = np.asarray(res.final_discharge)
+
+    def side(geometry: dict[str, float], depth: float, flow: float) -> tuple[float, float, float]:
+        conveyance = depth * (geometry["width"] + geometry["side_slope"] * depth)
+        dead = 2.0 * geometry["storage_slope"] * max(0.0, depth - 2.0)
+        top = geometry["width"] + 2.0 * geometry["side_slope"] * depth + dead
+        u = flow / conveyance
+        return conveyance, u, float(np.sqrt((venant.GRAVITY * conveyance + u * u * dead) / top))
+
+    a_l, u_l, c_l = side(left, 5.0 + d_eta, q_left)
+    a_r, u_r, c_r = side(right, 5.0, 0.0)
+    y_l, y_r = venant.GRAVITY * a_l / c_l, venant.GRAVITY * a_r / c_r
+    d_head = -d_eta + (u_r * u_r - u_l * u_l) / (2.0 * venant.GRAVITY)
+    q_star = q_left - y_l * (y_r * d_head - (0.0 - q_left)) / (y_l + y_r)
+    left_momentum = q_left * u_l + (u_l - c_l) * (q_star - q_left)
+    right_momentum = -(u_r + c_r) * (0.0 - q_star)
+
+    # Cells 2 and 3 sit on either side of the face; their other faces pass q_left and zero unchanged.
+    np.testing.assert_allclose(q_left - 100.0 * (area[2] - area0[2]) / dt, q_star, rtol=1e-7)
+    np.testing.assert_allclose(100.0 * (area[3] - area0[3]) / dt, q_star, rtol=1e-7)
+    np.testing.assert_allclose(q_left * u_l - 100.0 * (q[2] - q_left) / dt, left_momentum, rtol=1e-7)
+    np.testing.assert_allclose(100.0 * q[3] / dt, right_momentum, rtol=1e-7)
+
+
 def test_steady_uniform_manning_second_order() -> None:
     count = 100
     dx = 10.0
