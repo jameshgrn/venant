@@ -389,24 +389,17 @@ VENANT_HD inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
                     }
                     InterfaceFlux<T> bern_flux{T(0), T(0), T(0)};
                     if (wg > T(0)) {
+                        // Two-state face, as in the prismatic branch below, with the
+                        // momentum-corrected speeds beta*u -/+ c.
                         const T ql = wl.u * al;
                         const T qr = wr.u * ar;
-                        const T v = T(0.5) * (vl + vr);
-                        const T ga = T(0.5) * gravity<T>() * (al + ar);
-                        const T dq = qr - ql;
                         const T dh = bed_step + (wr.h - wl.h) +
                                      T(0.5) * (beta_r * wr.u * wr.u - beta_l * wl.u * wl.u) / gravity<T>();
-                        const T df = v * dq + ga * dh;
-                        const T denom = larger(T(0.05) * (cl2 + cr2),
-                                               T(0.5) * (cl2 - vl * vl + cr2 - vr * vr));
-                        const T da = (ga * dh - v * dq) / denom;
-                        const T sl = smaller(vl - cl, vr - cr);
-                        const T sr = larger(vl + cl, vr + cr);
-                        const T inv = T(1) / (sr - sl);
-                        const T mass = ql + sl * inv * (sr * da - dq);
-                        bern_flux = {mass,
-                                     beta_l * ql * wl.u + sl * inv * (sr * dq - df),
-                                     beta_r * qr * wr.u - sr * inv * (df - sl * dq)};
+                        const T yl = gravity<T>() * al / cl;
+                        const T yr = gravity<T>() * ar / cr;
+                        const T q_star = ql - yl * (yr * dh - (qr - ql)) / (yl + yr);
+                        bern_flux = {q_star, beta_l * ql * wl.u + (vl - cl) * (q_star - ql),
+                                     beta_r * qr * wr.u - (vr + cr) * (qr - q_star)};
                     }
                     if (wg >= T(1)) {
                         sub_flux = bern_flux;
@@ -476,20 +469,20 @@ VENANT_HD inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
                 const T wg = smoothstep01(geom_jump2 * T(1e6));
                 InterfaceFlux<T> bern_flux{T(0), T(0), T(0)};
                 if (wg > T(0)) {
+                    // Two-state face: discharge and head are continuous across the change of
+                    // section, and each side's outgoing characteristic carries
+                    // dQ = -/+ (g A / c) dH with its own impedance, as in a two-branch junction.
+                    // This solves the linearized problem exactly for any pair of sections, so a
+                    // narrow, leveed or storage cell exchanges water at its own rate.
                     const T ql = wl.u * al;
                     const T qr = wr.u * ar;
                     const T u = T(0.5) * (wl.u + wr.u);
-                    const T ga = T(0.5) * gravity<T>() * (al + ar);
-                    const T dq = qr - ql;
                     const T dh = bed_step + (wr.h - wl.h) + u * (wr.u - wl.u) / gravity<T>();
-                    const T df = u * dq + ga * dh;
-                    const T da = (ga * dh - u * dq) / (T(0.5) * (cl2 + cr2) - u * u);
-                    const T sl = smaller(wl.u - cl, wr.u - cr);
-                    const T sr = larger(wl.u + cl, wr.u + cr);
-                    const T inv = T(1) / (sr - sl);
-                    const T mass = ql + sl * inv * (sr * da - dq);
-                    bern_flux = {mass, ql * wl.u + sl * inv * (sr * dq - df),
-                                 qr * wr.u - sr * inv * (df - sl * dq)};
+                    const T yl = gravity<T>() * al / cl;
+                    const T yr = gravity<T>() * ar / cr;
+                    const T q_star = ql - yl * (yr * dh - (qr - ql)) / (yl + yr);
+                    bern_flux = {q_star, ql * wl.u + (wl.u - cl) * (q_star - ql),
+                                 qr * wr.u - (wr.u + cr) * (qr - q_star)};
                 }
                 if (wg >= T(1)) {
                     sub_flux = bern_flux;
