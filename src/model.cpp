@@ -556,12 +556,16 @@ std::pair<Cell<T>, State<T>> port_face_state(const std::vector<Cell<T>>& cells,
     const auto link = links[port.cell];
     const bool has_left = (link.left & port_bit) == 0 && link.left < cells.size();
     const bool has_right = (link.right & port_bit) == 0 && link.right < cells.size();
+    const Index near = lone_neighbour(link);
+    const Index far = reach_end(link) && near < links.size() ? far_cell(link, links[near]) : port_bit;
+    const bool has_far = (far & port_bit) == 0 && far < cells.size();
     const auto recon = reconstruct_cell(
         cell, st,
-        has_left, has_left ? cells[link.left] : cell,
-        has_left ? states[link.left] : st,
-        has_right, has_right ? cells[link.right] : cell,
-        has_right ? states[link.right] : st);
+        has_left, has_left ? cells[link.left] : has_far ? cells[far] : cell,
+        has_left ? states[link.left] : has_far ? states[far] : st,
+        has_right, has_right ? cells[link.right] : has_far ? cells[far] : cell,
+        has_right ? states[link.right] : has_far ? states[far] : st,
+        has_far);
     const auto face = endpoint_face(port, recon);
     return {face_geometry(face, cell.manning), face_state(face)};
 }

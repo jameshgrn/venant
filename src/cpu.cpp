@@ -538,12 +538,21 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 const auto link = input.links[i];
                 const bool has_left = !is_port(link.left);
                 const bool has_right = !is_port(link.right);
-                const auto l = has_left ? link.left : i;
-                const auto r = has_right ? link.right : i;
+                auto l = has_left ? link.left : i;
+                auto r = has_right ? link.right : i;
+                // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot
+                // of its port side.
+                bool has_far = false;
+                if (reach_end(link)) {
+                    const Index far = far_cell(link, input.links[lone_neighbour(link)]);
+                    has_far = !is_port(far);
+                    if (has_far && has_left) r = far;
+                    if (has_far && has_right) l = far;
+                }
                 reconstructions[i] = reconstruct_water(
                     cells[i], state_in[i], has_left, cells[l], state_in[l],
                     has_right, cells[r], state_in[r], primitives[i], primitive(l), primitive(r),
-                    sec(i));
+                    has_far, sec(i));
             }
         });
     };

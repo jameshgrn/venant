@@ -798,19 +798,35 @@ __device__ __forceinline__ CellReconstruction<T> reconstruct_dev(
     const Links link = links[gid];
     const bool has_left = (link.left & port_bit) == 0u;
     const bool has_right = (link.right & port_bit) == 0u;
-    const Cell<T> left = has_left ? cells[link.left] : cell;
-    const State<T> left_state = has_left ? input[link.left] : state;
-    const Cell<T> right = has_right ? cells[link.right] : cell;
-    const State<T> right_state = has_right ? input[link.right] : state;
+    Cell<T> left = has_left ? cells[link.left] : cell;
+    State<T> left_state = has_left ? input[link.left] : state;
+    Cell<T> right = has_right ? cells[link.right] : cell;
+    State<T> right_state = has_right ? input[link.right] : state;
     const auto sec = cell_section_dev<T, HasTables>(
         gid, cell_sections, section_tables, section_bins, section_table_count);
-    const auto sec_l = has_left
+    auto sec_l = has_left
         ? cell_section_dev<T, HasTables>(link.left, cell_sections, section_tables, section_bins, section_table_count)
         : sec;
-    const auto sec_r = has_right
+    auto sec_r = has_right
         ? cell_section_dev<T, HasTables>(link.right, cell_sections, section_tables, section_bins, section_table_count)
         : sec;
-    return reconstruct_cell(cell, state, has_left, left, left_state, has_right, right, right_state,
+    // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot of its port side.
+    bool has_far = false;
+    if (reach_end(link)) {
+        const Index far = far_cell(link, links[lone_neighbour(link)]);
+        has_far = (far & port_bit) == 0u;
+        if (has_far && has_left) {
+            right = cells[far];
+            right_state = input[far];
+            sec_r = cell_section_dev<T, HasTables>(far, cell_sections, section_tables, section_bins, section_table_count);
+        }
+        if (has_far && has_right) {
+            left = cells[far];
+            left_state = input[far];
+            sec_l = cell_section_dev<T, HasTables>(far, cell_sections, section_tables, section_bins, section_table_count);
+        }
+    }
+    return reconstruct_cell(cell, state, has_left, left, left_state, has_right, right, right_state, has_far,
                             sec, sec_l, sec_r);
 }
 
@@ -978,19 +994,34 @@ __global__ void rk_predict_kernel(const Cell<T>* __restrict__ cells,
             cell_index, cell_sections, section_tables, section_bins, options.section_tables);
         const bool has_left = (link.left & port_bit) == 0u;
         const bool has_right = (link.right & port_bit) == 0u;
-        const auto sec_l = has_left
+        auto sec_l = has_left
             ? cell_section_dev<T, HasTables>(link.left, cell_sections, section_tables, section_bins, options.section_tables)
             : sec;
-        const auto sec_r = has_right
+        auto sec_r = has_right
             ? cell_section_dev<T, HasTables>(link.right, cell_sections, section_tables, section_bins, options.section_tables)
             : sec;
-        recon = reconstruct_cell(
-            cell, stage_state,
-            has_left, has_left ? cells[link.left] : cell,
-            has_left ? input[link.left] : stage_state,
-            has_right, has_right ? cells[link.right] : cell,
-            has_right ? input[link.right] : stage_state,
-            sec, sec_l, sec_r);
+        Cell<T> left = has_left ? cells[link.left] : cell;
+        State<T> left_state = has_left ? input[link.left] : stage_state;
+        Cell<T> right = has_right ? cells[link.right] : cell;
+        State<T> right_state = has_right ? input[link.right] : stage_state;
+        // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot of its port side.
+        bool has_far = false;
+        if (reach_end(link)) {
+            const Index far = far_cell(link, links[lone_neighbour(link)]);
+            has_far = (far & port_bit) == 0u;
+            if (has_far && has_left) {
+                right = cells[far];
+                right_state = input[far];
+                sec_r = cell_section_dev<T, HasTables>(far, cell_sections, section_tables, section_bins, options.section_tables);
+            }
+            if (has_far && has_right) {
+                left = cells[far];
+                left_state = input[far];
+                sec_l = cell_section_dev<T, HasTables>(far, cell_sections, section_tables, section_bins, options.section_tables);
+            }
+        }
+        recon = reconstruct_cell(cell, stage_state, has_left, left, left_state,
+                                 has_right, right, right_state, has_far, sec, sec_l, sec_r);
         if constexpr (UseWarpShuffle) {
             shared_left[tid] = recon.left;
         }
@@ -1145,19 +1176,34 @@ __global__ void rk_finish_kernel(const Cell<T>* __restrict__ cells,
             cell_index, cell_sections, section_tables, section_bins, options.section_tables);
         const bool has_left = (link.left & port_bit) == 0u;
         const bool has_right = (link.right & port_bit) == 0u;
-        const auto sec_l = has_left
+        auto sec_l = has_left
             ? cell_section_dev<T, HasTables>(link.left, cell_sections, section_tables, section_bins, options.section_tables)
             : sec;
-        const auto sec_r = has_right
+        auto sec_r = has_right
             ? cell_section_dev<T, HasTables>(link.right, cell_sections, section_tables, section_bins, options.section_tables)
             : sec;
-        recon = reconstruct_cell(
-            cell, stage_state,
-            has_left, has_left ? cells[link.left] : cell,
-            has_left ? stage[link.left] : stage_state,
-            has_right, has_right ? cells[link.right] : cell,
-            has_right ? stage[link.right] : stage_state,
-            sec, sec_l, sec_r);
+        Cell<T> left = has_left ? cells[link.left] : cell;
+        State<T> left_state = has_left ? stage[link.left] : stage_state;
+        Cell<T> right = has_right ? cells[link.right] : cell;
+        State<T> right_state = has_right ? stage[link.right] : stage_state;
+        // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot of its port side.
+        bool has_far = false;
+        if (reach_end(link)) {
+            const Index far = far_cell(link, links[lone_neighbour(link)]);
+            has_far = (far & port_bit) == 0u;
+            if (has_far && has_left) {
+                right = cells[far];
+                right_state = stage[far];
+                sec_r = cell_section_dev<T, HasTables>(far, cell_sections, section_tables, section_bins, options.section_tables);
+            }
+            if (has_far && has_right) {
+                left = cells[far];
+                left_state = stage[far];
+                sec_l = cell_section_dev<T, HasTables>(far, cell_sections, section_tables, section_bins, options.section_tables);
+            }
+        }
+        recon = reconstruct_cell(cell, stage_state, has_left, left, left_state,
+                                 has_right, right, right_state, has_far, sec, sec_l, sec_r);
         if constexpr (UseWarpShuffle) {
             shared_left[tid] = recon.left;
         }

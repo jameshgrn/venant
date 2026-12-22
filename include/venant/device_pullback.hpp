@@ -163,20 +163,34 @@ template<class T> VA_DEVICE inline ReconstructedFace<Dual<T>> active_face(Recons
 template<class T, class Sec = NoSection, class SecL = NoSection, class SecR = NoSection>
 VA_DEVICE inline CellReconstruction<T> reconstruct(
         bool second, Cell<T> c, State<T> u, bool hl, Cell<T> l, State<T> ul, bool hr, Cell<T> r, State<T> ur,
-        Sec sec = NoSection{}, SecL sec_l = NoSection{}, SecR sec_r = NoSection{}) {
-    if (second) return reconstruct_cell(c,u,hl,l,ul,hr,r,ur,sec,sec_l,sec_r);
+        bool hf, Sec sec = NoSection{}, SecL sec_l = NoSection{}, SecR sec_r = NoSection{}) {
+    if (second) return reconstruct_cell(c,u,hl,l,ul,hr,r,ur,hf,sec,sec_l,sec_r);
     const auto w = detail::water(c,u,sec);
     const ReconstructedFace<T> f{c.bed,c.width,c.side_slope,w.h,w.u,T(0),c.storage_depth,c.storage_slope};
     return {f,f};
 }
 
+// The far cell of a reach-end cell j (see far_cell in muscl.hpp), or port_bit when it has none, a
+// value no cell index can equal (on a ring of two cells the cell two along from j is j itself).
+template<class T> VA_DEVICE inline Index far_of(const VA_THREAD Grid<T>& w, Index j) {
+    const auto links = w.nodes[j].links;
+    if (!reach_end(links)) return port_bit;
+    const Index far = far_cell(links, w.nodes[lone_neighbour(links)].links);
+    return far & port_bit ? port_bit : far;
+}
+
 template<class T> VA_DEVICE VA_INLINE void prepare(const VA_THREAD Grid<T>& w, Index i) {
     if (i >= w.p.n) return;
     const auto links = w.nodes[i].links;
-    const Index l = links.left & port_bit ? i : links.left;
-    const Index r = links.right & port_bit ? i : links.right;
+    // A reach-end cell's far cell, if any, goes in the slot of its port side.
+    const Index far = far_of(w, i);
+    const bool hf = !(far & port_bit);
+    const Index f = hf ? far : i;
+    const bool hl = !(links.left & port_bit), hr = !(links.right & port_bit);
+    const Index l = hl ? links.left : f;
+    const Index r = hr ? links.right : f;
     w.frame(i).faces[w.p.phase] = reconstruct(w.p.second,w.nodes[i].cell,w.state(i),
-        l!=i,w.nodes[l].cell,w.state(l),r!=i,w.nodes[r].cell,w.state(r),
+        hl,w.nodes[l].cell,w.state(l),hr,w.nodes[r].cell,w.state(r),hf,
         w.section(i), w.section(l), w.section(r));
 }
 
@@ -738,11 +752,15 @@ template<class T> VA_DEVICE inline T dot_face(VA_GLOBAL const T* b, Reconstructe
 
 template<class T> VA_DEVICE inline T from_stencil(const VA_THREAD Grid<T>& w, Index i, Index j, Index k) {
     VA_GLOBAL const auto& n = w.nodes[j];
-    const auto l = n.links.left & port_bit ? j : n.links.left;
-    const auto r = n.links.right & port_bit ? j : n.links.right;
+    const auto far = far_of(w, j);
+    const bool hf = !(far & port_bit);
+    const auto f = hf ? far : j;
+    const bool hl = !(n.links.left & port_bit), hr = !(n.links.right & port_bit);
+    const auto l = hl ? n.links.left : f;
+    const auto r = hr ? n.links.right : f;
     const auto v = reconstruct(w.p.second,active_cell(n.cell,j==i?k:none),active_state(w.state(j),j==i?k:none),
-                  l!=j,active_cell(w.nodes[l].cell,l==i?k:none),active_state(w.state(l),l==i?k:none),
-                  r!=j,active_cell(w.nodes[r].cell,r==i?k:none),active_state(w.state(r),r==i?k:none),
+                  hl,active_cell(w.nodes[l].cell,l==i?k:none),active_state(w.state(l),l==i?k:none),
+                  hr,active_cell(w.nodes[r].cell,r==i?k:none),active_state(w.state(r),r==i?k:none),hf,
                   active_section(w, j, none), active_section(w, l, none), active_section(w, r, none));
     return dot_face(n.face[0],v.left)+dot_face(n.face[1],v.right);
 }
@@ -789,6 +807,16 @@ template<class T> VA_DEVICE VA_INLINE void transpose_reconstruction(const VA_THR
         const auto l = n.links.left,r = n.links.right;
         if (!(l & port_bit)) bar += from_stencil(w,i,l,k);
         if (!(r & port_bit) && r != l) bar += from_stencil(w,i,r,k);
+        // A reach-end cell two cells away takes its slopes from the cell between, whose far
+        // side is this cell.
+        if (!(l & port_bit)) {
+            const Index j = w.nodes[l].links.left;
+            if (!(j & port_bit) && far_of(w, j) == i) bar += from_stencil(w,i,j,k);
+        }
+        if (!(r & port_bit)) {
+            const Index j = w.nodes[r].links.right;
+            if (!(j & port_bit) && far_of(w, j) == i) bar += from_stencil(w,i,j,k);
+        }
     }
     if (k >= 2) n.bar[k] += bar;
     else if (w.p.phase) n.mid[k] = bar;

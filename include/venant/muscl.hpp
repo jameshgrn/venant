@@ -198,12 +198,31 @@ template<class T, class Sec = NoSection> VENANT_HD inline State<T> face_state(Re
     return {a_total, a_conv * face.velocity};
 }
 
+// A reach-end cell has a port on one side and a cell on the other.
+VENANT_HD inline bool reach_end(Links link) {
+    return ((link.left & port_bit) == 0) != ((link.right & port_bit) == 0);
+}
+
+// The only neighbour of a reach-end cell.
+VENANT_HD inline Index lone_neighbour(Links link) {
+    return (link.left & port_bit) == 0 ? link.left : link.right;
+}
+
+// The cell beyond the only neighbour of a reach-end cell, given that neighbour's links; a port
+// index (port_bit set) when the neighbour has a port on its far side (two cells between two ports).
+VENANT_HD inline Index far_cell(Links link, Links neighbour) {
+    return (link.left & port_bit) == 0 ? neighbour.left : neighbour.right;
+}
+
+// `has_left` and `has_right` say which sides of the cell are cells. A reach-end cell whose only
+// neighbour has a cell beyond it (`has_far`) carries that far cell, and its water, in the slot of
+// its port side; any other missing side holds the cell itself.
 template<class T, class Sec = NoSection>
 VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> state,
                                               bool has_left, Cell<T> left, State<T>,
                                               bool has_right, Cell<T> right, State<T>,
                                               detail::Water<T> water, detail::Water<T> wl, detail::Water<T> wr,
-                                              Sec sec = NoSection{}) {
+                                              bool has_far, Sec sec = NoSection{}) {
     const ReconstructedFace<T> center{cell.bed, cell.width, cell.side_slope,
                                       water.h, water.u, T(0),
                                       cell.storage_depth, cell.storage_slope};
@@ -213,19 +232,57 @@ VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> 
     }
     const T dxl = has_left ? T(0.5) * (left.dx + cell.dx) : T(0);
     const T dxr = has_right ? T(0.5) * (right.dx + cell.dx) : T(0);
-    const T bed_left = cell.bed - left.bed;
-    const T bed_right = right.bed - cell.bed;
     const bool tab = Sec::can_be_tabulated && sec.active();
-    const Slopes<T> slopes{
-        limited_slope(bed_left, bed_right, dxl, dxr),
-        tab ? T(0) : limited_slope(cell.width - left.width, right.width - cell.width, dxl, dxr),
-        tab ? T(0) : limited_slope(cell.side_slope - left.side_slope,
-                                   right.side_slope - cell.side_slope, dxl, dxr),
-        hydraulic_slope(bed_left + (water.h - wl.h), bed_right + (wr.h - water.h),
-                        dxl, dxr, water.h),
-        hydraulic_slope(water.u - wl.u, wr.u - water.u, dxl, dxr,
-                        detail::sqrt(detail::gravity<T>() * water.h)),
-    };
+    Slopes<T> slopes;
+    if (!has_far) {
+        const T bed_left = cell.bed - left.bed;
+        const T bed_right = right.bed - cell.bed;
+        slopes = Slopes<T>{
+            limited_slope(bed_left, bed_right, dxl, dxr),
+            tab ? T(0) : limited_slope(cell.width - left.width, right.width - cell.width, dxl, dxr),
+            tab ? T(0) : limited_slope(cell.side_slope - left.side_slope,
+                                       right.side_slope - cell.side_slope, dxl, dxr),
+            hydraulic_slope(bed_left + (water.h - wl.h), bed_right + (wr.h - water.h),
+                            dxl, dxr, water.h),
+            hydraulic_slope(water.u - wl.u, wr.u - water.u, dxl, dxr,
+                            detail::sqrt(detail::gravity<T>() * water.h)),
+        };
+    } else if (has_left) {
+        // A reach-end cell's own difference is one-sided, which no limiter can check: across a
+        // change of section it would extrapolate area and velocity separately to the port face.
+        // It takes the limited slopes of its only neighbour instead: the formulas above, centred
+        // on that neighbour, with the far cell in the slot of the port side. Here the neighbour
+        // is `left` and the far cell is in `right`. (Without a far cell, two cells between two
+        // ports, it keeps the one-sided slopes above.) The formulas are written out for each
+        // case so that interior cells run the code they ran before; a shared helper was not
+        // inlined on the CPU and cost interior cells about 10% in instructions.
+        const T dxf = T(0.5) * (right.dx + left.dx);
+        const T bed_lo = left.bed - right.bed;
+        const T bed_hi = cell.bed - left.bed;
+        slopes = Slopes<T>{
+            limited_slope(bed_lo, bed_hi, dxf, dxl),
+            tab ? T(0) : limited_slope(left.width - right.width, cell.width - left.width, dxf, dxl),
+            tab ? T(0) : limited_slope(left.side_slope - right.side_slope,
+                                       cell.side_slope - left.side_slope, dxf, dxl),
+            hydraulic_slope(bed_lo + (wl.h - wr.h), bed_hi + (water.h - wl.h), dxf, dxl, wl.h),
+            hydraulic_slope(wl.u - wr.u, water.u - wl.u, dxf, dxl,
+                            detail::sqrt(detail::gravity<T>() * wl.h)),
+        };
+    } else {
+        // As above, with the neighbour in `right` and the far cell in `left`.
+        const T dxf = T(0.5) * (left.dx + right.dx);
+        const T bed_lo = right.bed - cell.bed;
+        const T bed_hi = left.bed - right.bed;
+        slopes = Slopes<T>{
+            limited_slope(bed_lo, bed_hi, dxr, dxf),
+            tab ? T(0) : limited_slope(right.width - cell.width, left.width - right.width, dxr, dxf),
+            tab ? T(0) : limited_slope(right.side_slope - cell.side_slope,
+                                       left.side_slope - right.side_slope, dxr, dxf),
+            hydraulic_slope(bed_lo + (wr.h - water.h), bed_hi + (wl.h - wr.h), dxr, dxf, wr.h),
+            hydraulic_slope(wr.u - water.u, wl.u - wr.u, dxr, dxf,
+                            detail::sqrt(detail::gravity<T>() * wr.h)),
+        };
+    }
     const auto fl = extrapolate(cell, water, slopes, -T(0.5) * cell.dx, sec);
     const auto fr = extrapolate(cell, water, slopes, T(0.5) * cell.dx, sec);
     // Bound the area available for Rusanov transport and the reconstructed wave
@@ -246,16 +303,19 @@ VENANT_HD inline CellReconstruction<T> reconstruct_water(Cell<T> cell, State<T> 
     return {fl, fr};
 }
 
+// As reconstruct_water; a reach-end cell's far cell, with its state and section, is in the slot
+// of its port side.
 template<class T, class Sec = NoSection, class SecL = NoSection, class SecR = NoSection>
 VENANT_HD inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> state,
                                               bool has_left, Cell<T> left, State<T> left_state,
                                               bool has_right, Cell<T> right, State<T> right_state,
+                                              bool has_far,
                                               Sec sec = NoSection{}, SecL sec_l = NoSection{}, SecR sec_r = NoSection{}) {
     const auto water = detail::water(cell, state, sec);
-    const auto wl = has_left ? detail::water(left, left_state, sec_l) : water;
-    const auto wr = has_right ? detail::water(right, right_state, sec_r) : water;
+    const auto wl = has_left || has_far ? detail::water(left, left_state, sec_l) : water;
+    const auto wr = has_right || has_far ? detail::water(right, right_state, sec_r) : water;
     return reconstruct_water(cell, state, has_left, left, left_state, has_right, right, right_state,
-                             water, wl, wr, sec);
+                             water, wl, wr, has_far, sec);
 }
 
 template<class T, class SecL = NoSection, class SecR = NoSection>
