@@ -159,6 +159,52 @@ def test_second_order_holds_normal_depth_on_a_steep_shallow_reach(discharge: flo
     assert velocity / np.sqrt(GRAVITY * depth) < 1.0
 
 
+def _two_reaches_between_two_ports(cells: int, width_a: float) -> np.ndarray:
+    """Reach A (345 m) -> serial link -> reach B (295 m, 607.1 m wide), each in `cells` cells, between an inflow of
+    2000 m^3/s and a held stage of 0.5 m. Returns the steady stage in every cell."""
+    net = venant.Network()
+    for name, length, bed, width in (("A", 345.0, -8.62, width_a), ("B", 295.0, -8.57, 607.1)):
+        net.add_reach(
+            name,
+            dx=length / cells,
+            bed=np.full(cells, bed),
+            width=width,
+            side_slope=2.5,
+            manning=0.028,
+            initial_stage=np.full(cells, 0.5),
+            initial_discharge=2000.0,
+        )
+    net.add_link("A", "B")
+    net.add_series_boundary("A", "left", "discharge", times=[0.0, 1.0e7], values=[2000.0, 2000.0])
+    net.add_series_boundary("B", "right", "stage", times=[0.0, 1.0e7], values=[0.5, 0.5])
+    net.add_reach_gauges("A")
+    net.add_reach_gauges("B")
+    res = net.solve(duration=24 * 3600.0, sample_interval=3600.0, backend="cpu", scheme="second")
+    return np.asarray(res.stage)[-1]
+
+
+@pytest.mark.parametrize(
+    "width_a",
+    [
+        607.1,
+        pytest.param(223.4, marks=known_defect("two one-cell reaches between ports: upstream cell 502 mm low")),
+    ],
+)
+def test_two_cells_between_two_ports_match_the_refined_reaches(width_a: float) -> None:
+    """A reach-end cell takes the limited slopes of its only neighbour, which needs the neighbour's far side.
+
+    Between two ports, two cells have no far side, so each keeps the one-sided difference across the other: across
+    a 2.7:1 change of section that extrapolates the width and velocity to the port faces. With A and B each in one
+    cell, A ends 502 mm low and B 225 mm high against each in eight cells; with equal widths both are within 0.1 mm.
+    """
+    one = _two_reaches_between_two_ports(1, width_a)
+    eight = _two_reaches_between_two_ports(8, width_a)
+    upstream_error = abs(float(one[0]) - float(np.mean(eight[:8])))
+    downstream_error = abs(float(one[1]) - float(np.mean(eight[8:])))
+    assert upstream_error < 5.0e-3
+    assert downstream_error < 5.0e-3
+
+
 # --- Inline structures -----------------------------------------------------------------------------------------------
 
 

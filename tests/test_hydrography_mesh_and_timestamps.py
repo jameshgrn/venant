@@ -409,9 +409,13 @@ def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
     # Coalescing 25-45 m slivers into ~250 m cells cuts explicit RK2 steps dramatically while matching physics.
     assert res_coal.steps < 0.25 * res_raw.steps
     assert res_coal.discharge[0, 2] == pytest.approx(60.0 + 25.0 + 5.0 + 3.0, abs=0.05)
-    assert res_coal.discharge[-1, 2] == pytest.approx(60.0 + 25.0 + 5.0 + 3.0, abs=0.25)
     assert np.allclose(res_coal.stage, res_raw.stage, atol=0.02)
     assert np.allclose(res_coal.discharge, res_raw.discharge, rtol=0.02, atol=0.5)
+
+    # The 900 s inflow pulse has not passed g_out by 1 h (a 7.8 m grid gives 93.19 m^3/s there), so the outlet
+    # discharge equals the inflow sum only at steady state.
+    res_steady = net_coal.solve(duration=4 * 3600.0, sample_interval=300.0, backend="cpu", scheme="second")
+    assert res_steady.discharge[-1, 2] == pytest.approx(60.0 + 25.0 + 5.0 + 3.0, abs=0.25)
 
     # Short coupler between two degree-3 junctions must NOT collapse across junctions.
     coupler_reaches = {

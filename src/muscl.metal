@@ -14,19 +14,35 @@ inline Reconstruction reconstruct(uint gid, uint section_table_count,
     const auto link = links[gid];
     const bool has_left = (link.left & port_bit) == 0;
     const bool has_right = (link.right & port_bit) == 0;
-    const auto left = has_left ? cells[link.left] : cell;
-    const auto left_state = has_left ? input[link.left] : state;
-    const auto right = has_right ? cells[link.right] : cell;
-    const auto right_state = has_right ? input[link.right] : state;
+    auto left = has_left ? cells[link.left] : cell;
+    auto left_state = has_left ? input[link.left] : state;
+    auto right = has_right ? cells[link.right] : cell;
+    auto right_state = has_right ? input[link.right] : state;
     const auto sec = cell_sec(gid, section_table_count, cell_sections, section_tables, section_bins);
-    const auto left_sec = has_left
-                              ? cell_sec(link.left, section_table_count, cell_sections, section_tables, section_bins)
-                              : sec;
-    const auto right_sec = has_right
-                               ? cell_sec(link.right, section_table_count, cell_sections, section_tables, section_bins)
-                               : sec;
+    auto left_sec = has_left
+                        ? cell_sec(link.left, section_table_count, cell_sections, section_tables, section_bins)
+                        : sec;
+    auto right_sec = has_right
+                         ? cell_sec(link.right, section_table_count, cell_sections, section_tables, section_bins)
+                         : sec;
+    // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot of its port side.
+    bool has_far = false;
+    if (venant::reach_end(link)) {
+        const uint far = venant::far_cell(link, links[venant::lone_neighbour(link)]);
+        has_far = (far & port_bit) == 0;
+        if (has_far && has_left) {
+            right = cells[far];
+            right_state = input[far];
+            right_sec = cell_sec(far, section_table_count, cell_sections, section_tables, section_bins);
+        }
+        if (has_far && has_right) {
+            left = cells[far];
+            left_state = input[far];
+            left_sec = cell_sec(far, section_table_count, cell_sections, section_tables, section_bins);
+        }
+    }
     return venant::reconstruct_cell(cell, state, has_left, left, left_state,
-                                    has_right, right, right_state,
+                                    has_right, right, right_state, has_far,
                                     sec, left_sec, right_sec);
 }
 
@@ -178,19 +194,35 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
         const bool has_left = (link.left & port_bit) == 0;
         const bool has_right = (link.right & port_bit) == 0;
         sec = cell_sec(cell_index, options.section_tables, cell_sections, section_tables, section_bins);
-        const auto left_sec = has_left
-                                  ? cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins)
-                                  : sec;
-        const auto right_sec = has_right
-                                   ? cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins)
-                                   : sec;
-        recon = venant::reconstruct_cell(
-            cell, stage_state,
-            has_left, has_left ? cells[link.left] : cell,
-            has_left ? input[link.left] : stage_state,
-            has_right, has_right ? cells[link.right] : cell,
-            has_right ? input[link.right] : stage_state,
-            sec, left_sec, right_sec);
+        auto left_sec = has_left
+                            ? cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins)
+                            : sec;
+        auto right_sec = has_right
+                             ? cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins)
+                             : sec;
+        auto left = has_left ? cells[link.left] : cell;
+        auto left_state = has_left ? input[link.left] : stage_state;
+        auto right = has_right ? cells[link.right] : cell;
+        auto right_state = has_right ? input[link.right] : stage_state;
+        // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot of its port side.
+        bool has_far = false;
+        if (venant::reach_end(link)) {
+            const uint far = venant::far_cell(link, links[venant::lone_neighbour(link)]);
+            has_far = (far & port_bit) == 0;
+            if (has_far && has_left) {
+                right = cells[far];
+                right_state = input[far];
+                right_sec = cell_sec(far, options.section_tables, cell_sections, section_tables, section_bins);
+            }
+            if (has_far && has_right) {
+                left = cells[far];
+                left_state = input[far];
+                left_sec = cell_sec(far, options.section_tables, cell_sections, section_tables, section_bins);
+            }
+        }
+        recon = venant::reconstruct_cell(cell, stage_state, has_left, left, left_state,
+                                         has_right, right, right_state, has_far,
+                                         sec, left_sec, right_sec);
         shared_left[tid] = recon.left;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -321,19 +353,35 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
         const bool has_left = (link.left & port_bit) == 0;
         const bool has_right = (link.right & port_bit) == 0;
         sec = cell_sec(cell_index, options.section_tables, cell_sections, section_tables, section_bins);
-        const auto left_sec = has_left
-                                  ? cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins)
-                                  : sec;
-        const auto right_sec = has_right
-                                   ? cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins)
-                                   : sec;
-        recon = venant::reconstruct_cell(
-            cell, stage_state,
-            has_left, has_left ? cells[link.left] : cell,
-            has_left ? stage[link.left] : stage_state,
-            has_right, has_right ? cells[link.right] : cell,
-            has_right ? stage[link.right] : stage_state,
-            sec, left_sec, right_sec);
+        auto left_sec = has_left
+                            ? cell_sec(link.left, options.section_tables, cell_sections, section_tables, section_bins)
+                            : sec;
+        auto right_sec = has_right
+                             ? cell_sec(link.right, options.section_tables, cell_sections, section_tables, section_bins)
+                             : sec;
+        auto left = has_left ? cells[link.left] : cell;
+        auto left_state = has_left ? stage[link.left] : stage_state;
+        auto right = has_right ? cells[link.right] : cell;
+        auto right_state = has_right ? stage[link.right] : stage_state;
+        // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot of its port side.
+        bool has_far = false;
+        if (venant::reach_end(link)) {
+            const uint far = venant::far_cell(link, links[venant::lone_neighbour(link)]);
+            has_far = (far & port_bit) == 0;
+            if (has_far && has_left) {
+                right = cells[far];
+                right_state = stage[far];
+                right_sec = cell_sec(far, options.section_tables, cell_sections, section_tables, section_bins);
+            }
+            if (has_far && has_right) {
+                left = cells[far];
+                left_state = stage[far];
+                left_sec = cell_sec(far, options.section_tables, cell_sections, section_tables, section_bins);
+            }
+        }
+        recon = venant::reconstruct_cell(cell, stage_state, has_left, left, left_state,
+                                         has_right, right, right_state, has_far,
+                                         sec, left_sec, right_sec);
         shared_left[tid] = recon.left;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

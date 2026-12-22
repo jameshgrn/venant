@@ -237,9 +237,15 @@ struct StepWork {
             }
             for (std::size_t i = 0; i < u.size(); ++i) {
                 const auto [l,r] = c.links[i];
-                const auto a = l & port_bit ? i : l, b = r & port_bit ? i : r;
-                recon[i] = reconstruct_water(cells[i], u[i], a != i, cells[a], u[a], b != i, cells[b], u[b],
-                                             primitives[i], primitives[a], primitives[b], sec(i));
+                // A reach-end cell carries the cell beyond its only neighbour, if any, in the slot
+                // of its port side.
+                const Index far = reach_end(c.links[i]) ? far_cell(c.links[i], c.links[lone_neighbour(c.links[i])])
+                                                        : port_bit;
+                const bool has_far = !(far & port_bit);
+                const auto a = l & port_bit ? (has_far ? far : i) : l, b = r & port_bit ? (has_far ? far : i) : r;
+                recon[i] = reconstruct_water(cells[i], u[i], !(l & port_bit), cells[a], u[a],
+                                             !(r & port_bit), cells[b], u[b],
+                                             primitives[i], primitives[a], primitives[b], has_far, sec(i));
             }
         }
         for (std::size_t i = 0; i < u.size(); ++i) {
