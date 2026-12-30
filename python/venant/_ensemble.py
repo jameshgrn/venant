@@ -458,6 +458,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
     struct_parts: list[np.ndarray] = []
     sample_parts: list[np.ndarray] = []
     gauge_parts: list[np.ndarray] = []
+    position_parts: list[np.ndarray] = []
     scell_parts: list[np.ndarray] = []
     slink_parts: list[np.ndarray] = []
     any_sections = any(len(c.cell_sections) > 0 for c in cases)
@@ -519,6 +520,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
 
         if len(case.gauges):
             gauge_parts.append(case.gauges + co)
+            position_parts.append(case.gauge_positions)
 
         if len(case.storage_cells):
             sc_k = case.storage_cells.copy()
@@ -559,6 +561,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         junctions=np.concatenate(junc_parts) if junc_parts else np.empty(0, dtype=JUNCTION_DTYPE),
         boundaries=np.concatenate(bound_parts) if bound_parts else np.empty(0, dtype=BOUNDARY_DTYPE),
         gauges=np.concatenate(gauge_parts) if gauge_parts else np.empty(0, dtype=np.uint32),
+        gauge_positions=np.concatenate(position_parts) if position_parts else np.empty(0, dtype=np.float64),
         boundary_samples=np.concatenate(sample_parts) if sample_parts else np.empty(0, dtype=BOUNDARY_SAMPLE_DTYPE),
         sources=np.concatenate(source_parts) if source_parts else np.empty(0, dtype=LATERAL_SOURCE_DTYPE),
         structures=np.concatenate(struct_parts) if struct_parts else np.empty(0, dtype=STRUCTURE_DTYPE),
@@ -579,6 +582,7 @@ def _unpack_member_result(
     raw_discharge: np.ndarray,
     final_area: np.ndarray,
     final_discharge: np.ndarray,
+    final_flux: np.ndarray,
     cell_sections: np.ndarray | None = None,
     section_tables: np.ndarray | None = None,
     section_bins: np.ndarray | None = None,
@@ -614,6 +618,7 @@ def _unpack_member_result(
         discharge=discharge,
         final_area=np.ascontiguousarray(final_area, dtype=np.float64),
         final_discharge=np.ascontiguousarray(final_discharge, dtype=np.float64),
+        final_flux=np.ascontiguousarray(final_flux, dtype=np.float64),
         stations=stations,
         epoch=net.epoch,
         storage_names=s_names,
@@ -703,6 +708,7 @@ def solve_ensemble(
             raw_discharge=raw.discharge[:, g_off[k] : g_off[k + 1]],
             final_area=raw.final_area[c_off[k] : c_off[k + 1]],
             final_discharge=raw.final_discharge[c_off[k] : c_off[k + 1]],
+            final_flux=raw.final_flux[c_off[k] : c_off[k + 1]],
             storage_stage=raw.storage_stage[:, sc_off[k] : sc_off[k + 1]] if len(case.storage_cells) else None,
             storage_volume=raw.storage_volume[:, sc_off[k] : sc_off[k + 1]] if len(case.storage_cells) else None,
             storage_final_volume=raw.storage_final_volume[sc_off[k] : sc_off[k + 1]]
@@ -1014,6 +1020,7 @@ def sweep_ensemble(
         junctions=junctions.ravel(),
         boundaries=boundaries.ravel(),
         gauges=(base.gauges + co).ravel(),
+        gauge_positions=np.tile(base.gauge_positions, n_runs),
         boundary_samples=samples.ravel(),
         sources=sources.ravel(),
         structures=structures.ravel(),
@@ -1045,6 +1052,7 @@ def sweep_ensemble(
             raw.discharge[:, k * g : (k + 1) * g],
             raw.final_area[k * n : (k + 1) * n],
             raw.final_discharge[k * n : (k + 1) * n],
+            raw.final_flux[k * n : (k + 1) * n],
             cell_sections[k] if has_sections else None,
             base.section_tables if has_sections else None,
             base.section_bins if has_sections else None,

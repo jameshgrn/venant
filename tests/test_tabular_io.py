@@ -263,6 +263,7 @@ def test_derived_hydraulics_and_dry_cells_and_low_level_solve() -> None:
         discharge=np.array([[44.0, 1.0, 0.001], [0.0, 0.0, 0.0]]),
         final_area=np.zeros(3),
         final_discharge=np.zeros(3),
+        final_flux=np.zeros(3),
         stations=stations,
     )
 
@@ -300,6 +301,7 @@ def test_derived_hydraulics_and_dry_cells_and_low_level_solve() -> None:
     net.add_wall("r", "right")
     case = net.to_case()
     case.gauges = np.array([1, 2], dtype=np.uint32)
+    case.gauge_positions = np.full(2, 0.5)
     low_res = venant.solve(case, duration=60.0, sample_interval=30.0, backend="cpu", scheme="first")
     assert low_res.gauge_names == ("cell_1", "cell_2")
     assert all(s.location is None for s in low_res.stations)

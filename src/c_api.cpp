@@ -219,12 +219,14 @@ int venant_solve(const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                double* out_final_flux, size_t out_final_flux_capacity,
                 VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
                 double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap) {
     return venant_sweep_ensemble(1, case_view, options, out_samples, out_sample_capacity, out_final,
-                                 out_final_capacity, out_storage_samples, out_storage_sample_capacity,
+                                 out_final_capacity, out_final_flux, out_final_flux_capacity,
+                                 out_storage_samples, out_storage_sample_capacity,
                                  out_storage_final, out_storage_final_capacity, out_stats, err_buf, err_cap);
 }
 
@@ -311,6 +313,7 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                double* out_final_flux, size_t out_final_flux_capacity,
                 VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
                 double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
@@ -352,6 +355,8 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         copy_array(input.junctions, case_view->junctions, case_view->junction_count, "junctions");
         copy_array(input.boundaries, case_view->boundaries, case_view->boundary_count, "boundaries");
         copy_array(input.gauges, case_view->gauges, case_view->gauge_count, "gauges");
+        copy_array(input.gauge_positions, case_view->gauge_positions, case_view->gauge_position_count,
+                   "gauge_positions");
         copy_array(input.boundary_samples, case_view->boundary_samples,
                    case_view->boundary_sample_count, "boundary_samples");
         copy_array(input.sources, case_view->sources, case_view->source_count, "sources");
@@ -404,6 +409,12 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         if (!input.cells.empty() && out_final == nullptr) {
             throw std::invalid_argument("out_final must not be null when cell count > 0");
         }
+        if (out_final_flux_capacity != input.cells.size()) {
+            throw std::invalid_argument("out_final_flux_capacity does not match cell count");
+        }
+        if (!input.cells.empty() && out_final_flux == nullptr) {
+            throw std::invalid_argument("out_final_flux must not be null when cell count > 0");
+        }
         if (!input.storage_cells.empty() &&
             times.size() > std::numeric_limits<std::size_t>::max() / input.storage_cells.size()) {
             throw std::invalid_argument("storage sample buffer size overflow");
@@ -453,6 +464,7 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         }
 
         if (result.samples.size() != expected_samples || result.final.size() != out_final_capacity ||
+            result.final_flux.size() != out_final_flux_capacity ||
             result.storage_samples.size() != expected_storage_samples ||
             result.storage_final.size() != out_storage_final_capacity) {
             throw std::runtime_error("solver returned unexpected output array sizes");
@@ -462,6 +474,7 @@ static int dispatch_solve(void** retained, size_t members, const VenantCaseView*
         }
         if (!result.final.empty()) {
             std::memcpy(out_final, result.final.data(), result.final.size() * sizeof(VenantState));
+            std::memcpy(out_final_flux, result.final_flux.data(), result.final_flux.size() * sizeof(double));
         }
         if (expected_storage_samples > 0) {
             std::memcpy(out_storage_samples, result.storage_samples.data(),
@@ -528,12 +541,14 @@ int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                double* out_final_flux, size_t out_final_flux_capacity,
                 VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
                 double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
                 char* err_buf, size_t err_cap) {
     return dispatch_solve(nullptr, members, case_view, options, out_samples, out_sample_capacity,
-                          out_final, out_final_capacity, out_storage_samples, out_storage_sample_capacity,
+                          out_final, out_final_capacity, out_final_flux, out_final_flux_capacity,
+                          out_storage_samples, out_storage_sample_capacity,
                           out_storage_final, out_storage_final_capacity, out_stats, err_buf, err_cap);
 }
 
@@ -541,6 +556,7 @@ int venant_record(void** trajectory, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                double* out_final_flux, size_t out_final_flux_capacity,
                 VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
                 double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
@@ -551,7 +567,8 @@ int venant_record(void** trajectory, const VenantCaseView* case_view,
     }
     *trajectory = nullptr;
     return dispatch_solve(trajectory, 1, case_view, options, out_samples, out_sample_capacity,
-                          out_final, out_final_capacity, out_storage_samples, out_storage_sample_capacity,
+                          out_final, out_final_capacity, out_final_flux, out_final_flux_capacity,
+                          out_storage_samples, out_storage_sample_capacity,
                           out_storage_final, out_storage_final_capacity, out_stats, err_buf, err_cap);
 }
 

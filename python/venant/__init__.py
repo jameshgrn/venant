@@ -189,12 +189,23 @@ class _ReachInfo:
 
 @dataclass(frozen=True, slots=True)
 class _GaugeSpec:
+    """A gauge at a distance along a reach, read from the one or two cells whose centres bracket it.
+
+    Stage is linear between the bracketing cell centres (`weight` toward `right_cell`). Discharge is
+    the face mass flux linear between the faces of the bracketing cell that contains the gauge
+    (`right_cell` when `in_right`). Each raw gauge carries the gauge's position in its own cell, at the
+    nearer face when the gauge lies outside that cell.
+    """
+
     name: str
     reach: str
     distance_m: float
     left_cell: int
     right_cell: int | None
     weight: float
+    left_position: float
+    right_position: float
+    in_right: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +327,13 @@ def _shift_time_origin(
         boundary_samples["time"][first : first + count] -= origin
 
 
+def _cell_position(info: _ReachInfo, dx: np.ndarray, j: int, distance: float) -> float:
+    """Where a gauge at `distance` sits in local cell `j`: 0.5 at its centre, the nearer face outside it."""
+    if distance >= info.length:
+        return 1.0
+    return float(min(1.0, max(0.0, 0.5 + (distance - info.centers[j]) / dx[j])))
+
+
 def _lerp_gauge_series(
     values: np.ndarray,
     left_idx: np.ndarray,
@@ -425,6 +443,7 @@ def _interpolate_gauge_outputs(
     raw_stage: np.ndarray,
     raw_discharge: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Stage linear between each gauge's bracketing cell centres, discharge from the cell that holds the gauge."""
     stage = np.ascontiguousarray(raw_stage, dtype=np.float64)
     discharge = np.ascontiguousarray(raw_discharge, dtype=np.float64)
     if not gauges or not any(g.right_cell is not None for g in gauges):
@@ -443,10 +462,8 @@ def _interpolate_gauge_outputs(
             right_idx[i] = cursor + 1
             weights[i] = g.weight
             cursor += 2
-    return (
-        _lerp_gauge_series(stage, left_idx, right_idx, weights),
-        _lerp_gauge_series(discharge, left_idx, right_idx, weights),
-    )
+    flow_idx = np.where([g.in_right for g in gauges], right_idx, left_idx)
+    return _lerp_gauge_series(stage, left_idx, right_idx, weights), np.ascontiguousarray(discharge[:, flow_idx])
 
 
 class Network:
@@ -1933,6 +1950,8 @@ class Network:
             left = right
         else:
             left = right - 1 if (right > 0 and dist < centers[-1]) else right
+        dx = self._cells[self._reach_indices[reach]]["dx"]
+        left_position = _cell_position(info, dx, left, dist)
         if left == right:
             self._gauges.append(
                 _GaugeSpec(
@@ -1942,10 +1961,14 @@ class Network:
                     left_cell=info.first + left,
                     right_cell=None,
                     weight=0.0,
+                    left_position=left_position,
+                    right_position=left_position,
+                    in_right=False,
                 )
             )
         else:
             weight = float((dist - centers[left]) / (centers[right] - centers[left]))
+            right_position = _cell_position(info, dx, right, dist)
             self._gauges.append(
                 _GaugeSpec(
                     name=name,
@@ -1954,6 +1977,9 @@ class Network:
                     left_cell=info.first + left,
                     right_cell=info.first + right,
                     weight=weight,
+                    left_position=left_position,
+                    right_position=right_position,
+                    in_right=right_position > 0.0,
                 )
             )
         self._gauge_names.add(name)
@@ -1982,6 +2008,9 @@ class Network:
                         left_cell=info.first + j,
                         right_cell=None,
                         weight=0.0,
+                        left_position=0.5,
+                        right_position=0.5,
+                        in_right=False,
                     )
                 )
                 self._gauge_names.add(name)
@@ -2285,11 +2314,15 @@ class Network:
         )
 
         raw_gauges: list[int] = []
+        raw_positions: list[float] = []
         for g in self._gauges:
             raw_gauges.append(g.left_cell)
+            raw_positions.append(g.left_position)
             if g.right_cell is not None:
                 raw_gauges.append(g.right_cell)
+                raw_positions.append(g.right_position)
         gauges = np.asarray(raw_gauges, dtype=np.uint32)
+        gauge_positions = np.asarray(raw_positions, dtype=np.float64)
 
         source_rows = [
             (cell, 0, spec.base, spec.amplitude, spec.start, spec.duration, scale, spec.first_sample, spec.sample_count)
@@ -2448,6 +2481,7 @@ class Network:
             junctions=junctions,
             boundaries=boundaries,
             gauges=gauges,
+            gauge_positions=gauge_positions,
             boundary_samples=boundary_samples,
             sources=sources,
             structures=structures,

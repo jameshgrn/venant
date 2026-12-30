@@ -40,7 +40,8 @@ constexpr std::array stations{Station{0, .25}, Station{0, .50}, Station{0, .90},
 
 struct Event {
     Case input;
-    std::array<double, stations.size()> weights;
+    std::array<double, stations.size()> weights;  // Stage: linear between the bracketing centres.
+    std::array<bool, stations.size()> from_right; // Discharge: from the bracketing cell holding the station.
 };
 
 Options event_options() {
@@ -97,9 +98,13 @@ Event make_event(Index resolution) {
         const double index = station.fraction * resolution - 0.5;
         const auto left = static_cast<Index>(index);
         if (index < 0 || left + 1 >= resolution) throw std::runtime_error("station outside cell centers");
+        const double weight = index - left;
         input.gauges.push_back(station.reach * resolution + left);
+        input.gauge_positions.push_back(std::clamp(0.5 + weight, 0.0, 1.0));
         input.gauges.push_back(station.reach * resolution + left + 1);
-        event.weights[i] = index - left;
+        input.gauge_positions.push_back(std::clamp(weight - 0.5, 0.0, 1.0));
+        event.weights[i] = weight;
+        event.from_right[i] = weight > 0.5;
     }
     return event;
 }
@@ -115,7 +120,7 @@ std::vector<Sample> hydrographs(const Event& event, const Result& result) {
             const auto a = result.samples[frame + 2 * i];
             const auto b = result.samples[frame + 2 * i + 1];
             hydrographs.push_back({std::lerp(a.stage, b.stage, event.weights[i]),
-                                    std::lerp(a.discharge, b.discharge, event.weights[i])});
+                                    event.from_right[i] ? b.discharge : a.discharge});
         }
     }
     return hydrographs;

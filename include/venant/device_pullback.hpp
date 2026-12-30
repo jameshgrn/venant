@@ -32,10 +32,12 @@ enum : Index {
     group = 128
 };
 
+// seed: the sample whose gauge discharge cotangents enter this step's first-stage faces, which
+// are the fluxes of the state at that sample, or none.
 struct Launch {
     Index n, count, obs_count, step, slot, phase, second, compensated,
           section_table_count, struct_count, rtc_count,
-          storage_count, storage_link_count;
+          storage_count, storage_link_count, seed;
 };
 
 struct End {
@@ -45,6 +47,9 @@ struct End {
 };
 
 template<class T> struct Load { T value, slope, bar; };
+// One gauge cell's cotangents at a sample: its stage, and the discharge cotangents its gauges put
+// on its left and right face mass fluxes.
+template<class T> struct Observation { T stage, left, right; };
 template<class T> struct Tick { T time, dt; Index sample, adaptive; };
 template<class T> struct Change { T mass, momentum, lateral; };
 template<class T> struct Frame {
@@ -102,7 +107,7 @@ template<class T> struct Grid {
     VA_GLOBAL const End* ends;
     VA_GLOBAL Load<T>* loads;
     VA_GLOBAL const Tick<T>* ticks;
-    VA_GLOBAL const State<T>* obs;
+    VA_GLOBAL const Observation<T>* obs;
     VA_GLOBAL Event<T>* clock;
     VA_GLOBAL const BoundarySample<T>* rating_samples;
     VA_GLOBAL StructNode<T>* structs;
@@ -496,9 +501,24 @@ template<class T> VA_DEVICE VA_INLINE void transpose_update(const VA_THREAD Grid
     }
 }
 
+// The discharge cotangent the seeded sample's gauges put on face `side` of cell i (0 left, 1 right).
+template<class T> VA_DEVICE inline T face_seed(const VA_THREAD Grid<T>& w, Index i, Index side) {
+    if (w.p.phase || w.p.seed == none) return T(0);
+    const Index g = w.nodes[i].gauge;
+    if (g == none) return T(0);
+    const auto o = w.obs[w.p.seed*w.p.obs_count+g];
+    return side ? o.right : o.left;
+}
+
+// The cotangent of an interior face's mass flux, between cells l and r.
+template<class T> VA_DEVICE inline T face_mass_bar(const VA_THREAD Grid<T>& w, Index l, Index r) {
+    return w.nodes[r].flux[0]-w.nodes[l].flux[0]+face_seed(w,l,1)+face_seed(w,r,0);
+}
+
+// A port's mass flux runs along the reach at either end, so a gauge reads it without a sign.
 template<class T> VA_DEVICE inline T port_dot(const VA_THREAD Grid<T>& w, Port p, PortFlux<Dual<T>> f) {
     VA_GLOBAL const auto& n = w.nodes[p.cell];
-    return (p.end ? T(-1) : T(1))*(n.flux[0]*f.mass.d+n.flux[1]*f.momentum.d);
+    return (p.end ? T(-1) : T(1))*(n.flux[0]*f.mass.d+n.flux[1]*f.momentum.d) + face_seed(w,p.cell,p.end)*f.mass.d;
 }
 
 template<class T> VA_DEVICE inline T face_section_bar(const VA_THREAD Grid<T>& w, Index i, Index side, Index sec_k) {
@@ -512,7 +532,7 @@ template<class T> VA_DEVICE inline T face_section_bar(const VA_THREAD Grid<T>& w
         const auto flux = side ? muscl_flux(f, g, sec_i, sec_o) : muscl_flux(g, f, sec_o, sec_i);
         const auto l = side ? i : other;
         const auto r = side ? other : i;
-        return (w.nodes[r].flux[0] - w.nodes[l].flux[0]) * flux.mass.d +
+        return face_mass_bar(w, l, r) * flux.mass.d +
                w.nodes[r].flux[1] * flux.right_momentum.d - w.nodes[l].flux[1] * flux.left_momentum.d;
     }
     const Index id = other & ~port_bit;
@@ -563,7 +583,7 @@ template<class T> VA_DEVICE VA_INLINE void transpose_faces(const VA_THREAD Grid<
         const auto flux = side ? muscl_flux(f,g,sec_i,sec_o) : muscl_flux(g,f,sec_o,sec_i);
         const auto l = side ? i : other;
         const auto r = side ? other : i;
-        bar = (w.nodes[r].flux[0]-w.nodes[l].flux[0])*flux.mass.d +
+        bar = face_mass_bar(w,l,r)*flux.mass.d +
               w.nodes[r].flux[1]*flux.right_momentum.d - w.nodes[l].flux[1]*flux.left_momentum.d;
     } else {
         const Index id = other & ~port_bit;
@@ -1015,27 +1035,26 @@ template<class T> VA_DEVICE VA_INLINE void transpose_storage(const VA_THREAD Gri
     }
 }
 
+// Gauge stage cotangents at the sample the step ends at. Discharge enters through face_seed.
 template<class T> VA_DEVICE VA_INLINE void inject(const VA_THREAD Grid<T>& w, Index i) {
     if (i >= w.p.n) return;
     VA_GLOBAL auto& n = w.nodes[i];
     if (n.gauge == none) return;
-    const auto v = w.obs[w.ticks[w.p.step].sample*w.p.obs_count+n.gauge];
+    const T stage = w.obs[w.ticks[w.p.step].sample*w.p.obs_count+n.gauge].stage;
     const auto c = n.cell;
     const auto sec = w.section(i);
     const T h = depth(c,w.frame(i+w.p.n).u.area,sec);
     if (sec.active()) {
         const T b = detail::table_top_width(sec, h);
-        const T da = b > T(0) ? v.area / b : T(0);
+        const T da = b > T(0) ? stage / b : T(0);
         n.bar[0] += da;
-        n.bar[1] += v.discharge;
-        n.bar[2] += v.area;
+        n.bar[2] += stage;
         return;
     }
     const T over = detail::larger(T(0),h-c.storage_depth);
-    const T da = v.area/(c.width+2*(c.side_slope*h+c.storage_slope*over));
+    const T da = stage/(c.width+2*(c.side_slope*h+c.storage_slope*over));
     n.bar[0] += da;
-    n.bar[1] += v.discharge;
-    n.bar[2] += v.area;
+    n.bar[2] += stage;
     n.bar[3] -= h*da;
     n.bar[4] -= h*h*da;
     n.bar[6] += 2*c.storage_slope*over*da;

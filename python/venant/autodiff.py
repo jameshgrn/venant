@@ -71,6 +71,7 @@ def _snapshot_case(case: Case) -> Case:
         junctions=case.junctions.copy(),
         boundaries=case.boundaries.copy(),
         gauges=case.gauges.copy(),
+        gauge_positions=case.gauge_positions.copy(),
         boundary_samples=case.boundary_samples.copy(),
         sources=case.sources.copy(),
         structures=case.structures.copy(),

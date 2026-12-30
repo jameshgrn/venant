@@ -138,6 +138,7 @@ Case make_network(Index cell_count, std::uint64_t seed, double duration) {
     add_gauge(root.first + (root.last - root.first) / 2);
     add_gauge(root.last - (root.last - root.first) / 5);
     input.gauges.push_back(root.last);
+    input.gauge_positions.assign(input.gauges.size(), 0.5);
     return input;
 }
 
@@ -181,6 +182,7 @@ Case make_split_rejoin(Index cell_count, std::uint64_t seed, double duration) {
                                 endpoint(last + 1, left_end)}});
     venant::set_cfl_lengths(input);
     input.gauges.insert(input.gauges.end() - 1, {first + branch_cells / 2, bypass_first + branch_cells / 2});
+    input.gauge_positions.assign(input.gauges.size(), 0.5);
     return input;
 }
 

@@ -395,6 +395,14 @@ void validate(const Case& input, const Options& options) {
             throw std::invalid_argument("gauge references an invalid cell");
         }
     }
+    if (input.gauge_positions.size() != input.gauges.size()) {
+        throw std::invalid_argument("each gauge needs a position in its cell");
+    }
+    for (double position : input.gauge_positions) {
+        if (!(position >= 0.0 && position <= 1.0)) {
+            throw std::invalid_argument("gauge position must lie in [0, 1], from the cell's left face to its right");
+        }
+    }
     if (input.sources.size() >= port_bit) {
         throw std::invalid_argument("too many lateral sources");
     }

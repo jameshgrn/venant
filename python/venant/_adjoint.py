@@ -84,6 +84,7 @@ def _cotangent(x: Any, shape: tuple[int, ...], label: str) -> np.ndarray | None:
 
 
 def _transpose(gauges: tuple[_GaugeSpec, ...], a: np.ndarray | None, count: int) -> np.ndarray | None:
+    """Stage cotangents of gauges onto their raw columns: linear between the bracketing cells."""
     if a is None or a.shape[1] == count:
         return a
     out = np.empty((a.shape[0], count))
@@ -96,6 +97,18 @@ def _transpose(gauges: tuple[_GaugeSpec, ...], a: np.ndarray | None, count: int)
             out[:, cursor] = (1 - g.weight) * a[:, i]
             out[:, cursor + 1] = g.weight * a[:, i]
             cursor += 2
+    return out
+
+
+def _transpose_discharge(gauges: tuple[_GaugeSpec, ...], a: np.ndarray | None, count: int) -> np.ndarray | None:
+    """Discharge cotangents of gauges onto their raw columns: all of it on the cell that holds the gauge."""
+    if a is None or a.shape[1] == count:
+        return a
+    out = np.zeros((a.shape[0], count))
+    cursor = 0
+    for i, g in enumerate(gauges):
+        out[:, cursor + (1 if g.in_right else 0)] = a[:, i]
+        cursor += 1 if g.right_cell is None else 2
     return out
 
 
@@ -154,7 +167,7 @@ class _Recording:
         q = _cotangent(cq, self.gauge_shape, "cotangent_discharge")
         if self.gauges:
             s = _transpose(self.gauges, s, self.raw_count)
-            q = _transpose(self.gauges, q, self.raw_count)
+            q = _transpose_discharge(self.gauges, q, self.raw_count)
         a = _cotangent(ca, self.initial_area.shape, "cotangent_final_area")
         z = _cotangent(cf, self.initial_area.shape, "cotangent_final_discharge")
         st_s = _cotangent(css, self.storage_shape, "cotangent_storage_stage")
@@ -496,10 +509,10 @@ def ensemble_vjp(
             ends = np.asarray(cells[1:], dtype=np.uint32)
             _check_status(lib.venant_partition_trace(recording.handle, _data_ptr(ends), len(ends), err, len(err)), err)
 
-            def stack(xs: Sequence[np.ndarray | None], gauge: bool) -> np.ndarray | None:
+            def stack(xs: Sequence[np.ndarray | None], transpose: Any = None) -> np.ndarray | None:
                 if all(x is None for x in xs):
                     return None
-                if not gauge:
+                if transpose is None:
                     return np.concatenate(
                         [x if x is not None else np.zeros(len(c.initial)) for x, c in zip(xs, s_cases)]
                     )
@@ -508,10 +521,10 @@ def ensemble_vjp(
                     axis=1,
                 )
                 specs = tuple(g for net in s_nets for g in net._gauges)
-                return _transpose(specs, data, gauges[-1])
+                return transpose(specs, data, gauges[-1])
 
             v = recording.backward(
-                stack(s_stages, True), stack(s_flows, True), stack(s_areas, False), stack(s_finals, False)
+                stack(s_stages, _transpose), stack(s_flows, _transpose_discharge), stack(s_areas), stack(s_finals)
             )
         finally:
             recording.close()
@@ -534,6 +547,7 @@ def ensemble_vjp(
                 raw.discharge[:, gg],
                 raw.final_area[cc],
                 raw.final_discharge[cc],
+                raw.final_flux[cc],
                 raw.storage_stage[:, scs] if len(c.storage_cells) else None,
                 raw.storage_volume[:, scs] if len(c.storage_cells) else None,
                 raw.storage_final_volume[scs] if len(c.storage_cells) else None,

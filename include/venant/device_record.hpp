@@ -54,7 +54,10 @@ template<class T> struct Record {
     std::vector<Event<T>> events;
     std::vector<Tick<T>> ticks;
     std::vector<Load<T>> loads;
-    std::vector<State<T>> obs;
+    std::vector<Observation<T>> obs;
+    // Gauge discharge cotangents enter the first-stage faces of the steps that start at samples.
+    // No step follows the last sample, so a tick of zero length at the end time is appended for it.
+    bool seeded = false;
     std::vector<Frame<T>> initial;
     std::vector<BoundarySample<T>> rating_samples;
     std::vector<StructNode<T>> structs;
@@ -74,7 +77,7 @@ template<class T> struct Record {
           storage_nodes(tr.input.storage_cells.size()), storage_links(tr.input.storage_links.size()),
           storage_initial(tr.storage_checkpoints.empty() ? 0 : tr.input.storage_cells.size()) {
         const Case& c = tr.input;
-        if (nodes.size() > none/(Trajectory::window+1) || ticks.size() >= none)
+        if (nodes.size() > none/(Trajectory::window+2) || ticks.size() >= none)
             throw std::invalid_argument("adjoint grid exceeds device index range");
         p.n = Index(nodes.size());
         p.second = tr.scheme == Scheme::second_order;
@@ -111,16 +114,26 @@ template<class T> struct Record {
             n.bar[1] = T(gradient.initial[i].discharge);
         }
         for (auto i : c.gauges) if (nodes[i].gauge == none) nodes[i].gauge = p.obs_count++;
-        const auto frames = sample_times(tr.options).size();
+        const auto times = sample_times(tr.options);
+        const auto frames = times.size();
         if (p.obs_count && frames > none/p.obs_count) throw std::invalid_argument("too many adjoint observations");
         obs.resize(frames*p.obs_count);
         for (std::size_t i=0; i<c.gauges.size(); ++i) {
-            for (std::size_t t=1; t<frames; ++t) {
+            const double position = c.gauge_positions[i];
+            for (std::size_t t=0; t<frames; ++t) {
                 auto& y = obs[t*p.obs_count+nodes[c.gauges[i]].gauge];
-                if (stage) y.area += T(stage[t*c.gauges.size()+i]);
-                if (discharge) y.discharge += T(discharge[t*c.gauges.size()+i]);
+                // The host pulls back the stage of the first sample.
+                if (stage && t) y.stage += T(stage[t*c.gauges.size()+i]);
+                if (discharge) {
+                    const double bar = discharge[t*c.gauges.size()+i];
+                    y.left += T((1-position)*bar);
+                    y.right += T(position*bar);
+                }
             }
         }
+        seeded = discharge && p.obs_count;
+        p.seed = none;
+        if (seeded) ticks.push_back({});
         for (std::size_t i=0; i<c.boundary_samples.size(); ++i) {
             rating_samples[i] = {T(c.boundary_samples[i].time), T(c.boundary_samples[i].value)};
         }
@@ -239,8 +252,10 @@ template<class T> struct Record {
         if (p.count && ticks.size() > none/2/p.count) throw std::invalid_argument("too many adjoint loads");
         loads.resize(2*ticks.size()*p.count);
         for (std::size_t i=0; i<ticks.size(); ++i) {
-            const auto& step = tr.steps[i];
-            ticks[i] = {T(step.time),T(step.dt),Index(step.sample),Index(!step.sample && T(step.dt)<T(tr.options.max_step))};
+            const bool tail = i == tr.steps.size();
+            const auto step = tail ? Step{times.back(), 0.0, 0} : tr.steps[i];
+            ticks[i] = {T(step.time),T(step.dt),Index(step.sample),
+                        Index(!tail && !step.sample && T(step.dt)<T(tr.options.max_step))};
             for (Index phase=0; phase<=p.second; ++phase) {
                 const T t = T(step.time)+phase*T(step.dt);
                 const auto base = (2*i+phase)*p.count;
@@ -274,9 +289,10 @@ template<class T> struct Record {
 
     template<class Begin, class Run, class Finish>
     void execute(Begin begin, Run run, Finish finish) {
+        const auto steps = trace.steps.size();
         const auto resident = trace.snapshots.size();
         const auto total_blocks = resident + trace.checkpoints.size();
-        const auto expected_blocks = (ticks.size() + Trajectory::window - 1) / Trajectory::window;
+        const auto expected_blocks = (steps + Trajectory::window - 1) / Trajectory::window;
         if (total_blocks != expected_blocks ||
             (p.compensated && trace.errors.size() != trace.checkpoints.size()) ||
             (p.storage_count && trace.storage_checkpoints.size() != total_blocks)) {
@@ -284,7 +300,9 @@ template<class T> struct Record {
         }
         for (auto block=total_blocks; block-- > 0;) {
             const auto first = block*Trajectory::window;
-            const auto length = std::min<std::size_t>(Trajectory::window,ticks.size()-first);
+            // The last block also replays the zero-length tick, in the frame after a full window.
+            const auto length = std::min<std::size_t>(Trajectory::window,steps-first) +
+                                (block+1 == total_blocks ? ticks.size()-steps : 0);
             if (block >= resident) {
                 const auto page = block-resident;
                 for (Index i=0; i<p.n; ++i) {
@@ -311,6 +329,9 @@ template<class T> struct Record {
             for (Index k=Index(length); k-- > 0;) {
                 p.step=Index(first+k);
                 p.slot=k;
+                // The first step starts at sample 0, and a step after one that ends at a sample
+                // starts at it.
+                p.seed = !seeded ? none : (p.step == 0 ? 0 : (ticks[p.step-1].sample ? ticks[p.step-1].sample : none));
                 if (ticks[p.step].sample && p.obs_count) run(Pass::observation,p.n);
                 if (ticks[p.step].sample && p.storage_count) run(Pass::storage_obs,1);
                 for (Index j=0; j<=p.second; ++j) {
@@ -355,7 +376,7 @@ template<class T> struct Record {
         for (std::size_t i=0; i<ticks.size(); ++i) {
             for (Index phase=0; phase<=p.second; ++phase) {
                 const auto base = (2*i+phase)*p.count;
-                const T t = T(trace.steps[i].time)+phase*ticks[i].dt;
+                const T t = ticks[i].time+phase*ticks[i].dt;
                 for (std::size_t j=0; j<c.boundaries.size(); ++j) {
                     const auto& b = c.boundaries[j];
                     if (b.kind == rating_boundary) {
