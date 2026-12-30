@@ -381,11 +381,14 @@ def test_discordant_junction_series_and_interpolated_gauges() -> None:
     net.add_wall("b", "left")
     net.add_pulse_boundary("c", "right", "stage", base=2.5)
 
-    # Cell 9 center = 380.0 m, cell 10 center = 420.0 m; 400.0 m is their exact midpoint.
+    # Cell 9 center = 380.0 m, cell 10 center = 420.0 m; 400.0 m is their exact midpoint and the
+    # face between them. 360.0 m and 440.0 m are the faces on the far sides of cells 9 and 10.
     net.add_gauge("a_c9", "a", 380.0)
     net.add_gauge("a_mid", "a", 400.0)
     net.add_gauge("a_c10", "a", 420.0)
     net.add_reach_gauges("b", distances_m=[0.0, 450.0, 900.0], prefix="b_")
+    net.add_gauge("a_f9", "a", 360.0)
+    net.add_gauge("a_f11", "a", 440.0)
 
     case = net.to_case()
     assert case.cells["cfl_dx"][23] == 25.0
@@ -398,16 +401,18 @@ def test_discordant_junction_series_and_interpolated_gauges() -> None:
         backend="cpu",
         scheme="second",
     )
-    assert result.gauge_names == ("a_c9", "a_mid", "a_c10", "b_0", "b_1", "b_2")
-    assert result.stage.shape == (len(result.times), 6)
-    assert result.discharge.shape == (len(result.times), 6)
+    assert result.gauge_names == ("a_c9", "a_mid", "a_c10", "b_0", "b_1", "b_2", "a_f9", "a_f11")
+    assert result.stage.shape == (len(result.times), 8)
+    assert result.discharge.shape == (len(result.times), 8)
     assert result.gross_boundary_volume > 0.0
     assert result.volume_residual < 1e-12
 
+    # Stage is linear between cell centres. Discharge is the face mass flux, linear between the
+    # faces of the cell that holds the gauge, so a centre reads the mean of its cell's faces.
     np.testing.assert_allclose(result.stage[:, 1], 0.5 * (result.stage[:, 0] + result.stage[:, 2]), atol=1e-12)
-    np.testing.assert_allclose(
-        result.discharge[:, 1], 0.5 * (result.discharge[:, 0] + result.discharge[:, 2]), atol=1e-12
-    )
+    q = result.discharge
+    np.testing.assert_allclose(q[:, 0], 0.5 * (q[:, 6] + q[:, 1]), atol=1e-12)
+    np.testing.assert_allclose(q[:, 2], 0.5 * (q[:, 1] + q[:, 7]), atol=1e-12)
 
 
 def test_network_validation_errors() -> None:

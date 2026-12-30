@@ -234,12 +234,12 @@ void run_tiles(std::size_t count, Function function) {
 
 bool is_port(Index link) { return (link & port_bit) != 0; }
 
+// The discharge half of each sample is written later, from the face fluxes of the same state.
 template<class T, class SecFn>
-void sample(const Case& input, const std::vector<Cell<T>>& cells,
-            const std::vector<State<T>>& state, Result& output, SecFn sec) {
+void sample_stage(const Case& input, const std::vector<Cell<T>>& cells,
+                  const std::vector<State<T>>& state, Result& output, SecFn sec) {
     for (const Index i : input.gauges) {
-        output.samples.push_back({cells[i].bed + depth(cells[i], state[i].area, sec(i)),
-                                  state[i].discharge});
+        output.samples.push_back({cells[i].bed + depth(cells[i], state[i].area, sec(i)), 0.0});
     }
 }
 
@@ -383,7 +383,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     }
     output.samples.reserve(times.size() * input.gauges.size());
     output.storage_samples.reserve(times.size() * storage_count);
-    sample(input, cells, current, output, sec);
+    sample_stage(input, cells, current, output, sec);
 
     const auto sample_storage = [&]() {
         if (!has_storage) return;
@@ -558,7 +558,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     };
 
     const auto compute_muscl_fluxes = [&](const std::vector<State<T>>& state_in,
-                                            T forcing_time, double forcing_time_d, T state_dt) {
+                                            T forcing_time, double forcing_time_d) {
         std::fill(invalid_ports.begin(), invalid_ports.end(), 0);
         run_tiles(tiles, [&](std::size_t tile) {
             const auto begin = tile * count / tiles;
@@ -648,7 +648,106 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         [](unsigned char v) { return v != 0; })) {
             throw_flux_failure(state_in, forcing_time_d);
         }
-        accumulate_volumes(0.5 * state_dt);
+    };
+
+    // First order: the face and endpoint fluxes of a state, and each tile's CFL rate.
+    const auto compute_first_order_fluxes = [&](const std::vector<State<T>>& state_in, double forcing_time) {
+        run_tiles(tiles, [&](std::size_t tile) {
+            const auto begin = tile * count / tiles;
+            const auto end = (tile + 1) * count / tiles;
+            T max_rate = 0;
+            Index cached_index = port_bit;
+            detail::Water<T> cached_water{};
+            for (auto i = begin; i < end; ++i) {
+                const auto& cell = cells[i];
+                const auto si = sec(i);
+                const auto water = i == cached_index ? cached_water : detail::water(cell, state_in[i], si);
+                max_rate = std::max(max_rate, detail::rate(cell, water, si));
+                const Index right = input.links[i].right;
+                if (!is_port(right)) {
+                    const auto& neighbor = cells[right];
+                    const auto sr = sec(right);
+                    cached_water = detail::water(neighbor, state_in[right], sr);
+                    faces[i] = detail::reconstructed_flux(cell, water, neighbor, cached_water, si, sr);
+                }
+                cached_index = right;
+            }
+            max_rates[tile] = max_rate;
+
+            const auto boundary_count = boundaries.size();
+            for (auto i = tile * boundary_count / tiles;
+                 i < (tile + 1) * boundary_count / tiles; ++i) {
+                const auto boundary = boundaries[i];
+                const auto port = input.ports[boundary.port];
+                const auto flux = boundary_flux(cells[port.cell], state_in[port.cell],
+                    port, boundary, static_cast<T>(forcing_time), boundary_samples.data(), sec(port.cell));
+                if (!is_finite_flux(flux)) {
+                    invalid_ports[tile] = 1;
+                }
+                ports[boundary.port] = flux;
+            }
+
+            const auto junction_count = input.junctions.size();
+            for (auto i = tile * junction_count / tiles;
+                 i < (tile + 1) * junction_count / tiles; ++i) {
+                const auto junction = input.junctions[i];
+                const auto first = input.ports[junction.ports[0]];
+                const auto second = input.ports[junction.ports[1]];
+                const auto third = input.ports[junction.ports[2]];
+                const auto flux = junction_flux(cells[first.cell], state_in[first.cell], first,
+                                                cells[second.cell], state_in[second.cell], second,
+                                                cells[third.cell], state_in[third.cell], third,
+                                                sec(first.cell), sec(second.cell), sec(third.cell));
+                if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second) ||
+                    !is_finite_flux(flux.third)) {
+                    invalid_ports[tile] = 1;
+                }
+                ports[junction.ports[0]] = flux.first;
+                ports[junction.ports[1]] = flux.second;
+                ports[junction.ports[2]] = flux.third;
+            }
+
+            const auto structure_count = structures.size();
+            for (auto i = tile * structure_count / tiles;
+                 i < (tile + 1) * structure_count / tiles; ++i) {
+                const auto st = structures[i];
+                if (st.group_count == 0) continue;
+                const auto first = input.ports[st.ports[0]];
+                const auto second = input.ports[st.ports[1]];
+                const auto flux = structure_group_flux(
+                    cells[first.cell], state_in[first.cell], first,
+                    cells[second.cell], state_in[second.cell], second,
+                    structures.data(), static_cast<Index>(i), static_cast<T>(forcing_time),
+                    cells.data(), state_in.data(), samples_ptr,
+                    cell_sections_ptr, section_tables_ptr, section_bins_ptr, sec_table_count,
+                    sec(first.cell), sec(second.cell));
+                if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
+                    invalid_ports[tile] = 1;
+                }
+                ports[st.ports[0]] = flux.first;
+                ports[st.ports[1]] = flux.second;
+            }
+        });
+
+        if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
+                        [](unsigned char v) { return v != 0; })) {
+            throw_flux_failure(state_in, forcing_time);
+        }
+    };
+
+    // A sample's discharge is the face mass flux at each gauge's position in its cell, evaluated
+    // from the sampled state. The step that starts at a sample computes exactly those fluxes
+    // first, so the sample waits for it; the last sample waits for a pass after the last step.
+    const std::size_t no_frame = times.size();
+    std::size_t pending_frame = 0;
+    const auto sample_discharge = [&]() {
+        const auto gauge_count = input.gauges.size();
+        for (std::size_t k = 0; k < gauge_count; ++k) {
+            const auto [left, right] = cell_fluxes(input.gauges[k]);
+            output.samples[pending_frame * gauge_count + k].discharge = static_cast<double>(
+                gauge_discharge(left.mass, right.mass, static_cast<T>(input.gauge_positions[k])));
+        }
+        pending_frame = no_frame;
     };
 
     if (second_order) {
@@ -674,7 +773,11 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 const T state_dt = static_cast<T>(dt);
 
                 compute_reconstructions(current);
-                compute_muscl_fluxes(current, static_cast<T>(time), time, state_dt);
+                compute_muscl_fluxes(current, static_cast<T>(time), time);
+                accumulate_volumes(0.5 * state_dt);
+                if (pending_frame != no_frame) {
+                    sample_discharge();
+                }
                 if (has_storage) {
                     eval_storage_links(current, s_vol, static_cast<T>(time), state_dt, s_q0);
                 }
@@ -741,7 +844,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 }
 
                 compute_reconstructions(stage);
-                compute_muscl_fluxes(stage, static_cast<T>(time + dt), time + dt, state_dt);
+                compute_muscl_fluxes(stage, static_cast<T>(time + dt), time + dt);
+                accumulate_volumes(0.5 * state_dt);
                 if (has_storage) {
                     eval_storage_links(stage, s_mid, static_cast<T>(time + dt), state_dt, s_q1);
                 }
@@ -826,86 +930,9 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     }
                 }
             } else {
-                run_tiles(tiles, [&](std::size_t tile) {
-                    const auto begin = tile * count / tiles;
-                    const auto end = (tile + 1) * count / tiles;
-                    T max_rate = 0;
-                    Index cached_index = port_bit;
-                    detail::Water<T> cached_water{};
-                    for (auto i = begin; i < end; ++i) {
-                        const auto& cell = cells[i];
-                        const auto si = sec(i);
-                        const auto water = i == cached_index ? cached_water : detail::water(cell, current[i], si);
-                        max_rate = std::max(max_rate, detail::rate(cell, water, si));
-                        const Index right = input.links[i].right;
-                        if (!is_port(right)) {
-                            const auto& neighbor = cells[right];
-                            const auto sr = sec(right);
-                            cached_water = detail::water(neighbor, current[right], sr);
-                            faces[i] = detail::reconstructed_flux(cell, water, neighbor, cached_water, si, sr);
-                        }
-                        cached_index = right;
-                    }
-                    max_rates[tile] = max_rate;
-
-                    const auto boundary_count = boundaries.size();
-                    for (auto i = tile * boundary_count / tiles;
-                         i < (tile + 1) * boundary_count / tiles; ++i) {
-                        const auto boundary = boundaries[i];
-                        const auto port = input.ports[boundary.port];
-                        const auto flux = boundary_flux(cells[port.cell], current[port.cell],
-                            port, boundary, static_cast<T>(time), boundary_samples.data(), sec(port.cell));
-                        if (!is_finite_flux(flux)) {
-                            invalid_ports[tile] = 1;
-                        }
-                        ports[boundary.port] = flux;
-                    }
-
-                    const auto junction_count = input.junctions.size();
-                    for (auto i = tile * junction_count / tiles;
-                         i < (tile + 1) * junction_count / tiles; ++i) {
-                        const auto junction = input.junctions[i];
-                        const auto first = input.ports[junction.ports[0]];
-                        const auto second = input.ports[junction.ports[1]];
-                        const auto third = input.ports[junction.ports[2]];
-                        const auto flux = junction_flux(cells[first.cell], current[first.cell], first,
-                                                        cells[second.cell], current[second.cell], second,
-                                                        cells[third.cell], current[third.cell], third,
-                                                        sec(first.cell), sec(second.cell), sec(third.cell));
-                        if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second) ||
-                            !is_finite_flux(flux.third)) {
-                            invalid_ports[tile] = 1;
-                        }
-                        ports[junction.ports[0]] = flux.first;
-                        ports[junction.ports[1]] = flux.second;
-                        ports[junction.ports[2]] = flux.third;
-                    }
-
-                    const auto structure_count = structures.size();
-                    for (auto i = tile * structure_count / tiles;
-                         i < (tile + 1) * structure_count / tiles; ++i) {
-                        const auto st = structures[i];
-                        if (st.group_count == 0) continue;
-                        const auto first = input.ports[st.ports[0]];
-                        const auto second = input.ports[st.ports[1]];
-                        const auto flux = structure_group_flux(
-                            cells[first.cell], current[first.cell], first,
-                            cells[second.cell], current[second.cell], second,
-                            structures.data(), static_cast<Index>(i), static_cast<T>(time),
-                            cells.data(), current.data(), samples_ptr,
-                            cell_sections_ptr, section_tables_ptr, section_bins_ptr, sec_table_count,
-                            sec(first.cell), sec(second.cell));
-                        if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second)) {
-                            invalid_ports[tile] = 1;
-                        }
-                        ports[st.ports[0]] = flux.first;
-                        ports[st.ports[1]] = flux.second;
-                    }
-                });
-
-                if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
-                                [](unsigned char v) { return v != 0; })) {
-                    throw_flux_failure(current, time);
+                compute_first_order_fluxes(current, time);
+                if (pending_frame != no_frame) {
+                    sample_discharge();
                 }
 
                 dt = choose_dt(time, target);
@@ -995,8 +1022,23 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 s_vol.swap(s_next);
             }
         }
-        sample(input, cells, current, output, sec);
+        sample_stage(input, cells, current, output, sec);
+        pending_frame = frame;
         sample_storage();
+    }
+
+    // The fluxes of the final state: the last sample's discharge and each cell's face-mean flux.
+    if (second_order) {
+        compute_reconstructions(current);
+        compute_muscl_fluxes(current, static_cast<T>(time), time);
+    } else {
+        compute_first_order_fluxes(current, time);
+    }
+    sample_discharge();
+    output.final_flux.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto [left, right] = cell_fluxes(i);
+        output.final_flux.push_back(static_cast<double>(gauge_discharge(left.mass, right.mass, T(0.5))));
     }
 
     for (std::size_t tile = 0; tile < tiles; ++tile) {
@@ -1288,6 +1330,7 @@ Case slice_member_case(const Case& input, std::size_t members, std::size_t membe
     shard.junctions = slice(input.junctions, j_per);
     shard.boundaries = slice(input.boundaries, b_per);
     shard.gauges = slice(input.gauges, g_per);
+    shard.gauge_positions = slice(input.gauge_positions, g_per);
     shard.boundary_samples = slice(input.boundary_samples, s_per);
     shard.sources = slice(input.sources, src_per);
     shard.structures = slice(input.structures, st_per);
@@ -1412,12 +1455,15 @@ Result solve_cpu_ensemble(const Case& input, const Options& options, Scheme sche
         combined.device += " (MUSCL SSPRK2)";
     }
     combined.final.reserve(input.cells.size());
+    combined.final_flux.reserve(input.cells.size());
     combined.storage_final.reserve(input.storage_cells.size());
     for (std::size_t m = 0; m < members; ++m) {
         combined.steps = std::max(combined.steps, results[m].steps);
         combined.boundary_volume += results[m].boundary_volume;
         combined.gross_boundary_volume += results[m].gross_boundary_volume;
         combined.final.insert(combined.final.end(), results[m].final.begin(), results[m].final.end());
+        combined.final_flux.insert(combined.final_flux.end(), results[m].final_flux.begin(),
+                                   results[m].final_flux.end());
         combined.storage_final.insert(combined.storage_final.end(),
                                       results[m].storage_final.begin(),
                                       results[m].storage_final.end());

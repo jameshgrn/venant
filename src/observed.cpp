@@ -50,7 +50,8 @@ struct Reach {
 
 struct Gauge {
     std::string name;
-    double weight;
+    double weight;   // Stage: linear between the two bracketing cell centres.
+    bool from_right; // Discharge: read in whichever bracketing cell contains the gauge.
 };
 
 struct ObservedCase {
@@ -166,9 +167,16 @@ ObservedCase load_case(const Path& file) {
         const auto right = std::min(static_cast<std::size_t>(upper - centers.begin()), centers.size() - 1);
         const auto left = right > 0 && distance < centers.back() ? right - 1 : right;
         const double weight = left == right ? 0 : (distance - centers[left]) / (centers[right] - centers[left]);
+        // The gauge's position in cell j: 0.5 at its centre, at the nearer face when outside it.
+        const auto position = [&](std::size_t j) {
+            const double dx = input.cells[reach.first + j].dx;
+            return distance >= reach.length ? 1.0 : std::clamp(0.5 + (distance - centers[j]) / dx, 0.0, 1.0);
+        };
         input.gauges.push_back(reach.first + static_cast<Index>(left));
+        input.gauge_positions.push_back(position(left));
         input.gauges.push_back(reach.first + static_cast<Index>(right));
-        model.gauges.push_back({name, weight});
+        input.gauge_positions.push_back(position(right));
+        model.gauges.push_back({name, weight, left != right && position(right) > 0});
     }
     read.finish();
     validate(input, model.options);
@@ -215,7 +223,7 @@ void simulate(const ObservedCase& model, const Path& shader, const Path& output,
             const auto a = result.samples[i];
             const auto b = result.samples[i + 1];
             file << times[t] << ',' << gauge.name << ',' << std::lerp(a.stage, b.stage, gauge.weight)
-                 << ',' << std::lerp(a.discharge, b.discharge, gauge.weight) << '\n';
+                 << ',' << (gauge.from_right ? b.discharge : a.discharge) << '\n';
         }
     }
     file.close();

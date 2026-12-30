@@ -229,8 +229,8 @@ struct StepWork {
         }
     }
 
-    void advance_stage(T time, T dt, bool correct) {
-        const auto& u = correct ? stage : start;
+    // The face and endpoint fluxes of state u at the given time.
+    void fluxes(const std::vector<State<T>>& u, T time) {
         if (second) {
             for (std::size_t i = 0; i < u.size(); ++i) {
                 primitives[i] = detail::water(cells[i], u[i], sec(i));
@@ -301,6 +301,11 @@ struct StepWork {
             ports[i] = {f.first.mass, f.first.momentum + a.correction};
             ports[k] = {f.second.mass, f.second.momentum + b.correction};
         }
+    }
+
+    void advance_stage(T time, T dt, bool correct) {
+        const auto& u = correct ? stage : start;
+        fluxes(u, time);
         if (!sources.empty()) {
             std::fill(lateral.begin(), lateral.end(), T(0));
             for (auto source : sources)
@@ -403,6 +408,22 @@ struct StepWork {
         advance_stage(t,dt,false);
         if (second) advance_stage(t+dt,dt,true);
     }
+    // Seed one sample's gauge discharge cotangents on the face mass fluxes the gauges read, which
+    // fluxes() last computed from the sampled state.
+    void seed_gauges(const double* discharge, std::size_t frame) const {
+        const auto count = c.gauges.size();
+        for (std::size_t k = 0; k < count; ++k) {
+            const double bar = discharge[frame * count + k];
+            if (bar == 0.) continue;
+            const auto i = c.gauges[k];
+            const auto [l, r] = c.links[i];
+            const T left = l & port_bit ? ports[l & ~port_bit].mass : faces[l].mass;
+            const T right = r & port_bit ? ports[r & ~port_bit].mass : faces[i].mass;
+            const double position = c.gauge_positions[k];
+            left.seed((1 - position) * bar);
+            right.seed(position * bar);
+        }
+    }
 };
 
 Section<double> case_section(const Case& c, std::size_t i) {
@@ -416,13 +437,14 @@ Section<double> case_section(const Case& c, std::size_t i) {
         c.cell_sections[i]);
 }
 
+// Gauge stage cotangents of one sample. Discharge cotangents enter through the face fluxes.
 void inject(const Case& c, const std::vector<State<double>>& u, Adjoint& g, std::size_t frame,
-            const double* stage, const double* discharge) {
+            const double* stage) {
+    if (!stage) return;
     for (std::size_t k = 0; k < c.gauges.size(); ++k) {
         const auto i = c.gauges[k];
         const auto j = frame * c.gauges.size() + k;
-        if (discharge) g.initial[i].discharge += discharge[j];
-        if (!stage || stage[j] == 0.) continue;
+        if (stage[j] == 0.) continue;
         const auto& cell = c.cells[i];
         const auto s = case_section(c, i);
         if (s.active()) {
@@ -552,7 +574,7 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
             throw std::runtime_error("CUDA adjoint backend is unavailable in this build");
 #endif
         }
-        inject(c, c.initial, g, 0, stage, discharge);
+        inject(c, c.initial, g, 0, stage);
         inject_storage(c, init_s_vol, g, 0, storage_stage, storage_volume);
         return g;
     }
@@ -570,6 +592,7 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
     std::vector<std::vector<State<double>>> window(Trajectory::window + 1);
     std::vector<std::vector<double>> storage_window(s_count ? Trajectory::window + 1 : 0);
     double time_bar = 0.;
+    const auto frames = sample_times(opts).size();
     for (auto block = trace.checkpoints.size(); block-- > 0;) {
         const auto start = block * Trajectory::window;
         const auto length = std::min<std::size_t>(Trajectory::window, trace.steps.size() - start);
@@ -583,10 +606,33 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
             window[k+1] = replay.finish;
             if (s_count > 0) storage_window[k+1] = replay.s_finish;
         }
+        if (discharge && block + 1 == trace.checkpoints.size()) {
+            // No step follows the last sample: pull its discharge back through the fluxes of the
+            // final state, into the final-state cotangent and the parameters.
+            tape.nodes.clear();
+            tape.push({});
+            work.parameters();
+            const auto& u = window[length];
+            for (std::size_t i = 0; i < n; ++i) {
+                work.start[i] = {Var::input(u[i].area), Var::input(u[i].discharge)};
+            }
+            for (std::size_t s = 0; s < s_count; ++s) work.s_start[s] = Var(storage_window[length][s]);
+            work.fluxes(work.start, Var(sample_times(opts).back()));
+            work.seed_gauges(discharge, frames - 1);
+            tape.reverse();
+            const auto end_state = g.initial;
+            const auto end_storage = g.storage_initial;
+            accumulate(work, g);
+            for (std::size_t i = 0; i < n; ++i) {
+                g.initial[i].area += end_state[i].area;
+                g.initial[i].discharge += end_state[i].discharge;
+            }
+            g.storage_initial = end_storage;
+        }
         for (auto k = length; k-- > 0;) {
             const auto& step = trace.steps[start+k];
             if (step.sample) {
-                inject(c,window[k+1],g,step.sample,stage,discharge);
+                inject(c,window[k+1],g,step.sample,stage);
                 if (s_count > 0) {
                     inject_storage(c,storage_window[k+1],g,step.sample,storage_stage,storage_volume);
                 }
@@ -610,7 +656,13 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
             if (step.sample) dt = ad::op(step.dt,t,-1);
             else if (fastest > 0 && step.dt < opts.max_step)
                 dt = Var(cfl) / cfl_rate(work.cells[index], work.start[index], work.sec(index));
-            work.step(t,dt);
+            work.advance_stage(t,dt,false);
+            // A step that starts at a sample computes that sample's gauge fluxes first.
+            const auto index_in_run = start + k;
+            if (discharge && (index_in_run == 0 || trace.steps[index_in_run-1].sample)) {
+                work.seed_gauges(discharge, index_in_run == 0 ? 0 : trace.steps[index_in_run-1].sample);
+            }
+            if (work.second) work.advance_stage(t+dt,dt,true);
             for (std::size_t i = 0; i < n; ++i) {
                 work.finish[i].area.seed(g.initial[i].area);
                 work.finish[i].discharge.seed(g.initial[i].discharge);
@@ -624,7 +676,7 @@ Adjoint pullback(const Trajectory& trace, const double* stage, const double* dis
             accumulate(work,g);
         }
     }
-    inject(c,c.initial,g,0,stage,discharge);
+    inject(c,c.initial,g,0,stage);
     inject_storage(c,init_s_vol,g,0,storage_stage,storage_volume);
     return g;
 }

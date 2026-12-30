@@ -337,6 +337,8 @@ class _VenantCaseView(ctypes.Structure):
         ("boundary_count", ctypes.c_size_t),
         ("gauges", ctypes.c_void_p),
         ("gauge_count", ctypes.c_size_t),
+        ("gauge_positions", ctypes.c_void_p),
+        ("gauge_position_count", ctypes.c_size_t),
         ("boundary_samples", ctypes.c_void_p),
         ("boundary_sample_count", ctypes.c_size_t),
         ("sources", ctypes.c_void_p),
@@ -501,6 +503,8 @@ def _load_library_from_path(path_str: str) -> ctypes.CDLL:
         ctypes.c_size_t,
         ctypes.c_void_p,
         ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
         ctypes.POINTER(_VenantStats),
         ctypes.c_char_p,
         ctypes.c_size_t,
@@ -584,7 +588,12 @@ def sample_times(duration: float, sample_interval: float) -> np.ndarray:
 
 @dataclass(slots=True)
 class Case:
-    """Zero-copy C-ABI-aligned structured array tables defining a solver case."""
+    """Zero-copy C-ABI-aligned structured array tables defining a solver case.
+
+    `gauges` lists the cell each raw gauge samples and `gauge_positions` where in that cell it sits,
+    from 0 at the cell's left face to 1 at its right face (0.5 is the cell centre). A gauge reports
+    its cell's stage and the face mass flux linear between the cell's two faces.
+    """
 
     cells: np.ndarray
     initial: np.ndarray
@@ -593,6 +602,7 @@ class Case:
     junctions: np.ndarray
     boundaries: np.ndarray
     gauges: np.ndarray
+    gauge_positions: np.ndarray
     boundary_samples: np.ndarray
     sources: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=LATERAL_SOURCE_DTYPE))
     structures: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=STRUCTURE_DTYPE))
@@ -610,6 +620,7 @@ class Case:
         self.junctions = _contiguous_1d(self.junctions, JUNCTION_DTYPE, "junctions")
         self.boundaries = _contiguous_1d(self.boundaries, BOUNDARY_DTYPE, "boundaries")
         self.gauges = _contiguous_1d(self.gauges, np.dtype(np.uint32), "gauges")
+        self.gauge_positions = _contiguous_1d(self.gauge_positions, np.dtype(np.float64), "gauge_positions")
         self.boundary_samples = _contiguous_1d(self.boundary_samples, BOUNDARY_SAMPLE_DTYPE, "boundary_samples")
         self.sources = _contiguous_1d(self.sources, LATERAL_SOURCE_DTYPE, "sources")
         self.structures = _contiguous_1d(self.structures, STRUCTURE_DTYPE, "structures")
@@ -657,6 +668,8 @@ class Case:
             boundary_count=len(self.boundaries),
             gauges=_data_ptr(self.gauges),
             gauge_count=len(self.gauges),
+            gauge_positions=_data_ptr(self.gauge_positions),
+            gauge_position_count=len(self.gauge_positions),
             boundary_samples=_data_ptr(self.boundary_samples),
             boundary_sample_count=len(self.boundary_samples),
             sources=_data_ptr(self.sources),
@@ -1025,6 +1038,7 @@ class Result:
     discharge: np.ndarray
     final_area: np.ndarray
     final_discharge: np.ndarray
+    final_flux: np.ndarray
     stations: tuple[GaugeStation, ...]
     epoch: np.datetime64 | None = None
     storage_names: tuple[str, ...] = ()
@@ -1179,15 +1193,20 @@ class Result:
         )
 
     def final_profile(self, network: Network) -> Profile:
-        """Build a whole-network cell-center longitudinal profile from `final_area` and `final_discharge`."""
+        """Build a whole-network cell-center longitudinal profile of the final state.
+
+        Discharge is `final_flux`, the mass flux a gauge at the cell centre reports, and velocity and
+        Froude number divide it by the final area. `final_discharge` is the stored momentum variable a
+        hot start resumes from, not the flux through the cell.
+        """
         n_cells = network._cell_count
-        if len(self.final_area) != n_cells or len(self.final_discharge) != n_cells:
+        if len(self.final_area) != n_cells or len(self.final_flux) != n_cells:
             raise ValueError(
-                f"Result cell count ({len(self.final_area)}, {len(self.final_discharge)}) "
+                f"Result cell count ({len(self.final_area)}, {len(self.final_flux)}) "
                 f"does not match network cell count ({n_cells})"
             )
         area = np.ascontiguousarray(self.final_area, dtype=np.float64)
-        q = np.ascontiguousarray(self.final_discharge, dtype=np.float64)
+        q = np.ascontiguousarray(self.final_flux, dtype=np.float64)
         reach_col = np.empty(n_cells, dtype=object)
         cell_index = np.empty(n_cells, dtype=np.int64)
         distance_m = np.empty(n_cells, dtype=np.float64)
@@ -1450,6 +1469,7 @@ def solve(
     sample_cap = time_count * gauge_count
     samples_buf = np.empty(sample_cap, dtype=SAMPLE_DTYPE)
     final_buf = np.empty(cell_count, dtype=STATE_DTYPE)
+    final_flux = np.empty(cell_count, dtype=np.float64)
     storage_count = len(case.storage_cells)
     storage_sample_cap = time_count * storage_count
     storage_samples_buf = np.empty(storage_sample_cap, dtype=STORAGE_SAMPLE_DTYPE)
@@ -1482,6 +1502,8 @@ def solve(
         _data_ptr(samples_buf),
         sample_cap,
         _data_ptr(final_buf),
+        cell_count,
+        _data_ptr(final_flux),
         cell_count,
         _data_ptr(storage_samples_buf),
         storage_sample_cap,
@@ -1559,6 +1581,7 @@ def solve(
         discharge=discharge,
         final_area=final_area,
         final_discharge=final_discharge,
+        final_flux=final_flux,
         stations=stations,
         storage_names=tuple(f"storage_{s}" for s in range(storage_count)),
         storage_stage=storage_stage,

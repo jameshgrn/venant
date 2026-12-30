@@ -76,54 +76,36 @@ def _uniform_flow_reach(
 
 
 @pytest.mark.parametrize(
-    "scheme",
+    ("scheme", "dx"),
     [
-        pytest.param("first", marks=known_defect("first order: steady gauge discharge reads 3.77 for an inflow of 5")),
-        "second",
+        ("first", 10.0),
+        pytest.param("first", 100.0, marks=known_defect("first order: depth 16% below normal at dx = 100 m")),
+        pytest.param("first", 200.0, marks=known_defect("first order: depth 30% below normal at dx = 200 m")),
+        ("second", 200.0),
     ],
 )
-def test_steady_uniform_flow_reports_the_inflow_at_a_gauge(scheme: venant.Scheme) -> None:
-    """In steady flow the discharge through every cross-section equals the inflow, whatever the order of accuracy.
+def test_uniform_flow_holds_normal_depth_on_a_sloped_reach(scheme: venant.Scheme, dx: float) -> None:
+    """Uniform flow at Manning normal depth is an exact steady solution on a plane bed at any grid spacing.
 
-    Plane bed at 1e-3, 10 m wide, n = 0.035, 5 m^3/s, dx = 100 m. The mass budget closes to rounding, so the face
-    flux is 5.000 everywhere; the gauge reads the cell momentum variable instead. At 2489a71 first order reports
-    3.77 m^3/s (4.87 at dx = 10 m, 2.78 at dx = 200 m) with depth 16% below normal. Second order is exact here.
+    Plane bed at 1e-3, 10 m wide, n = 0.035, 5 m^3/s. Gauges report the inflow exactly, but first order holds the
+    depth 1.7% below normal at dx = 10 m, 16% at 100 m and 30% at 200 m. The face between two cells treats the head
+    lost to friction between their centres as a wave, so its mass flux exceeds the stored discharge by dz/(2 D Fr)
+    of it (dz the bed drop between centres, D the hydraulic depth, Fr the Froude number): the stored discharge is
+    4.87, 3.77 and 2.78 m^3/s. Friction acts on that stored discharge, and Manning's relation between it and the
+    depth holds in every cell to 1e-4. Second order leaves no bed step at the faces of a plane bed and is exact.
     """
-    discharge = 5.0
-    net, _ = _uniform_flow_reach(discharge=discharge, width=10.0, manning=0.035, slope=1.0e-3, dx=100.0, length=4000.0)
+    width = 10.0
+    net, normal_depth = _uniform_flow_reach(
+        discharge=5.0, width=width, manning=0.035, slope=1.0e-3, dx=dx, length=4000.0
+    )
 
     res = net.solve(duration=12 * 3600.0, sample_interval=1800.0, backend="cpu", scheme=scheme)
 
+    cells = len(res.final_area)
+    middle = slice(cells // 4, 3 * cells // 4)
+    depth = float(np.mean(np.asarray(res.final_area)[middle])) / width
     assert res.volume_residual < 1.0e-9
-    assert float(res.discharge[-1, 0]) == pytest.approx(discharge, rel=0.01)
-
-
-@pytest.mark.parametrize(
-    "bed_noise_m",
-    [
-        0.0,
-        pytest.param(0.05, marks=known_defect("second order: cell discharge off by 3.5% over a 5 cm rough bed")),
-        pytest.param(0.20, marks=known_defect("second order: cell discharge off by 17% over a 20 cm rough bed")),
-    ],
-)
-def test_steady_cell_discharge_is_uniform_over_an_irregular_bed(bed_noise_m: float) -> None:
-    """Steady continuity makes discharge uniform along a reach, however irregular its bed.
-
-    20 m wide, n = 0.03, mean slope 5e-4, 20 m^3/s, dx = 50 m, Gaussian bed noise, second order. At 2489a71 the
-    stored cell discharge spans 19.30-20.08 m^3/s at 5 cm of noise and 18.16-23.39 at 20 cm, while the mass budget
-    closes to 1e-15. Gauges, friction and `final_discharge` all read this cell variable.
-    """
-    discharge = 20.0
-    net, _ = _uniform_flow_reach(
-        discharge=discharge, width=20.0, manning=0.03, slope=5.0e-4, dx=50.0, length=10000.0, bed_noise_m=bed_noise_m
-    )
-
-    res = net.solve(duration=24 * 3600.0, sample_interval=1800.0, backend="cpu", scheme="second")
-
-    interior = np.asarray(res.final_discharge)[10:-10]
-    worst_relative_error = float(np.max(np.abs(interior / discharge - 1.0)))
-    assert res.volume_residual < 1.0e-9
-    assert worst_relative_error < 0.01
+    assert depth == pytest.approx(normal_depth, rel=0.02)
 
 
 @pytest.mark.parametrize(
@@ -282,8 +264,10 @@ def test_cells_beside_an_inline_structure_carry_the_through_flow(kind: str, sche
     The mass budget closes to rounding in every case, so 60 m^3/s crosses the structure face. At 2489a71 the
     stored discharge in the last cell above and the first cell below is 37.4 / 60.8 (bed-level weir, second order),
     21.9 / 101.9 and 16.0 / 78.6 (bridge at its default Cd of 0.8, first and second order) and -6.8 / 86.9 and
-    -4.0 / 77.9 (bridge at Cd = 1): a steady river with a cell flowing upstream. The 2% tolerance leaves room for
-    the separate 1.4% first-order offset pinned by `test_steady_uniform_flow_reports_the_inflow_at_a_gauge`.
+    -4.0 / 77.9 (bridge at Cd = 1): a steady river with a cell flowing upstream. The stored discharge is the scheme's
+    momentum variable; gauges beside the structure report the 60 m^3/s that crosses its faces. The 2% tolerance
+    leaves room for the separate 1.4% first-order offset of the stored discharge from the face flux on this slope
+    (see `test_uniform_flow_holds_normal_depth_on_a_sloped_reach`).
     """
     discharge = 60.0
 

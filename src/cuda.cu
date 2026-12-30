@@ -25,6 +25,7 @@ constexpr unsigned int err_invalid_state = 1u;
 constexpr unsigned int err_invalid_flux = 2u;
 constexpr unsigned int err_invalid_step = 4u;
 constexpr unsigned int err_invalid_rk_stage = 8u;
+constexpr Index no_sample = 0xffffffffu;
 
 #define VENANT_CUDA_CHECK(expr)                                                                     \
     do {                                                                                           \
@@ -52,6 +53,8 @@ struct DeviceOptions {
     Index storage_links;
 };
 
+// flux_sample: the sample whose gauge discharges this step's first fluxes provide, the step
+// starting at it, or no_sample. The pass after the last step names the last sample with dt zero.
 template<class T>
 struct alignas(16) ControlBlock {
     std::uint64_t steps;
@@ -61,7 +64,20 @@ struct alignas(16) ControlBlock {
     Index interval;
     Index write_sample;
     unsigned int errors;
-    unsigned int pad;
+    Index flux_sample;
+};
+
+// A raw gauge: its cell, and where it sits there from 0 at the left face to 1 at the right.
+template<class T>
+struct DeviceGauge {
+    Index cell;
+    T position;
+};
+
+template<class T>
+struct FaceMasses {
+    T left;
+    T right;
 };
 
 template<class T>
@@ -220,6 +236,7 @@ __global__ void choose_step_kernel(const DeviceOptions<T>* __restrict__ opts_ptr
         if (threadIdx.x == 0) {
             ctrl->dt = T(0);
             ctrl->write_sample = 0u;
+            ctrl->flux_sample = no_sample;
         }
         return;
     }
@@ -240,8 +257,11 @@ __global__ void choose_step_kernel(const DeviceOptions<T>* __restrict__ opts_ptr
             atomicOr(&ctrl->errors, err_invalid_step);
             ctrl->dt = T(0);
             ctrl->write_sample = 0u;
+            ctrl->flux_sample = no_sample;
             return;
         }
+        // The first step starts at sample 0, and a step after one that wrote a sample starts at it.
+        ctrl->flux_sample = (ctrl->steps == 0u || ctrl->write_sample != 0u) ? ctrl->interval : no_sample;
         ctrl->dt = dt;
         ctrl->forcing_time = interval.start + ctrl->elapsed;
         const Index write_sample = (dt == remaining || next >= interval.duration) ? 1u : 0u;
@@ -254,16 +274,15 @@ __global__ void choose_step_kernel(const DeviceOptions<T>* __restrict__ opts_ptr
 }
 
 template<class T, class Sec = NoSection>
-__device__ __forceinline__ DeviceSample<T> hydrograph_sample(Cell<T> cell, State<T> state,
-                                                             Sec sec = NoSection{}) {
-    return {cell.bed + depth(cell, state.area, sec), state.discharge};
+__device__ __forceinline__ T gauge_stage_dev(Cell<T> cell, State<T> state, Sec sec = NoSection{}) {
+    return cell.bed + depth(cell, state.area, sec);
 }
 
 template<class T, bool HasTables>
 __global__ void initial_samples_kernel(const Cell<T>* __restrict__ cells,
                                        const State<T>* __restrict__ input,
                                        const DeviceOptions<T>* __restrict__ opts_ptr,
-                                       const Index* __restrict__ gauges,
+                                       const DeviceGauge<T>* __restrict__ gauges,
                                        DeviceSample<T>* __restrict__ samples,
                                        const CellSection<T>* __restrict__ cell_sections,
                                        const SectionTableHeader<T>* __restrict__ section_tables,
@@ -271,10 +290,10 @@ __global__ void initial_samples_kernel(const Cell<T>* __restrict__ cells,
     const DeviceOptions<T> options = *opts_ptr;
     const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid < options.gauges) {
-        const Index cell = gauges[gid];
+        const Index cell = gauges[gid].cell;
         const auto sec = cell_section_dev<T, HasTables>(
             cell, cell_sections, section_tables, section_bins, options.section_tables);
-        samples[gid] = hydrograph_sample(cells[cell], input[cell], sec);
+        samples[gid].stage = gauge_stage_dev(cells[cell], input[cell], sec);
     }
 }
 
@@ -294,7 +313,9 @@ __global__ void endpoint_series_fluxes_kernel(const Cell<T>* __restrict__ cells,
                                               const SectionTableHeader<T>* __restrict__ section_tables,
                                               const SectionBin<T>* __restrict__ section_bins) {
     const T dt = ctrl->dt;
-    if (!(dt > T(0))) {
+    // A step with no time to advance does nothing, except the pass after the last step, which
+    // needs the endpoint fluxes of the final state for its gauges.
+    if (!(dt > T(0)) && ctrl->flux_sample == no_sample) {
         return;
     }
     const DeviceOptions<T> options = *opts_ptr;
@@ -310,11 +331,13 @@ __global__ void endpoint_series_fluxes_kernel(const Cell<T>* __restrict__ cells,
             atomicOr(&ctrl->errors, err_invalid_flux);
         }
         fluxes[boundary.port] = flux;
-        Volume<T> volume = volumes[gid];
-        const T inward = port.end == left_end ? flux.mass : -flux.mass;
-        accumulate_val<T, UseKahan>(inward * dt, volume.net, volume.net_error);
-        accumulate_val<T, UseKahan>(abs_scalar(inward) * dt, volume.gross, volume.gross_error);
-        volumes[gid] = volume;
+        if (dt > T(0)) {
+            Volume<T> volume = volumes[gid];
+            const T inward = port.end == left_end ? flux.mass : -flux.mass;
+            accumulate_val<T, UseKahan>(inward * dt, volume.net, volume.net_error);
+            accumulate_val<T, UseKahan>(abs_scalar(inward) * dt, volume.gross, volume.gross_error);
+            volumes[gid] = volume;
+        }
     } else if (gid - options.boundaries < options.junctions) {
         const Junction junction = junctions[gid - options.boundaries];
         const Port first = ports[junction.ports[0]];
@@ -403,6 +426,28 @@ __device__ __forceinline__ InterfaceFlux<T> right_face_dev(
         right, cell_sections, section_tables, section_bins, section_table_count);
     const detail::Water<T> neighbor = detail::water(section, input[right], right_sec);
     return detail::reconstructed_flux(cell, water, section, neighbor, sec, right_sec);
+}
+
+// The left and right face mass fluxes of cell i in the state `input`, ports from `fluxes`.
+template<class T, bool HasTables>
+__device__ __forceinline__ FaceMasses<T> cell_face_masses_dev(
+    Index i, const Cell<T>* __restrict__ cells, const Links* __restrict__ links,
+    const State<T>* __restrict__ input, const PortFlux<T>* __restrict__ fluxes,
+    const CellSection<T>* __restrict__ cell_sections,
+    const SectionTableHeader<T>* __restrict__ section_tables,
+    const SectionBin<T>* __restrict__ section_bins,
+    Index section_table_count) {
+    const Cell<T> cell = cells[i];
+    const auto sec = cell_section_dev<T, HasTables>(i, cell_sections, section_tables, section_bins, section_table_count);
+    const detail::Water<T> water = detail::water(cell, input[i], sec);
+    const Links link = links[i];
+    const PortFlux<T> left = left_face_dev<T, HasTables>(
+        link.left, cell, water, sec, cells, input, fluxes,
+        cell_sections, section_tables, section_bins, section_table_count);
+    const InterfaceFlux<T> right = right_face_dev<T, HasTables>(
+        link.right, cell, water, sec, cells, input, fluxes,
+        cell_sections, section_tables, section_bins, section_table_count);
+    return {left.mass, right.mass};
 }
 
 __device__ __forceinline__ bool has_cell_source_dev(Index cell_index, Index source_count,
@@ -669,7 +714,7 @@ __global__ void update_cells_kernel(const Cell<T>* __restrict__ cells,
                                     const DeviceOptions<T>* __restrict__ opts_ptr,
                                     ControlBlock<T>* __restrict__ ctrl,
                                     T* __restrict__ partials,
-                                    const Index* __restrict__ gauges,
+                                    const DeviceGauge<T>* __restrict__ gauges,
                                     DeviceSample<T>* __restrict__ samples,
                                     const Index* __restrict__ source_bits,
                                     const SourceSpan* __restrict__ source_spans,
@@ -757,9 +802,23 @@ __global__ void update_cells_kernel(const Cell<T>* __restrict__ cells,
         if constexpr (UseKahan) {
             area_err_out[cell_index] = err;
         }
+        if (ctrl->flux_sample != no_sample) {
+            // This step's fluxes are those of the state at the sample it starts from. Each output
+            // gauge has exactly one writer.
+            for (std::size_t j = cell_index; j < options.gauges; j += options.cells) {
+                const DeviceGauge<T> gauge = gauges[j];
+                const FaceMasses<T> faces = gauge.cell == cell_index
+                    ? FaceMasses<T>{left.mass, right.mass}
+                    : cell_face_masses_dev<T, HasTables>(gauge.cell, cells, links, input, fluxes,
+                                                          cell_sections, section_tables, section_bins,
+                                                          options.section_tables);
+                samples[static_cast<std::size_t>(ctrl->flux_sample) * options.gauges + j].discharge =
+                    gauge_discharge(faces.left, faces.right, gauge.position);
+            }
+        }
         if (ctrl->write_sample != 0u) {
             for (std::size_t j = cell_index; j < options.gauges; j += options.cells) {
-                const Index gauge = gauges[j];
+                const Index gauge = gauges[j].cell;
                 const Cell<T> section = cells[gauge];
                 const auto gauge_sec =
                     gauge == cell_index
@@ -774,8 +833,8 @@ __global__ void update_cells_kernel(const Cell<T>* __restrict__ cells,
                               cells, links, input, area_err_in, fluxes,
                               source_bits, source_spans, sources, boundary_samples, storage_lat,
                               cell_sections, section_tables, section_bins, options.section_tables);
-                samples[static_cast<std::size_t>(ctrl->interval) * options.gauges + j] =
-                    hydrograph_sample(section, gauge_state, gauge_sec);
+                samples[static_cast<std::size_t>(ctrl->interval) * options.gauges + j].stage =
+                    gauge_stage_dev(section, gauge_state, gauge_sec);
             }
         }
     }
@@ -854,6 +913,42 @@ __device__ __forceinline__ void store_port_flux_dev(
     fluxes[port] = flux;
 }
 
+// The left and right face mass fluxes of cell i in the state `input`, ports from `fluxes`.
+template<class T, bool HasTables>
+__device__ __forceinline__ FaceMasses<T> muscl_face_masses_dev(
+    Index i, const Cell<T>* __restrict__ cells, const Links* __restrict__ links,
+    const State<T>* __restrict__ input, const PortFlux<T>* __restrict__ fluxes,
+    const CellSection<T>* __restrict__ cell_sections,
+    const SectionTableHeader<T>* __restrict__ section_tables,
+    const SectionBin<T>* __restrict__ section_bins,
+    Index section_table_count) {
+    const CellReconstruction<T> recon = reconstruct_dev<T, HasTables>(
+        i, cells, links, input, cell_sections, section_tables, section_bins, section_table_count);
+    const Links link = links[i];
+    const auto sec = cell_section_dev<T, HasTables>(i, cell_sections, section_tables, section_bins, section_table_count);
+    T left = T(0);
+    if (link.left & port_bit) {
+        left = fluxes[link.left & ~port_bit].mass;
+    } else {
+        const ReconstructedFace<T> neighbour = reconstruct_dev<T, HasTables>(
+            link.left, cells, links, input, cell_sections, section_tables, section_bins, section_table_count).right;
+        const auto sec_l = cell_section_dev<T, HasTables>(
+            link.left, cell_sections, section_tables, section_bins, section_table_count);
+        left = muscl_flux(neighbour, recon.left, sec_l, sec).mass;
+    }
+    T right = T(0);
+    if (link.right & port_bit) {
+        right = fluxes[link.right & ~port_bit].mass;
+    } else {
+        const ReconstructedFace<T> neighbour = reconstruct_dev<T, HasTables>(
+            link.right, cells, links, input, cell_sections, section_tables, section_bins, section_table_count).left;
+        const auto sec_r = cell_section_dev<T, HasTables>(
+            link.right, cell_sections, section_tables, section_bins, section_table_count);
+        right = muscl_flux(recon.right, neighbour, sec, sec_r).mass;
+    }
+    return {left, right};
+}
+
 template<class T, bool UseKahan, bool HasTables>
 __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
                                            const Links* __restrict__ links,
@@ -872,7 +967,9 @@ __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
                                            const SectionTableHeader<T>* __restrict__ section_tables,
                                            const SectionBin<T>* __restrict__ section_bins) {
     const T dt = ctrl->dt;
-    if (!(dt > T(0))) {
+    // A step with no time to advance does nothing, except the pass after the last step, which
+    // needs the endpoint fluxes of the final state for its gauges.
+    if (!(dt > T(0)) && ctrl->flux_sample == no_sample) {
         return;
     }
     const DeviceOptions<T> options = *opts_ptr;
@@ -889,11 +986,13 @@ __global__ void rk_series_endpoints_kernel(const Cell<T>* __restrict__ cells,
                                                face_state(face, sec),
                                                port, boundary, time, samples, sec);
         store_port_flux_dev(boundary.port, flux, face.pressure_correction, fluxes, &ctrl->errors);
-        Volume<T> volume = volumes[gid];
-        const T inward = port.end == left_end ? flux.mass : -flux.mass;
-        accumulate_val<T, UseKahan>(inward * (T(0.5) * dt), volume.net, volume.net_error);
-        accumulate_val<T, UseKahan>(abs_scalar(inward) * (T(0.5) * dt), volume.gross, volume.gross_error);
-        volumes[gid] = volume;
+        if (dt > T(0)) {
+            Volume<T> volume = volumes[gid];
+            const T inward = port.end == left_end ? flux.mass : -flux.mass;
+            accumulate_val<T, UseKahan>(inward * (T(0.5) * dt), volume.net, volume.net_error);
+            accumulate_val<T, UseKahan>(abs_scalar(inward) * (T(0.5) * dt), volume.gross, volume.gross_error);
+            volumes[gid] = volume;
+        }
     } else if (gid - options.boundaries < options.junctions) {
         const Junction junction = junctions[gid - options.boundaries];
         const Port first = ports[junction.ports[0]];
@@ -965,6 +1064,8 @@ __global__ void rk_predict_kernel(const Cell<T>* __restrict__ cells,
                                   const BoundarySample<T>* __restrict__ samples,
                                   Volume<T>* __restrict__ volumes,
                                   const T* __restrict__ storage_lat,
+                                  const DeviceGauge<T>* __restrict__ gauges,
+                                  DeviceSample<T>* __restrict__ gauge_samples,
                                   const CellSection<T>* __restrict__ cell_sections,
                                   const SectionTableHeader<T>* __restrict__ section_tables,
                                   const SectionBin<T>* __restrict__ section_bins) {
@@ -1125,6 +1226,20 @@ __global__ void rk_predict_kernel(const Cell<T>* __restrict__ cells,
         }
         output[cell_index] = next;
         carry_out[cell_index] = {delta_a_total, s1.q_part, s1.theta};
+        if (ctrl->flux_sample != no_sample) {
+            // The predictor's fluxes are those of the state at the sample this step starts from.
+            // Each output gauge has exactly one writer.
+            for (std::size_t j = cell_index; j < options.gauges; j += options.cells) {
+                const DeviceGauge<T> gauge = gauges[j];
+                const FaceMasses<T> faces = gauge.cell == cell_index
+                    ? FaceMasses<T>{left.mass, right.mass}
+                    : muscl_face_masses_dev<T, HasTables>(gauge.cell, cells, links, input, fluxes,
+                                                           cell_sections, section_tables, section_bins,
+                                                           options.section_tables);
+                gauge_samples[static_cast<std::size_t>(ctrl->flux_sample) * options.gauges + j].discharge =
+                    gauge_discharge(faces.left, faces.right, gauge.position);
+            }
+        }
     }
 }
 
@@ -1330,7 +1445,7 @@ __global__ void rk_samples_kernel(const Cell<T>* __restrict__ cells,
                                   const State<T>* __restrict__ output,
                                   const DeviceOptions<T>* __restrict__ opts_ptr,
                                   const ControlBlock<T>* __restrict__ ctrl,
-                                  const Index* __restrict__ gauges,
+                                  const DeviceGauge<T>* __restrict__ gauges,
                                   DeviceSample<T>* __restrict__ samples,
                                   const CellSection<T>* __restrict__ cell_sections,
                                   const SectionTableHeader<T>* __restrict__ section_tables,
@@ -1341,11 +1456,77 @@ __global__ void rk_samples_kernel(const Cell<T>* __restrict__ cells,
     const DeviceOptions<T> options = *opts_ptr;
     const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid < options.gauges) {
-        const Index cell = gauges[gid];
+        const Index cell = gauges[gid].cell;
         const auto sec = cell_section_dev<T, HasTables>(
             cell, cell_sections, section_tables, section_bins, options.section_tables);
-        samples[static_cast<std::size_t>(ctrl->interval) * options.gauges + gid] =
-            hydrograph_sample(cells[cell], output[cell], sec);
+        samples[static_cast<std::size_t>(ctrl->interval) * options.gauges + gid].stage =
+            gauge_stage_dev(cells[cell], output[cell], sec);
+    }
+}
+
+// After the last step: each cell's face-mean mass flux in the final state, and the gauge
+// discharges of the last sample, from the endpoint fluxes the pass computed first.
+template<class T, bool HasTables>
+__global__ void final_fluxes_kernel(const Cell<T>* __restrict__ cells,
+                                    const Links* __restrict__ links,
+                                    const State<T>* __restrict__ input,
+                                    const PortFlux<T>* __restrict__ fluxes,
+                                    const DeviceOptions<T>* __restrict__ opts_ptr,
+                                    const ControlBlock<T>* __restrict__ ctrl,
+                                    const DeviceGauge<T>* __restrict__ gauges,
+                                    DeviceSample<T>* __restrict__ samples,
+                                    T* __restrict__ final_flux,
+                                    const CellSection<T>* __restrict__ cell_sections,
+                                    const SectionTableHeader<T>* __restrict__ section_tables,
+                                    const SectionBin<T>* __restrict__ section_bins) {
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= options.cells) {
+        return;
+    }
+    const FaceMasses<T> own = cell_face_masses_dev<T, HasTables>(
+        gid, cells, links, input, fluxes, cell_sections, section_tables, section_bins, options.section_tables);
+    final_flux[gid] = gauge_discharge(own.left, own.right, T(0.5));
+    for (std::size_t j = gid; j < options.gauges; j += options.cells) {
+        const DeviceGauge<T> gauge = gauges[j];
+        const FaceMasses<T> faces = gauge.cell == gid
+            ? own
+            : cell_face_masses_dev<T, HasTables>(gauge.cell, cells, links, input, fluxes, cell_sections,
+                                                  section_tables, section_bins, options.section_tables);
+        samples[static_cast<std::size_t>(ctrl->flux_sample) * options.gauges + j].discharge =
+            gauge_discharge(faces.left, faces.right, gauge.position);
+    }
+}
+
+template<class T, bool HasTables>
+__global__ void rk_final_fluxes_kernel(const Cell<T>* __restrict__ cells,
+                                       const Links* __restrict__ links,
+                                       const State<T>* __restrict__ input,
+                                       const PortFlux<T>* __restrict__ fluxes,
+                                       const DeviceOptions<T>* __restrict__ opts_ptr,
+                                       const ControlBlock<T>* __restrict__ ctrl,
+                                       const DeviceGauge<T>* __restrict__ gauges,
+                                       DeviceSample<T>* __restrict__ samples,
+                                       T* __restrict__ final_flux,
+                                       const CellSection<T>* __restrict__ cell_sections,
+                                       const SectionTableHeader<T>* __restrict__ section_tables,
+                                       const SectionBin<T>* __restrict__ section_bins) {
+    const DeviceOptions<T> options = *opts_ptr;
+    const Index gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= options.cells) {
+        return;
+    }
+    const FaceMasses<T> own = muscl_face_masses_dev<T, HasTables>(
+        gid, cells, links, input, fluxes, cell_sections, section_tables, section_bins, options.section_tables);
+    final_flux[gid] = gauge_discharge(own.left, own.right, T(0.5));
+    for (std::size_t j = gid; j < options.gauges; j += options.cells) {
+        const DeviceGauge<T> gauge = gauges[j];
+        const FaceMasses<T> faces = gauge.cell == gid
+            ? own
+            : muscl_face_masses_dev<T, HasTables>(gauge.cell, cells, links, input, fluxes, cell_sections,
+                                                   section_tables, section_bins, options.section_tables);
+        samples[static_cast<std::size_t>(ctrl->flux_sample) * options.gauges + j].discharge =
+            gauge_discharge(faces.left, faces.right, gauge.position);
     }
 }
 
@@ -1611,7 +1792,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const std::size_t off_ctrl = reserve_slice(1, sizeof(ControlBlock<T>));
     const std::size_t off_intervals = reserve_slice(interval_count, sizeof(Interval<T>));
     const std::size_t off_volumes = reserve_slice(volume_count, sizeof(Volume<T>));
-    const std::size_t off_gauges = reserve_slice(input.gauges.size(), sizeof(Index));
+    const std::size_t off_gauges = reserve_slice(input.gauges.size(), sizeof(DeviceGauge<T>));
     const std::size_t off_source_bits = reserve_slice(source_bits.size(), sizeof(Index));
     const std::size_t off_source_spans = reserve_slice(source_spans.size(), sizeof(SourceSpan));
     const std::size_t off_sources = reserve_slice(sorted_sources.size(), sizeof(LateralSource<T>));
@@ -1646,6 +1827,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const std::size_t off_storage_samples = has_storage
         ? reserve_slice(storage_sample_count, sizeof(DeviceStorageSample<T>)) : 0;
     const auto off_record = options.trace ? reserve_slice(Trajectory::window,sizeof(ControlBlock<T>)) : 0;
+    const std::size_t off_final_flux = reserve_slice(input.cells.size(), sizeof(T));
     const std::size_t total_device_bytes = cursor;
 
     // Pinned host layout: [0 .. upload_bytes) upload staging, plus readback slots
@@ -1656,6 +1838,8 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
         return off;
     };
     const std::size_t h_off_ctrl_rb = reserve_host(1, sizeof(ControlBlock<T>));
+    const std::size_t h_off_final_ctrl = reserve_host(1, sizeof(ControlBlock<T>));
+    const std::size_t h_off_final_flux_rb = reserve_host(input.cells.size(), sizeof(T));
     const std::size_t h_off_samples_rb = reserve_host(sample_count, sizeof(DeviceSample<T>));
     const std::size_t h_off_final_rb = reserve_host(input.cells.size(), sizeof(State<T>));
     const std::size_t h_off_err_rb = reserve_host(UseKahan ? input.cells.size() : 1, sizeof(T));
@@ -1704,8 +1888,9 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     if (!input.junctions.empty()) {
         std::memcpy(h_ptr(off_junctions), input.junctions.data(), input.junctions.size() * sizeof(Junction));
     }
-    if (!input.gauges.empty()) {
-        std::memcpy(h_ptr(off_gauges), input.gauges.data(), input.gauges.size() * sizeof(Index));
+    auto* h_gauges = static_cast<DeviceGauge<T>*>(h_ptr(off_gauges));
+    for (std::size_t i = 0; i < input.gauges.size(); ++i) {
+        h_gauges[i] = {input.gauges[i], static_cast<T>(input.gauge_positions[i])};
     }
 
     auto* h_bsamples = static_cast<BoundarySample<T>*>(h_ptr(off_bsamples));
@@ -1881,7 +2066,8 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     auto* d_ctrl = static_cast<ControlBlock<T>*>(d_ptr(off_ctrl));
     auto* d_intervals = static_cast<const Interval<T>*>(d_ptr(off_intervals));
     auto* d_volumes = static_cast<Volume<T>*>(d_ptr(off_volumes));
-    auto* d_gauges = static_cast<const Index*>(d_ptr(off_gauges));
+    auto* d_gauges = static_cast<const DeviceGauge<T>*>(d_ptr(off_gauges));
+    auto* d_final_flux = static_cast<T*>(d_ptr(off_final_flux));
     auto* d_source_bits = static_cast<const Index*>(d_ptr(off_source_bits));
     auto* d_source_spans = static_cast<const SourceSpan*>(d_ptr(off_source_spans));
     auto* d_sources = static_cast<const LateralSource<T>*>(d_ptr(off_sources));
@@ -1972,7 +2158,7 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                 rk_predict_kernel<T, UseKahan, UseWarpShuffle, HasTables><<<update_groups, block_width, 0, stream>>>(
                     d_cells, d_links, in_state, d_rk_stage, d_fluxes, d_options, d_ctrl,
                     in_err, d_rk_carry, d_source_bits, d_source_spans, d_sources, d_bsamples, d_volumes,
-                    d_storage_lat, d_cell_sections, d_section_tables, d_section_bins);
+                    d_storage_lat, d_gauges, d_samples, d_cell_sections, d_section_tables, d_section_bins);
                 if (endpoint_groups != 0) {
                     rk_series_endpoints_kernel<T, UseKahan, HasTables><<<endpoint_groups, block_width, 0, stream>>>(
                         d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions, d_structures,
@@ -2141,6 +2327,61 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
     const State<T>* d_final_state = odd_final ? d_state_b : d_state_a;
     const T* d_final_err = odd_final ? d_err_b : d_err_a;
 
+    // The fluxes of the final state give the last sample's gauge discharges and each cell's
+    // face-mean flux. The pass's clock names the last sample and has no time to advance.
+    {
+        auto* h_final_ctrl = static_cast<ControlBlock<T>*>(h_ptr(h_off_final_ctrl));
+        *h_final_ctrl = *h_ctrl_rb;
+        h_final_ctrl->elapsed = T(0);
+        h_final_ctrl->dt = T(0);
+        h_final_ctrl->forcing_time = as_scalar<T>(times.back());
+        h_final_ctrl->write_sample = 0u;
+        h_final_ctrl->flux_sample = interval_count;
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(d_ctrl, h_final_ctrl, sizeof(ControlBlock<T>),
+                                         cudaMemcpyHostToDevice, stream));
+        VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_start(), stream));
+        if (endpoint_groups != 0) {
+            if (second_order) {
+                rk_series_endpoints_kernel<T, UseKahan, HasTables><<<endpoint_groups, block_width, 0, stream>>>(
+                    d_cells, d_links, d_ports, d_boundaries, d_bsamples, d_junctions, d_structures,
+                    d_final_state, d_fluxes, d_options, d_ctrl, d_volumes, 0u,
+                    d_cell_sections, d_section_tables, d_section_bins);
+            } else {
+                endpoint_series_fluxes_kernel<T, UseKahan, HasTables><<<endpoint_groups, block_width, 0, stream>>>(
+                    d_cells, d_ports, d_boundaries, d_bsamples, d_junctions, d_structures,
+                    d_final_state, d_fluxes, d_options, d_ctrl, d_volumes,
+                    d_cell_sections, d_section_tables, d_section_bins);
+            }
+        }
+        const Index cell_groups = groups_for(input.cells.size(), block_width);
+        if (cell_groups != 0) {
+            if (second_order) {
+                rk_final_fluxes_kernel<T, HasTables><<<cell_groups, block_width, 0, stream>>>(
+                    d_cells, d_links, d_final_state, d_fluxes, d_options, d_ctrl, d_gauges, d_samples,
+                    d_final_flux, d_cell_sections, d_section_tables, d_section_bins);
+            } else {
+                final_fluxes_kernel<T, HasTables><<<cell_groups, block_width, 0, stream>>>(
+                    d_cells, d_links, d_final_state, d_fluxes, d_options, d_ctrl, d_gauges, d_samples,
+                    d_final_flux, d_cell_sections, d_section_tables, d_section_bins);
+            }
+        }
+        VENANT_CUDA_CHECK(cudaGetLastError());
+        VENANT_CUDA_CHECK(cudaEventRecord(ws.ev_stop(), stream));
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(h_final_ctrl, d_ctrl, sizeof(ControlBlock<T>),
+                                         cudaMemcpyDeviceToHost, stream));
+        VENANT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        float final_ms = 0.0f;
+        VENANT_CUDA_CHECK(cudaEventElapsedTime(&final_ms, ws.ev_start(), ws.ev_stop()));
+        total_gpu_ms += static_cast<double>(final_ms);
+        if (h_final_ctrl->errors & err_invalid_flux) {
+            throw std::runtime_error(
+                "CUDA solver found an unsupported or nonfinite boundary or junction flux (" +
+                describe_flux_failure(input, read_device_states_as_double(d_final_state, input.cells.size(), stream),
+                                      times.back()) + ")");
+        }
+    }
+    auto* h_final_flux_rb = static_cast<T*>(h_ptr(h_off_final_flux_rb));
+
     auto* h_samples_rb = static_cast<DeviceSample<T>*>(h_ptr(h_off_samples_rb));
     auto* h_final_rb = static_cast<State<T>*>(h_ptr(h_off_final_rb));
     auto* h_err_rb = static_cast<T*>(h_ptr(h_off_err_rb));
@@ -2156,6 +2397,8 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
                                          cudaMemcpyDeviceToHost, stream));
     }
     if (!input.cells.empty()) {
+        VENANT_CUDA_CHECK(cudaMemcpyAsync(h_final_flux_rb, d_final_flux, input.cells.size() * sizeof(T),
+                                         cudaMemcpyDeviceToHost, stream));
         VENANT_CUDA_CHECK(cudaMemcpyAsync(h_final_rb, d_final_state,
                                          input.cells.size() * sizeof(State<T>),
                                          cudaMemcpyDeviceToHost, stream));
@@ -2230,6 +2473,14 @@ Result solve_cuda_impl(const Case& input, const Options& options, Scheme scheme,
             const double area_val = std::max(0.0, static_cast<double>(h_final_rb[i].area));
             result.final.push_back({area_val, static_cast<double>(h_final_rb[i].discharge)});
         }
+    }
+
+    result.final_flux.reserve(input.cells.size());
+    for (std::size_t i = 0; i < input.cells.size(); ++i) {
+        if (!std::isfinite(h_final_flux_rb[i])) {
+            throw std::runtime_error("CUDA solver generated a nonfinite final face flux");
+        }
+        result.final_flux.push_back(static_cast<double>(h_final_flux_rb[i]));
     }
 
     if (has_storage) {
@@ -2385,6 +2636,7 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
     split(input.boundaries, second.boundaries);
     split(input.sources, second.sources);
     split(input.gauges, second.gauges);
+    split(input.gauge_positions, second.gauge_positions);
     const auto first_storage_cells = split(input.storage_cells, second.storage_cells);
     split(input.storage_links, second.storage_links);
     if (!input.cell_sections.empty()) {
@@ -2449,6 +2701,8 @@ Result solve_cuda_pair(Case& input, const Options& options, Scheme scheme, std::
     both.gross_boundary_volume = a.gross_boundary_volume + b.gross_boundary_volume;
     both.final = std::move(a.final);
     both.final.insert(both.final.end(), b.final.begin(), b.final.end());
+    both.final_flux = std::move(a.final_flux);
+    both.final_flux.insert(both.final_flux.end(), b.final_flux.begin(), b.final_flux.end());
     both.samples.reserve(a.samples.size() + b.samples.size());
     const auto na = input.gauges.size(), nb = second.gauges.size();
     for (std::size_t t = 0; t * na < a.samples.size(); ++t) {
@@ -2539,11 +2793,12 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
         return begin;
     };
     const auto ns = reserve(r.nodes.size(),sizeof(reverse::Node<T>));
-    const auto fs = reserve(r.nodes.size()*(Trajectory::window+1),sizeof(reverse::Frame<T>));
+    // A window of steps, its end state, and the end state of the zero-length tick.
+    const auto fs = reserve(r.nodes.size()*(Trajectory::window+2),sizeof(reverse::Frame<T>));
     const auto es = reserve(r.ends.size(),sizeof(reverse::End));
     const auto ls = reserve(r.loads.size(),sizeof(reverse::Load<T>));
     const auto ts = reserve(r.ticks.size(),sizeof(reverse::Tick<T>));
-    const auto os = reserve(r.obs.size(),sizeof(State<T>));
+    const auto os = reserve(r.obs.size(),sizeof(reverse::Observation<T>));
     const auto cs = reserve(r.events.size(),sizeof(reverse::Event<T>));
     const auto rs = reserve(r.rating_samples.size(),sizeof(BoundarySample<T>));
     const auto ss = reserve(r.structs.size(),sizeof(reverse::StructNode<T>));
@@ -2552,7 +2807,7 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
     const bool has_storage = r.p.storage_count > 0;
     const auto sns = has_storage ? reserve(r.storage_nodes.size(), sizeof(reverse::StorageNode<T>)) : 0;
     const auto sfs = has_storage
-        ? reserve(r.storage_nodes.size() * (Trajectory::window + 1), sizeof(reverse::StorageFrame<T>)) : 0;
+        ? reserve(r.storage_nodes.size() * (Trajectory::window + 2), sizeof(reverse::StorageFrame<T>)) : 0;
     const auto sls = (has_storage && !r.storage_links.empty())
         ? reserve(r.storage_links.size(), sizeof(reverse::StorageLinkNode<T>)) : 0;
     const auto sobs = (has_storage && !r.storage_obs.empty())
@@ -2583,7 +2838,7 @@ void cuda_pullback(const Trajectory& tr, Adjoint& g, const double* stage, const 
                        reinterpret_cast<reverse::End*>(base+es),
                        reinterpret_cast<reverse::Load<T>*>(base+ls),
                        reinterpret_cast<reverse::Tick<T>*>(base+ts),
-                       reinterpret_cast<State<T>*>(base+os),
+                       reinterpret_cast<reverse::Observation<T>*>(base+os),
                        reinterpret_cast<reverse::Event<T>*>(base+cs),
                        reinterpret_cast<const BoundarySample<T>*>(base+rs),
                        reinterpret_cast<reverse::StructNode<T>*>(base+ss),

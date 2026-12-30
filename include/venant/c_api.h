@@ -182,6 +182,9 @@ typedef struct VenantCaseView {
     size_t boundary_count;
     const uint32_t* gauges;
     size_t gauge_count;
+    // Each gauge's position in its cell, from 0 at the left face to 1 at the right face.
+    const double* gauge_positions;
+    size_t gauge_position_count;
     const VenantBoundarySample* boundary_samples;
     size_t boundary_sample_count;
     const VenantLateralSource* sources;
@@ -264,6 +267,7 @@ int venant_record(void** trajectory, const VenantCaseView* case_view,
                   const VenantSolveOptions* options,
                   VenantSample* out_samples, size_t out_sample_capacity,
                   VenantState* out_final, size_t out_final_capacity,
+                  double* out_final_flux, size_t out_final_flux_capacity,
                   VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
                   double* out_storage_final, size_t out_storage_final_capacity,
                   VenantStats* out_stats, char* err_buf, size_t err_cap);
@@ -278,10 +282,14 @@ int venant_pullback(const void* trajectory, const double* stage, const double* d
                     VenantStorageLinkGrad* storage_links,
                     char* err_buf, size_t err_cap);
 
+// out_final holds each cell's final area and stored discharge (the momentum variable a hot start
+// resumes from); out_final_flux the mean of each cell's two face mass fluxes at the final state,
+// the discharge a gauge at the cell centre reports.
 int venant_solve(const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                double* out_final_flux, size_t out_final_flux_capacity,
                 VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
                 double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,
@@ -298,6 +306,7 @@ int venant_sweep_ensemble(size_t members, const VenantCaseView* case_view,
                 const VenantSolveOptions* options,
                 VenantSample* out_samples, size_t out_sample_capacity,
                 VenantState* out_final, size_t out_final_capacity,
+                double* out_final_flux, size_t out_final_flux_capacity,
                 VenantStorageSample* out_storage_samples, size_t out_storage_sample_capacity,
                 double* out_storage_final, size_t out_storage_final_capacity,
                 VenantStats* out_stats,

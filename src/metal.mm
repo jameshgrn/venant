@@ -23,7 +23,7 @@ enum BufferSlot : Index {
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     source_bits_slot, source_span_slot, source_slot, structure_slot,
     cell_section_slot, section_table_slot, section_bin_slot,
-    storage_lat_slot, buffer_count, rk_phase_slot = buffer_count
+    storage_lat_slot, final_flux_slot, buffer_count, rk_phase_slot = buffer_count
 };
 
 struct DeviceOptions {
@@ -47,6 +47,12 @@ struct Clock {
     Index interval;
     Index write_sample;
     Index steps;
+    Index flux_sample;
+};
+
+struct DeviceGauge {
+    Index cell;
+    float position;
 };
 
 struct Interval {
@@ -91,7 +97,7 @@ static_assert(sizeof(Structure<float>) == 88);
 static_assert(sizeof(StorageCell<float>) == 16);
 static_assert(sizeof(StorageLink<float>) == 52);
 static_assert(sizeof(PortFlux<float>) == 8);
-static_assert(sizeof(DeviceOptions) == 44 && sizeof(Clock) == 24);
+static_assert(sizeof(DeviceOptions) == 44 && sizeof(Clock) == 28 && sizeof(DeviceGauge) == 8);
 static_assert(sizeof(Interval) == 8 && sizeof(Volume) == 16 && sizeof(DeviceSample) == 8);
 static_assert(sizeof(StorageOptions) == 16 && sizeof(DeviceStorageSample) == 8);
 
@@ -138,6 +144,7 @@ struct ForwardPipelines {
     id<MTLComputePipelineState> predict = nil;
     id<MTLComputePipelineState> sample = nil;
     id<MTLComputePipelineState> storage_step = nil;
+    id<MTLComputePipelineState> final_fluxes = nil;
     id<MTLComputePipelineState> save_clock = nil;
     id<MTLComputePipelineState> save_state = nil;
     id<MTLComputePipelineState> save_storage = nil;
@@ -158,6 +165,8 @@ struct CachedLibrary {
         id<MTLComputePipelineState> predict_second = nil;
         id<MTLComputePipelineState> update_second = nil;
         id<MTLComputePipelineState> sample_second = nil;
+        id<MTLComputePipelineState> final_first = nil;
+        id<MTLComputePipelineState> final_second = nil;
         id<MTLComputePipelineState> storage_step = nil;
     } specialized[4];
 };
@@ -215,9 +224,11 @@ ForwardPipelines forward_pipelines(id<MTLDevice> device, const std::filesystem::
         out.update = get_specialized(spec.update_second, @"rk_finish");
         out.predict = get_specialized(spec.predict_second, @"rk_predict");
         out.sample = get_specialized(spec.sample_second, @"rk_samples");
+        out.final_fluxes = get_specialized(spec.final_second, @"rk_final_fluxes");
     } else {
         out.endpoints = get_specialized(spec.endpoints_first, @"endpoint_series_fluxes");
         out.update = get_specialized(spec.update_first, @"update_cells");
+        out.final_fluxes = get_specialized(spec.final_first, @"final_fluxes");
     }
     if (use_storage) {
         out.storage_step = get_specialized(spec.storage_step, @"storage_step");
@@ -505,7 +516,13 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         const std::size_t volume_count = input.boundaries.size() + active_source_cells + (use_storage ? 1 : 0);
         const Index storage_vol_index = as_index(input.boundaries.size() + active_source_cells);
         buffers[volume_slot] = buffer<Volume>(device, volume_count, @"Boundary volumes");
-        buffers[gauge_slot] = upload(device, input.gauges, @"Gauge locations");
+        std::vector<DeviceGauge> gauges;
+        gauges.reserve(input.gauges.size());
+        for (std::size_t i = 0; i < input.gauges.size(); ++i) {
+            gauges.push_back({input.gauges[i], static_cast<float>(input.gauge_positions[i])});
+        }
+        buffers[gauge_slot] = upload(device, gauges, @"Gauge locations");
+        buffers[final_flux_slot] = buffer<float>(device, input.cells.size(), @"Final face fluxes");
         buffers[sample_slot] = buffer<DeviceSample>(device, sample_count, @"Hydrograph samples");
         buffers[error_slot] = buffer<Index>(device, 1, @"Solver errors");
         buffers[area_err_in_slot] = buffer<float>(device, input.cells.size(), @"Area error A");
@@ -908,6 +925,54 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             }
         }
         result.steps = clock->steps;
+        // The fluxes of the final state give the last sample's gauge discharges and each cell's
+        // face-mean flux. The pass's clock names the last sample and has no time to advance.
+        @autoreleasepool {
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+            if (!commands || !encoder) {
+                throw std::runtime_error("could not encode the Metal final flux pass");
+            }
+            for (Index slot = 0; slot < buffer_count; ++slot) {
+                if (buffers[slot]) {
+                    [encoder setBuffer:buffers[slot] offset:0 atIndex:slot];
+                }
+            }
+            id<MTLBuffer> final_state = buffers[(result.steps & 1) ? state_out_slot : state_in_slot];
+            [encoder setBuffer:final_state offset:0 atIndex:state_in_slot];
+            id<MTLBuffer> final_clock = buffer<Clock>(device, 1, @"Final clock");
+            *contents<Clock>(final_clock) = {0.0f, 0.0f, as_float(times.back()), interval_count, 0,
+                                             clock->steps, interval_count};
+            [encoder setBuffer:final_clock offset:0 atIndex:clock_slot];
+            if (endpoint_groups != 0) {
+                const Index phase = 0;
+                [encoder setBytes:&phase length:sizeof(phase) atIndex:rk_phase_slot];
+                dispatch(encoder, endpoints, endpoint_groups, endpoint_width);
+            }
+            const NSUInteger final_width = threadgroup_width(pipes.final_fluxes);
+            dispatch(encoder, pipes.final_fluxes, groups_for(input.cells.size(), final_width), final_width);
+            [encoder endEncoding];
+            [commands commit];
+            [commands waitUntilCompleted];
+            if ([commands status] != MTLCommandBufferStatusCompleted) {
+                throw std::runtime_error("Metal final flux pass failed: " + error_text([commands error]));
+            }
+            result.gpu_seconds += [commands GPUEndTime] - [commands GPUStartTime];
+            if (*errors & 2) {
+                throw std::runtime_error(
+                    "Metal solver found an unsupported or nonfinite boundary or junction flux (" +
+                    describe_flux_failure(input, read_states_as_double(final_state, input.cells.size()),
+                                          times.back()) + ")");
+            }
+        }
+        const auto* final_flux = contents<float>(buffers[final_flux_slot]);
+        result.final_flux.reserve(input.cells.size());
+        for (std::size_t i = 0; i < input.cells.size(); ++i) {
+            if (!std::isfinite(final_flux[i])) {
+                throw std::runtime_error("Metal solver generated a nonfinite final face flux");
+            }
+            result.final_flux.push_back(final_flux[i]);
+        }
         for (std::size_t i = 0; i < volume_count; ++i) {
             const auto volume = volumes[i];
             if (!std::isfinite(volume.net) || !std::isfinite(volume.gross)) {
@@ -984,7 +1049,8 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
             pipeline(device,library,@"va_storage_fwd"), pipeline(device,library,@"va_storage_obs"),
             pipeline(device,library,@"va_storage_bar")};
         auto nodes = upload(device,r.nodes,@"Pullback nodes");
-        auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+1),@"Replay");
+        // A window of steps, its end state, and the end state of the zero-length tick.
+        auto frames = buffer<reverse::Frame<float>>(device,r.nodes.size()*(Trajectory::window+2),@"Replay");
         auto loads = upload(device,r.loads,@"Forcing");
         auto time = upload(device,r.events,@"Clock adjoints");
         auto rsamples = upload(device,r.rating_samples,@"Rating samples");
@@ -996,7 +1062,7 @@ void reverse_metal(const Trajectory& tr, Adjoint& g, const double* stage, const 
         auto snodes = upload(device,r.storage_nodes,@"Storage adjoint nodes");
         if (r.storage_nodes.empty()) *contents<reverse::StorageNode<float>>(snodes) = {};
         auto sframes = buffer<reverse::StorageFrame<float>>(
-            device,std::max<std::size_t>(1,r.storage_nodes.size())*(Trajectory::window+1),@"Storage replay");
+            device,std::max<std::size_t>(1,r.storage_nodes.size())*(Trajectory::window+2),@"Storage replay");
         if (r.storage_nodes.empty()) *contents<reverse::StorageFrame<float>>(sframes) = {};
         auto slinks = upload(device,r.storage_links,@"Storage link adjoints");
         if (r.storage_links.empty()) *contents<reverse::StorageLinkNode<float>>(slinks) = {};

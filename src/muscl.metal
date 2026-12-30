@@ -55,6 +55,38 @@ inline Face endpoint(Port port, uint section_table_count, device const Cell<floa
                                                    cell_sections, section_tables, section_bins));
 }
 
+// The left and right face mass fluxes of cell i in the state `input`, ports from `fluxes`.
+inline float2 muscl_face_masses(uint i, uint section_table_count,
+                                device const Cell<float>* cells, device const Links* links,
+                                device const State<float>* input, device const PortFlux<float>* fluxes,
+                                device const CellSection<float>* cell_sections,
+                                device const SectionTableHeader<float>* section_tables,
+                                device const SectionBin<float>* section_bins) {
+    const auto recon = reconstruct(i, section_table_count, cells, links, input,
+                                   cell_sections, section_tables, section_bins);
+    const auto link = links[i];
+    const auto sec = cell_sec(i, section_table_count, cell_sections, section_tables, section_bins);
+    float left = 0.0f;
+    if (link.left & port_bit) {
+        left = fluxes[link.left & ~port_bit].mass;
+    } else {
+        const auto neighbour = reconstruct(link.left, section_table_count, cells, links, input,
+                                           cell_sections, section_tables, section_bins);
+        const auto left_sec = cell_sec(link.left, section_table_count, cell_sections, section_tables, section_bins);
+        left = venant::muscl_flux(neighbour.right, recon.left, left_sec, sec).mass;
+    }
+    float right = 0.0f;
+    if (link.right & port_bit) {
+        right = fluxes[link.right & ~port_bit].mass;
+    } else {
+        const auto neighbour = reconstruct(link.right, section_table_count, cells, links, input,
+                                           cell_sections, section_tables, section_bins);
+        const auto right_sec = cell_sec(link.right, section_table_count, cell_sections, section_tables, section_bins);
+        right = venant::muscl_flux(recon.right, neighbour.left, sec, right_sec).mass;
+    }
+    return {left, right};
+}
+
 inline void store_port_flux(uint port, PortFlux<float> flux, float correction,
                             device PortFlux<float>* fluxes, device atomic_uint& errors) {
     flux.momentum += correction;
@@ -83,7 +115,9 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
                          constant uint& phase [[buffer(rk_phase_slot)]],
                          uint gid [[thread_position_in_grid]]) {
     const float dt = clock.dt;
-    if (dt <= 0.0f) {
+    // A step with no time to advance does nothing, except the pass after the last step, which
+    // needs the endpoint fluxes of the final state for its gauges.
+    if (dt <= 0.0f && clock.flux_sample == no_sample) {
         return;
     }
     if (gid < options.boundaries) {
@@ -97,12 +131,14 @@ kernel void rk_series_endpoints(device const Cell<float>* cells [[buffer(cell_sl
                                         venant::face_state(face, sec),
                                         port, boundary, time, samples, sec);
         store_port_flux(boundary.port, flux, face.pressure_correction, fluxes, errors);
-        // The RK combination uses both endpoint mass fluxes with equal weight.
-        auto volume = volumes[gid];
-        const float inward = port.end == left_end ? flux.mass : -flux.mass;
-        accumulate(inward * (0.5f * dt), volume.net, volume.net_error);
-        accumulate(abs(inward) * (0.5f * dt), volume.gross, volume.gross_error);
-        volumes[gid] = volume;
+        if (dt > 0.0f) {
+            // The RK combination uses both endpoint mass fluxes with equal weight.
+            auto volume = volumes[gid];
+            const float inward = port.end == left_end ? flux.mass : -flux.mass;
+            accumulate(inward * (0.5f * dt), volume.net, volume.net_error);
+            accumulate(abs(inward) * (0.5f * dt), volume.gross, volume.gross_error);
+            volumes[gid] = volume;
+        }
     } else if (gid - options.boundaries < options.junctions) {
         const auto junction = junctions[gid - options.boundaries];
         const auto first = ports[junction.ports[0]];
@@ -169,6 +205,8 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
                        device const BoundarySample<float>* samples [[buffer(boundary_sample_slot)]],
                        device Volume* volumes [[buffer(volume_slot)]],
                        device const float* storage_lat [[buffer(storage_lat_slot)]],
+                       device const GaugeEntry* gauges [[buffer(gauge_slot)]],
+                       device float2* gauge_samples [[buffer(sample_slot)]],
                        device atomic_uint& errors [[buffer(error_slot)]],
                        uint gid [[thread_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
@@ -302,6 +340,19 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
         }
         output[cell_index] = next;
         carry_out[cell_index] = {delta_a_total, s1.q_part, s1.theta};
+        if (clock.flux_sample != no_sample) {
+            // The predictor's fluxes are those of the state at the sample this step starts from.
+            // Each output gauge has exactly one writer.
+            for (ulong j = cell_index; j < options.gauges; j += options.cells) {
+                const auto gauge = gauges[j];
+                const float2 faces = gauge.cell == cell_index
+                    ? float2(left.mass, right.mass)
+                    : muscl_face_masses(gauge.cell, options.section_tables, cells, links, input, fluxes,
+                                        cell_sections, section_tables, section_bins);
+                gauge_samples[clock.flux_sample * options.gauges + j].y =
+                    venant::gauge_discharge(faces.x, faces.y, gauge.position);
+            }
+        }
     }
 }
 
@@ -475,12 +526,43 @@ kernel void rk_samples(device const Cell<float>* cells [[buffer(cell_slot)]],
                        device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                        constant DeviceOptions& options [[buffer(options_slot)]],
                        device const Clock& clock [[buffer(clock_slot)]],
-                       device const uint* gauges [[buffer(gauge_slot)]],
+                       device const GaugeEntry* gauges [[buffer(gauge_slot)]],
                        device float2* samples [[buffer(sample_slot)]],
                        uint gid [[thread_position_in_grid]]) {
     if (clock.write_sample && gid < options.gauges) {
-        const auto cell = gauges[gid];
+        const auto cell = gauges[gid].cell;
         const auto sec = cell_sec(cell, options.section_tables, cell_sections, section_tables, section_bins);
-        samples[clock.interval * options.gauges + gid] = hydrograph_sample(cells[cell], output[cell], sec);
+        samples[clock.interval * options.gauges + gid].x = gauge_stage(cells[cell], output[cell], sec);
+    }
+}
+
+// After the last step: each cell's face-mean mass flux in the final state, and the gauge
+// discharges of the last sample, from the endpoint fluxes the pass computed first.
+kernel void rk_final_fluxes(device const Cell<float>* cells [[buffer(cell_slot)]],
+                            device const Links* links [[buffer(link_slot)]],
+                            device const State<float>* input [[buffer(state_in_slot)]],
+                            device const PortFlux<float>* fluxes [[buffer(flux_slot)]],
+                            device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                            device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                            device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
+                            constant DeviceOptions& options [[buffer(options_slot)]],
+                            device const Clock& clock [[buffer(clock_slot)]],
+                            device const GaugeEntry* gauges [[buffer(gauge_slot)]],
+                            device float2* samples [[buffer(sample_slot)]],
+                            device float* final_flux [[buffer(final_flux_slot)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= options.cells) {
+        return;
+    }
+    const float2 own = muscl_face_masses(gid, options.section_tables, cells, links, input, fluxes,
+                                         cell_sections, section_tables, section_bins);
+    final_flux[gid] = venant::gauge_discharge(own.x, own.y, 0.5f);
+    for (ulong j = gid; j < options.gauges; j += options.cells) {
+        const auto gauge = gauges[j];
+        const float2 faces = gauge.cell == gid
+                                 ? own
+                                 : muscl_face_masses(gauge.cell, options.section_tables, cells, links, input, fluxes,
+                                                     cell_sections, section_tables, section_bins);
+        samples[clock.flux_sample * options.gauges + j].y = venant::gauge_discharge(faces.x, faces.y, gauge.position);
     }
 }

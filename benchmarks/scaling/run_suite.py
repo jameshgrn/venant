@@ -265,6 +265,7 @@ def build_dendritic_case(cell_count: int, duration: float, seed: int = 1) -> Cas
         junctions=junctions,
         boundaries=boundaries,
         gauges=gauges,
+        gauge_positions=np.full(len(gauges), 0.5),
         boundary_samples=np.empty(0, dtype=BOUNDARY_SAMPLE_DTYPE),
         sources=np.empty(0, dtype=LATERAL_SOURCE_DTYPE),
     )

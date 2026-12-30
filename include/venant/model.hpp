@@ -16,6 +16,9 @@ struct Case {
     std::vector<Junction> junctions;
     std::vector<Boundary<double>> boundaries;
     std::vector<Index> gauges;
+    // Where each gauge sits in its cell, from 0 at the left face to 1 at the right face. A gauge
+    // reports the mass flux linear between its cell's two faces.
+    std::vector<double> gauge_positions;
     std::vector<BoundarySample<double>> boundary_samples;
     std::vector<LateralSource<double>> sources;
     std::vector<Structure<double>> structures;
@@ -47,6 +50,8 @@ struct Options {
     Trajectory* trace = nullptr;
 };
 
+// Both from the state at the sample time: the stage of the gauge's cell, and the face mass flux
+// at the gauge's position in that cell (not the cell's stored discharge, the momentum variable).
 struct Sample {
     double stage;
     double discharge;
@@ -65,6 +70,7 @@ struct Result {
     double gross_boundary_volume = 0.0; // Time integral of absolute flow at each external port.
     std::vector<Sample> samples; // Time-major, then in Case::gauges order, including t=0.
     std::vector<State<double>> final;
+    std::vector<double> final_flux; // Mean of each cell's two face mass fluxes at the final state.
     std::vector<StorageSample> storage_samples; // Time-major, then in Case::storage_cells order, including t=0.
     std::vector<double> storage_final;
 };

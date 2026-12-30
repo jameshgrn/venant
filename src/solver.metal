@@ -13,7 +13,7 @@ enum BufferSlot : uint {
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     source_bits_slot, source_span_slot, source_slot, structure_slot,
     cell_section_slot, section_table_slot, section_bin_slot,
-    storage_lat_slot, rk_phase_slot
+    storage_lat_slot, final_flux_slot, rk_phase_slot
 };
 
 struct DeviceOptions {
@@ -37,7 +37,18 @@ struct Clock {
     uint interval;
     uint write_sample;
     uint steps;
+    // The sample whose gauge discharges this step's first fluxes provide, the step starting at it,
+    // or no_sample. The pass after the last step names the last sample with dt zero.
+    uint flux_sample;
 };
+
+// A raw gauge: its cell, and where it sits there from 0 at the left face to 1 at the right.
+struct GaugeEntry {
+    uint cell;
+    float position;
+};
+
+constant uint no_sample = 0xffffffffu;
 
 struct Interval {
     float start;
@@ -143,6 +154,7 @@ kernel void choose_step(constant DeviceOptions& options [[buffer(options_slot)]]
         if (tid == 0) {
             clock.dt = 0.0f;
             clock.write_sample = 0;
+            clock.flux_sample = no_sample;
         }
         return;
     }
@@ -163,8 +175,11 @@ kernel void choose_step(constant DeviceOptions& options [[buffer(options_slot)]]
             atomic_fetch_or_explicit(&errors, invalid_step, memory_order_relaxed);
             clock.dt = 0.0f;
             clock.write_sample = 0;
+            clock.flux_sample = no_sample;
             return;
         }
+        // The first step starts at sample 0, and a step after one that wrote a sample starts at it.
+        clock.flux_sample = clock.steps == 0 || clock.write_sample ? clock.interval : no_sample;
         clock.dt = dt;
         clock.forcing_time = interval.start + clock.elapsed;
         clock.write_sample = dt == remaining || next >= interval.duration;
@@ -202,7 +217,9 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
                             device atomic_uint& errors [[buffer(error_slot)]],
                             uint gid [[thread_position_in_grid]]) {
     const float dt = clock.dt;
-    if (dt <= 0.0f) {
+    // A step with no time to advance does nothing, except the pass after the last step, which
+    // needs the endpoint fluxes of the final state for its gauges.
+    if (dt <= 0.0f && clock.flux_sample == no_sample) {
         return;
     }
     if (gid < options.boundaries) {
@@ -215,11 +232,13 @@ kernel void endpoint_series_fluxes(device const Cell<float>* cells [[buffer(cell
             atomic_fetch_or_explicit(&errors, invalid_flux, memory_order_relaxed);
         }
         fluxes[boundary.port] = flux;
-        auto volume = volumes[gid];
-        const float inward = port.end == left_end ? flux.mass : -flux.mass;
-        accumulate(inward * dt, volume.net, volume.net_error);
-        accumulate(abs(inward) * dt, volume.gross, volume.gross_error);
-        volumes[gid] = volume;
+        if (dt > 0.0f) {
+            auto volume = volumes[gid];
+            const float inward = port.end == left_end ? flux.mass : -flux.mass;
+            accumulate(inward * dt, volume.net, volume.net_error);
+            accumulate(abs(inward) * dt, volume.gross, volume.gross_error);
+            volumes[gid] = volume;
+        }
     } else if (gid - options.boundaries < options.junctions) {
         const auto junction = junctions[gid - options.boundaries];
         const auto first = ports[junction.ports[0]];
@@ -398,8 +417,26 @@ inline State<float> step_cell(uint index, Cell<float> cell, Section<float> sec, 
     return advance_compensated<false>(cell, state, err, left, {right.mass, right.left_momentum}, dt, sec).state;
 }
 
-inline float2 hydrograph_sample(Cell<float> cell, State<float> state, Section<float> sec) {
-    return {cell.bed + depth(cell, state.area, sec), state.discharge};
+inline float gauge_stage(Cell<float> cell, State<float> state, Section<float> sec) {
+    return cell.bed + depth(cell, state.area, sec);
+}
+
+// The left and right face mass fluxes of cell i in the state `input`, ports from `fluxes`.
+inline float2 cell_face_masses(uint i, uint section_table_count, device const Cell<float>* cells,
+                               device const Links* links, device const State<float>* input,
+                               device const PortFlux<float>* fluxes,
+                               device const CellSection<float>* cell_sections,
+                               device const SectionTableHeader<float>* section_tables,
+                               device const SectionBin<float>* section_bins) {
+    const auto cell = cells[i];
+    const auto sec = cell_sec(i, section_table_count, cell_sections, section_tables, section_bins);
+    const auto water = venant::detail::water(cell, input[i], sec);
+    const auto link = links[i];
+    const auto left = left_face(link.left, cell, water, sec, section_table_count, cells, input, fluxes,
+                                cell_sections, section_tables, section_bins);
+    const auto right = right_face(link.right, cell, water, sec, section_table_count, cells, input, fluxes,
+                                  cell_sections, section_tables, section_bins);
+    return {left.mass, right.mass};
 }
 
 kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
@@ -415,7 +452,7 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                          constant DeviceOptions& options [[buffer(options_slot)]],
                          device const Clock& clock [[buffer(clock_slot)]],
                          device float* partials [[buffer(partial_slot)]],
-                         device const uint* gauges [[buffer(gauge_slot)]],
+                         device const GaugeEntry* gauges [[buffer(gauge_slot)]],
                          device float2* samples [[buffer(sample_slot)]],
                          device const uint* source_bits [[buffer(source_bits_slot)]],
                          device const SourceSpan* source_spans [[buffer(source_span_slot)]],
@@ -493,11 +530,24 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
         rate = checked_rate(next, venant::detail::rate(cell, venant::detail::water(cell, update.h, next, sec), sec), errors);
         output[cell_index] = next;
         area_err_out[cell_index] = err;
+        if (clock.flux_sample != no_sample) {
+            // This step's fluxes are those of the state at the sample it starts from. Each output
+            // gauge has exactly one writer.
+            for (ulong j = cell_index; j < options.gauges; j += options.cells) {
+                const auto gauge = gauges[j];
+                const float2 faces = gauge.cell == cell_index
+                                         ? float2(left.mass, right.mass)
+                                         : cell_face_masses(gauge.cell, options.section_tables, cells, links, input,
+                                                            fluxes, cell_sections, section_tables, section_bins);
+                samples[clock.flux_sample * options.gauges + j].y =
+                    venant::gauge_discharge(faces.x, faces.y, gauge.position);
+            }
+        }
         if (clock.write_sample) {
             // Recompute the sparse gauge updates from the old state without reading
             // another thread's new state. Each output gauge has exactly one writer.
             for (ulong j = cell_index; j < options.gauges; j += options.cells) {
-                const uint gauge = gauges[j];
+                const uint gauge = gauges[j].cell;
                 const auto section = cells[gauge];
                 const auto gauge_sec = gauge == cell_index
                                            ? sec
@@ -510,7 +560,7 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                                                          source_bits, source_spans, sources, boundary_samples,
                                                          storage_lat,
                                                          cell_sections, section_tables, section_bins);
-                samples[clock.interval * options.gauges + j] = hydrograph_sample(section, gauge_state, gauge_sec);
+                samples[clock.interval * options.gauges + j].x = gauge_stage(section, gauge_state, gauge_sec);
             }
         }
     }
@@ -527,13 +577,44 @@ kernel void initial_samples(device const Cell<float>* cells [[buffer(cell_slot)]
                             device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
                             device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
                             constant DeviceOptions& options [[buffer(options_slot)]],
-                            device const uint* gauges [[buffer(gauge_slot)]],
+                            device const GaugeEntry* gauges [[buffer(gauge_slot)]],
                             device float2* samples [[buffer(sample_slot)]],
                             uint gid [[thread_position_in_grid]]) {
     if (gid < options.gauges) {
-        const auto cell = gauges[gid];
+        const auto cell = gauges[gid].cell;
         const auto sec = cell_sec(cell, options.section_tables, cell_sections, section_tables, section_bins);
-        samples[gid] = hydrograph_sample(cells[cell], input[cell], sec);
+        samples[gid].x = gauge_stage(cells[cell], input[cell], sec);
+    }
+}
+
+// After the last step: each cell's face-mean mass flux in the final state, and the gauge
+// discharges of the last sample, from the endpoint fluxes the pass computed first.
+kernel void final_fluxes(device const Cell<float>* cells [[buffer(cell_slot)]],
+                         device const Links* links [[buffer(link_slot)]],
+                         device const State<float>* input [[buffer(state_in_slot)]],
+                         device const PortFlux<float>* fluxes [[buffer(flux_slot)]],
+                         device const CellSection<float>* cell_sections [[buffer(cell_section_slot)]],
+                         device const SectionTableHeader<float>* section_tables [[buffer(section_table_slot)]],
+                         device const SectionBin<float>* section_bins [[buffer(section_bin_slot)]],
+                         constant DeviceOptions& options [[buffer(options_slot)]],
+                         device const Clock& clock [[buffer(clock_slot)]],
+                         device const GaugeEntry* gauges [[buffer(gauge_slot)]],
+                         device float2* samples [[buffer(sample_slot)]],
+                         device float* final_flux [[buffer(final_flux_slot)]],
+                         uint gid [[thread_position_in_grid]]) {
+    if (gid >= options.cells) {
+        return;
+    }
+    const float2 own = cell_face_masses(gid, options.section_tables, cells, links, input, fluxes,
+                                        cell_sections, section_tables, section_bins);
+    final_flux[gid] = venant::gauge_discharge(own.x, own.y, 0.5f);
+    for (ulong j = gid; j < options.gauges; j += options.cells) {
+        const auto gauge = gauges[j];
+        const float2 faces = gauge.cell == gid
+                                 ? own
+                                 : cell_face_masses(gauge.cell, options.section_tables, cells, links, input,
+                                                    fluxes, cell_sections, section_tables, section_bins);
+        samples[clock.flux_sample * options.gauges + j].y = venant::gauge_discharge(faces.x, faces.y, gauge.position);
     }
 }
 
@@ -727,7 +808,7 @@ kernel void va_##NAME(constant reverse::Launch& p [[buffer(0)]], \
               device const reverse::End* ends [[buffer(3)]], \
               device reverse::Load<float>* loads [[buffer(4)]], \
               device const reverse::Tick<float>* ticks [[buffer(5)]], \
-              device const State<float>* obs [[buffer(6)]], \
+              device const reverse::Observation<float>* obs [[buffer(6)]], \
               device reverse::Event<float>* time_bar [[buffer(7)]], \
               device const BoundarySample<float>* rating_samples [[buffer(8)]], \
               device reverse::StructNode<float>* structs [[buffer(9)]], \

@@ -83,6 +83,7 @@ Case closed_reach(Index count, double dx) {
     input.ports = {{0, left_end}, {count - 1, right_end}};
     input.boundaries = {{0, wall_boundary, 0, 0, 0, 0}, {1, wall_boundary, 0, 0, 0, 0}};
     input.gauges = {count / 2};
+    input.gauge_positions = {0.5};
     return input;
 }
 
@@ -203,6 +204,7 @@ Case refine(const Case& coarse) {
     for (Index i : coarse.gauges) {
         fine.gauges.push_back(i * factor + factor / 2);
     }
+    fine.gauge_positions.assign(fine.gauges.size(), 0.5);
     set_cfl_lengths(fine);
     return fine;
 }
@@ -326,6 +328,7 @@ Case reverse_storage(Case input) {
     }
     for (auto& port : input.ports) port.cell = last - port.cell;
     for (auto& gauge : input.gauges) gauge = last - gauge;
+    for (auto& position : input.gauge_positions) position = 1.0 - position;
     return input;
 }
 
@@ -599,6 +602,7 @@ void check_discordant_junction(const std::filesystem::path& metallib, VerifyTarg
                                     j + 1 == spec.count ? port_bit | (left_port + 1) : cell + 1});
         }
         closed.gauges.push_back(first + spec.count / 2);
+        closed.gauge_positions.push_back(0.5);
     }
     closed.junctions.push_back({{1, 3, 4}});
     closed.boundaries = {
@@ -685,6 +689,7 @@ void check_steady_manning(const std::filesystem::path& metallib, VerifyTarget ta
         {1, stage_boundary, normal_depth, 0.0, 0.0, 0.0},
     };
     input.gauges = {count / 2};
+    input.gauge_positions = {0.5};
 
     Options opts;
     opts.duration = 600.0;
@@ -768,6 +773,7 @@ void check_compound_storage(const std::filesystem::path& metallib, VerifyTarget 
             {1, stage_boundary, base_depth + 0.5 * slope * dx, 0.0, 0.0, 0.0},
         };
         c.gauges = {32};
+        c.gauge_positions = {0.5};
         return c;
     };
 

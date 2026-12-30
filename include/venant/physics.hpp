@@ -1713,6 +1713,13 @@ VENANT_HD inline T storage_link_raw_discharge(
 
 } // namespace detail
 
+// The discharge a gauge reports: the mass flux linear between its cell's left and right faces,
+// exact at either face (position 0 or 1).
+template<class T>
+VENANT_HD inline T gauge_discharge(T left, T right, T position) {
+    return (T(1) - position) * left + position * right;
+}
+
 template<class T>
 VENANT_HD inline T storage_link_discharge(
         StorageLink<T> link,
